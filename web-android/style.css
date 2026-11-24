@@ -119,13 +119,13 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 /* 悬浮液态玻璃胶囊播放器: 全圆角(胶囊形) + 高透明磨砂 */
 #player {
   position: fixed; left: 50%; right: auto;
-  width: min(316px, calc(100% - 80px));
+  width: min(320px, calc(100% - 72px));
   bottom: calc(12px + env(safe-area-inset-bottom));
   transform: translateX(-50%);
   z-index: 30;
   /* 999px 会被收敛为高度的一半, 端头是正圆弧; 高度越大胶囊感越强 */
   border-radius: 999px;
-  padding: 9px 12px 10px;
+  padding: 11px 11px 12px;
   overflow: hidden;
   background:
     linear-gradient(180deg, rgba(255,255,255,.18), rgba(255,255,255,.06)),
@@ -148,23 +148,24 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 /* 进度条很细, 上方扩 12px / 下方扩 6px 作为拖动命中区(下方让开时间文字) */
 #pbar::before { content: ""; position: absolute; left: 0; right: 0; top: -12px; bottom: -6px; }
 #pfill { height: 100%; width: 0; background: var(--acc); border-radius: 999px; }
-.prow { display: flex; align-items: center; gap: 4px; }
-#pcover { width: 30px; height: 30px; border-radius: 9px; background: #2a2a3a center/cover no-repeat;
+.prow { display: flex; align-items: center; gap: 3px; }
+#pcover { width: 26px; height: 26px; border-radius: 8px; background: #2a2a3a center/cover no-repeat;
   flex: 0 0 auto; display: flex; align-items: center; justify-content: center; color: #5b6076; overflow: hidden; }
 #pcover img { width: 100%; height: 100%; object-fit: cover; }
 .pmeta { flex: 1; min-width: 0; }
-#ptitle { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#partist { font-size: 10px; color: var(--sub); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* 五个按钮统一同尺寸, 图标字号一致 */
+#ptitle { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#partist { font-size: 9.5px; color: var(--sub); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 五个按钮统一 32×32, 单字符图标统一 16px, 双三角单独缩小保持视觉一致 */
 #player button {
-  border: none; background: none; color: var(--text); font-size: 14px; line-height: 1;
-  width: 30px; height: 30px; border-radius: 9px; flex: 0 0 auto;
+  border: none; background: none; color: var(--text); font-size: 16px; line-height: 1;
+  width: 32px; height: 32px; border-radius: 10px; flex: 0 0 auto;
   display: flex; align-items: center; justify-content: center;
 }
 #player button:active { background: rgba(255,255,255,.14); }
-#pmode { font-size: 14px; color: var(--sub); }
+#pprev, #pnext { font-size: 13px; }
+#pmode { font-size: 16px; color: var(--sub); }
 #pmode.alt { color: var(--text); }
-#ptoggle { font-size: 14px; color: var(--acc); }
+#ptoggle { font-size: 16px; color: var(--acc); }
 .ptime { display: flex; justify-content: space-between; color: var(--sub); font-size: 9px; margin: 0 6px 2px; }
 
 .page {

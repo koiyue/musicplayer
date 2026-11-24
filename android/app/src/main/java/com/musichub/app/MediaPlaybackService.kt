@@ -58,6 +58,12 @@ class MediaPlaybackService : Service() {
             } else {
                 startForeground(NOTIFY_ID, n)
             }
+            // 首次成功发布时给一次提示, 方便确认通知链路是否生效
+            if (!tipShown) {
+                tipShown = true
+                android.widget.Toast.makeText(this, "已在通知栏显示播放控制",
+                    android.widget.Toast.LENGTH_SHORT).show()
+            }
         } catch (_: Throwable) {
             // 极端情况下(后台限制)退回普通通知, 至少让信息可见
             try { nm.notify(NOTIFY_ID, n) } catch (_: Throwable) {}
@@ -102,6 +108,10 @@ class MediaPlaybackService : Service() {
                 .setMediaSession(token)
                 .setShowActionsInCompactView(0, 1, 2))
         }
+        // Android 12+ 前台服务通知默认可能被延迟最多 10 秒; IMMEDIATE 让它立刻出现
+        if (Build.VERSION.SDK_INT >= 31) {
+            b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
         return b.build()
     }
 
@@ -135,6 +145,9 @@ class MediaPlaybackService : Service() {
         @Volatile
         private var pending: Payload? = null
 
+        @Volatile
+        private var tipShown = false
+
         /** 由 Activity 调用: 服务没起来就起前台服务, 已起来则直接刷新通知 */
         fun push(ctx: Context, p: Payload) {
             val svc = instance
@@ -148,7 +161,15 @@ class MediaPlaybackService : Service() {
                 if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i)
                 else ctx.startService(i)
             } catch (_: Throwable) {
-                // 后台启动受限时忽略; 下次前台播放会重新启动
+                // 后台启动受限时提示一次; 下次前台播放会重新启动
+                if (!tipShown) {
+                    tipShown = true
+                    try {
+                        android.widget.Toast.makeText(ctx,
+                            "系统限制了后台启动，播放通知可能延迟显示",
+                            android.widget.Toast.LENGTH_SHORT).show()
+                    } catch (_: Throwable) {}
+                }
             }
         }
 
