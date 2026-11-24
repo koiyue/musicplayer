@@ -132,7 +132,7 @@ class MediaPlaybackService : Service() {
     }
 
     companion object {
-        private const val CHANNEL_ID = "musichub_media2"
+        const val CHANNEL_ID = "musichub_media2"
         private const val NOTIFY_ID = 2001
         private const val ACT_OPEN = "com.musichub.app.OPEN"
         private const val ACT_PREV = "com.musichub.app.PREV"

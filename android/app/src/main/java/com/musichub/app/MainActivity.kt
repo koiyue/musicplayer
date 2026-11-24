@@ -103,6 +103,44 @@ class MainActivity : Activity() {
                 publishMedia(playing, positionMs.toLong(), durationMs.toLong())
             }
         }
+
+        /** 通知状态(JSON): granted 权限 / enabled 总开关 / channel 播放渠道是否可用 */
+        @JavascriptInterface
+        fun notifyStatus(): String {
+            val granted = Build.VERSION.SDK_INT < 33 ||
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val enabled = nm.areNotificationsEnabled()
+            var channel = true
+            if (Build.VERSION.SDK_INT >= 26) {
+                val ch = nm.getNotificationChannel(MediaPlaybackService.CHANNEL_ID)
+                channel = ch == null || ch.importance != NotificationManager.IMPORTANCE_NONE
+            }
+            return try {
+                org.json.JSONObject().put("granted", granted).put("enabled", enabled)
+                    .put("channel", channel).toString()
+            } catch (_: Throwable) {
+                "{}"
+            }
+        }
+
+        /** 跳到系统里本应用的通知设置页 */
+        @JavascriptInterface
+        fun openNotificationSettings() {
+            runOnUiThread {
+                try {
+                    startActivity(Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName))
+                } catch (_: Throwable) {
+                    try {
+                        startActivity(Intent(
+                            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:$packageName")))
+                    } catch (_: Throwable) {}
+                }
+            }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")

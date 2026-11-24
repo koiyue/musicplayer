@@ -1621,12 +1621,33 @@ function loginRowHtml(key, name) {
     '<span class="login-state' + (ok ? " on" : "") + '">' + right + "</span></button>";
 }
 
+// 系统播放通知状态(仅安卓有 MHNative)
+function notifyStatusHtml() {
+  const n = window.MHNative;
+  if (!n || typeof n.notifyStatus !== "function") return "";
+  let st = {};
+  try { st = JSON.parse(n.notifyStatus() || "{}"); } catch (e) { st = {}; }
+  const ok = !!st.granted && !!st.enabled && st.channel !== false;
+  const text = !st.granted ? "未授权"
+    : (!st.enabled ? "通知已关闭" : (st.channel === false ? "播放渠道被关闭" : "已开启"));
+  return '<button class="login-row" id="notify-settings" type="button">' +
+    '<span class="login-left">系统播放通知</span>' +
+    '<span class="login-state' + (ok ? " on" : "") + '">' + text + " ›</span></button>";
+}
+
 function renderLoginList() {
   stopQr();
   const html = Object.keys(QR_LOGIN).map((k) => loginRowHtml(k, QR_LOGIN[k].name)).join("") +
     LOGIN_WEB_ONLY.map(([k, n]) => loginRowHtml(k, n)).join("") +
+    notifyStatusHtml() +
     '<p class="login-note">扫码被风控时请用网页登录：在官方页面输入账号密码，成功后自动保存登录态。</p>';
   $("login-body").innerHTML = html;
+  const nb = $("notify-settings");
+  if (nb) {
+    nb.onclick = () => {
+      try { window.MHNative.openNotificationSettings(); } catch (e) {}
+    };
+  }
 }
 
 function renderLoginSource(key) {
