@@ -3,13 +3,13 @@ package com.musichub.app
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.media.MediaMetadata
 import android.media.session.MediaSession
@@ -19,6 +19,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -57,8 +58,12 @@ class MainActivity : Activity() {
 
     // 系统媒体通知 / 锁屏播放信息
     private var mediaSession: MediaSession? = null
-    private var mediaTitle = ""
-    private var mediaArtist = ""
+    private data class MediaTrack(
+        val revision: Int, val title: String, val artist: String,
+        val durationMs: Long, val artwork: Bitmap? = null,
+    )
+    private var mediaTrack: MediaTrack? = null
+    private var mediaPlaying = false
     private var notifyAsked = false
 
     // 网页登录浮层(账号密码), 复用系统 WebView 的 CookieManager
@@ -96,15 +101,33 @@ class MainActivity : Activity() {
         /** 更新系统通知/锁屏上的播放信息(前端在播放、暂停、切歌、进度变化时调用). */
         @JavascriptInterface
         fun updateMedia(title: String, artist: String, playing: Boolean,
-                        positionMs: Double, durationMs: Double) {
+                        positionMs: Double, durationMs: Double, revision: Int) {
             runOnUiThread {
-                mediaTitle = title
-                mediaArtist = artist
-                publishMedia(playing, positionMs.toLong(), durationMs.toLong())
+                val art = mediaTrack?.takeIf { it.revision == revision }?.artwork
+                val track = MediaTrack(revision, title.ifBlank { "未在播放" },
+                    artist.ifBlank { "MusicHub" }, durationMs.toLong(), art)
+                publishPlaybackState(playing, positionMs.toLong())
+                publishTrack(track, playing)
             }
         }
 
-        /** 通知状态(JSON): granted 权限 / enabled 总开关 / channel 播放渠道是否可用 */
+        @JavascriptInterface
+        fun setMediaArtwork(revision: Int, jpeg: String) {
+            if (jpeg.length !in 1..180000) return
+            val bytes = try {
+                Base64.decode(jpeg, Base64.DEFAULT)
+            } catch (_: IllegalArgumentException) { return }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth !in 1..256 || bounds.outHeight !in 1..256) return
+            val artwork = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return
+            runOnUiThread {
+                val current = mediaTrack ?: return@runOnUiThread
+                if (current.revision == revision) publishTrack(current.copy(artwork = artwork), mediaPlaying)
+            }
+        }
+
+        /** 查询系统登记的通知，允许前端区分授权状态与实际发布状态。 */
         @JavascriptInterface
         fun notifyStatus(): String {
             val granted = Build.VERSION.SDK_INT < 33 ||
@@ -112,17 +135,19 @@ class MainActivity : Activity() {
                 PackageManager.PERMISSION_GRANTED
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val enabled = nm.areNotificationsEnabled()
-            var channel = true
-            if (Build.VERSION.SDK_INT >= 26) {
-                val ch = nm.getNotificationChannel(MediaPlaybackService.CHANNEL_ID)
-                channel = ch == null || ch.importance != NotificationManager.IMPORTANCE_NONE
+            fun channelState(id: String): String {
+                if (Build.VERSION.SDK_INT < 26) return "enabled"
+                val ch = nm.getNotificationChannel(id) ?: return "missing"
+                return if (ch.importance == NotificationManager.IMPORTANCE_NONE) "blocked" else "enabled"
             }
-            return try {
-                org.json.JSONObject().put("granted", granted).put("enabled", enabled)
-                    .put("channel", channel).toString()
-            } catch (_: Throwable) {
-                "{}"
-            }
+            val active = nm.activeNotifications.map { it.id }
+            return org.json.JSONObject().put("granted", granted).put("enabled", enabled)
+                .put("mediaChannel", channelState(MediaPlaybackService.CHANNEL_ID))
+                .put("listChannel", channelState(MediaPlaybackService.LIST_CHANNEL_ID))
+                .put("separateList", Build.VERSION.SDK_INT >= 30)
+                .put("mediaPosted", MediaPlaybackService.NOTIFY_ID in active)
+                .put("listPosted", MediaPlaybackService.LIST_ID in active)
+                .put("error", MediaPlaybackService.lastError).toString()
         }
 
         /** 跳到系统里本应用的通知设置页 */
@@ -293,7 +318,16 @@ class MainActivity : Activity() {
         loginSource = source
         loginSaving = false
 
-        val overlay = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val overlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            if (Build.VERSION.SDK_INT >= 28) {
+                setOnApplyWindowInsetsListener { view, insets ->
+                    val cutout = insets.displayCutout
+                    view.setPadding(cutout?.safeInsetLeft ?: 0, 0, cutout?.safeInsetRight ?: 0, 0)
+                    insets
+                }
+            }
+        }
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -350,6 +384,7 @@ class MainActivity : Activity() {
         overlay.addView(wv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(overlay, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        overlay.requestApplyInsets()
         loginOverlay = overlay
         loginWebView = wv
         webView.visibility = View.GONE
@@ -494,29 +529,11 @@ class MainActivity : Activity() {
         return PendingIntent.getActivity(this, code, i, flags)
     }
 
-    private fun canNotify(): Boolean {
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) return false
-        // 用户在系统设置里关闭了本应用通知时 notify() 会静默失效, 这里一并判断
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        return nm.areNotificationsEnabled()
-    }
-
-    // 没有通知权限时给出一次可见提示(否则用户只会觉得"没反应")
-    private var noNotifyTipAt = 0L
-    private fun tipNoNotify() {
-        val now = System.currentTimeMillis()
-        if (now - noNotifyTipAt < 15000) return
-        noNotifyTipAt = now
-        Toast.makeText(this, "通知已关闭，无法显示播放通知；请在系统设置中允许 MusicHub 的通知",
-            Toast.LENGTH_LONG).show()
-    }
-
     override fun onResume() {
         super.onResume()
-        if (Build.VERSION.SDK_INT >= 33 && !canNotify() && !notifyAsked) {
+        MediaPlaybackService.refresh(this)
+        if (Build.VERSION.SDK_INT >= 33 && !notifyAsked &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             notifyAsked = true
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFY)
         }
@@ -525,23 +542,35 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>,
                                             grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        // 授权后立即补发当前播放信息
-        if (requestCode == REQ_NOTIFY && canNotify()) {
-            js("window.mhPushMedia && window.mhPushMedia()")
+        if (requestCode == REQ_NOTIFY) {
+            MediaPlaybackService.refresh(this)
         }
     }
 
-    /** 更新 MediaSession 元数据, 并把媒体通知交给前台服务发布(部分 ROM 只显示前台服务的媒体通知) */
-    private fun publishMedia(playing: Boolean, positionMs: Long, durationMs: Long) {
+    private fun publishTrack(track: MediaTrack, playing: Boolean) {
         val s = mediaSession ?: return
-        val title = mediaTitle.ifBlank { "未在播放" }
-        val artist = mediaArtist.ifBlank { "MusicHub" }
-        s.setMetadata(MediaMetadata.Builder()
-            .putString(MediaMetadata.METADATA_KEY_TITLE, title)
-            .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
-            .putString(MediaMetadata.METADATA_KEY_ALBUM, "MusicHub")
-            .putLong(MediaMetadata.METADATA_KEY_DURATION, durationMs)
-            .build())
+        if (track != mediaTrack) {
+            val metadata = MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, track.title)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, track.artist)
+                .putString(MediaMetadata.METADATA_KEY_ALBUM, "MusicHub")
+                .putLong(MediaMetadata.METADATA_KEY_DURATION, track.durationMs)
+            track.artwork?.let {
+                metadata.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, it)
+                metadata.putBitmap(MediaMetadata.METADATA_KEY_ART, it)
+                metadata.putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, it)
+            }
+            s.setMetadata(metadata.build())
+            mediaTrack = track
+        }
+        mediaPlaying = playing
+        MediaPlaybackService.push(this, MediaPlaybackService.Payload(
+            title = track.title, artist = track.artist, playing = playing,
+            token = s.sessionToken, artwork = track.artwork))
+    }
+
+    private fun publishPlaybackState(playing: Boolean, positionMs: Long) {
+        val s = mediaSession ?: return
         val actions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
             PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT or
             PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_SEEK_TO
@@ -551,15 +580,6 @@ class MainActivity : Activity() {
                 if (playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
                 positionMs, if (playing) 1f else 0f)
             .build())
-
-        // 系统通知/媒体卡片需要通知权限; 没权限时给出提示而不是静默失败
-        if (!canNotify()) {
-            tipNoNotify()
-            return
-        }
-        MediaPlaybackService.push(this, MediaPlaybackService.Payload(
-            title = title, artist = artist, playing = playing,
-            positionMs = positionMs, durationMs = durationMs, token = s.sessionToken))
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -609,8 +629,6 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_FILE = 1001
         private const val REQ_NOTIFY = 1002
-        private const val CHANNEL_ID = "musichub_media"
-        private const val NOTIFY_ID = 2001
         private const val ACT_OPEN = "com.musichub.app.OPEN"
         private const val ACT_PREV = "com.musichub.app.PREV"
         private const val ACT_NEXT = "com.musichub.app.NEXT"

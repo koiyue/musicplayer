@@ -61,7 +61,7 @@ function proxyUrl(s) {
     "&extra=" + encodeURIComponent(JSON.stringify(s.extra || {})));
 }
 // 可代理的图片源(与 server.IMG_HOSTS 白名单一致)
-const IMG_PROXY_HOST = /(^|\.)(music\.126\.net|gtimg\.cn|y\.qq\.com|qpic\.cn|hdslb\.com|biliimg\.com|bilibili\.com|bytecdn\.cn|byteimg\.com|douyincdn\.com|douyinpic\.com|douyinstatic\.com|ixigua\.com|pstatp\.com|snssdk\.com|iesdouyin\.com)$/i;
+const IMG_PROXY_HOST = /(^|\.)(music\.126\.net|gtimg\.cn|y\.qq\.com|qpic\.cn|migu\.cn|miguvideo\.com|hdslb\.com|biliimg\.com|bilibili\.com|bytecdn\.cn|byteimg\.com|douyincdn\.com|douyinpic\.com|douyinstatic\.com|ixigua\.com|pstatp\.com|snssdk\.com|iesdouyin\.com)$/i;
 function coverUrl(url) {
   let c = String(url || "").trim();
   if (!c) return "";
@@ -328,14 +328,43 @@ function playAt(i) {
   if (isVideoSong(s)) { closeKaraoke(); openVideo(s); }
   else { closeVideo(); if (karaokeVisible()) loadKaraoke(s); }
 }
+let mediaRevision = 0;
 function updatePlayerBar(s) {
   $("player").classList.remove("hidden");
   $("ptitle").innerHTML = esc(s.title || "未在播放") + vipTag(s);
   $("partist").textContent = (s.artist || "未知") + " · " + (SRC_NAME[s.source] || s.source || "");
   const cov = coverUrl(s.cover);
   const box = $("pcover");
-  box.innerHTML = cov ? '<img src="' + esc(cov) + '" alt="">' : "♪";
+  const revision = ++mediaRevision;
   pushMedia(true);
+  box.textContent = "♪";
+  if (!cov) return;
+  const img = new Image();
+  img.alt = "";
+  const native = mediaBridge();
+  if (native && typeof native.setMediaArtwork === "function") {
+    img.onload = () => {
+      if (revision !== mediaRevision) return;
+      try {
+        const thumb = resizedCanvas(img, 256).toDataURL("image/jpeg", 0.85);
+        native.setMediaArtwork(revision, thumb.slice(thumb.indexOf(",") + 1));
+      } catch (e) {
+        console.warn("无法读取当前歌曲的封面缩略图", e.name);
+      }
+    };
+    if (/^https?:\/\//i.test(cov) && new URL(cov).origin !== location.origin) {
+      img.crossOrigin = "anonymous";
+      // 第三方未开放跨域读取时，播放器仍可显示原图。
+      img.onerror = () => {
+        img.onload = img.onerror = null;
+        img.removeAttribute("crossorigin");
+        img.src = cov;
+      };
+    }
+  }
+  box.textContent = "";
+  box.appendChild(img);
+  img.src = cov;
 }
 function setToggleIcon() {
   $("ptoggle").textContent = audio.paused ? "▶" : "❚❚";
@@ -410,7 +439,7 @@ function pushMedia(force) {
       s ? ((s.artist || "未知") + " · " + (SRC_NAME[s.source] || s.source || "")) : "",
       !audio.paused,
       Math.round((audio.currentTime || 0) * 1000),
-      Math.round((audio.duration || 0) * 1000));
+      Math.round((audio.duration || 0) * 1000), mediaRevision);
   } catch (e) {}
 }
 // 通知栏 / 锁屏控制回调(原生 MediaSession 与通知按钮会调用)
@@ -575,19 +604,19 @@ function newLocalList() {
   });
 }
 
+function resizedCanvas(img, max) {
+  const scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+  const cv = document.createElement("canvas");
+  cv.width = Math.max(1, Math.round(img.naturalWidth * scale));
+  cv.height = Math.max(1, Math.round(img.naturalHeight * scale));
+  cv.getContext("2d").drawImage(img, 0, 0, cv.width, cv.height);
+  return cv;
+}
+
 /* 自定义歌单封面: 选图 -> 压到 512px 内 -> seticon */
 function resizeImage(src, max, cb) {
   const img = new Image();
-  img.onload = () => {
-    const scale = Math.min(1, max / Math.max(img.width, img.height));
-    const w = Math.max(1, Math.round(img.width * scale));
-    const h = Math.max(1, Math.round(img.height * scale));
-    const cv = document.createElement("canvas");
-    cv.width = w;
-    cv.height = h;
-    cv.getContext("2d").drawImage(img, 0, 0, w, h);
-    cb(cv.toDataURL("image/jpeg", 0.85));
-  };
+  img.onload = () => cb(resizedCanvas(img, max).toDataURL("image/jpeg", 0.85));
   img.onerror = () => cb(src);
   img.src = src;
 }
@@ -1625,15 +1654,33 @@ function loginRowHtml(key, name) {
 function notifyStatusHtml() {
   const n = window.MHNative;
   if (!n || typeof n.notifyStatus !== "function") return "";
-  let st = {};
-  try { st = JSON.parse(n.notifyStatus() || "{}"); } catch (e) { st = {}; }
-  const ok = !!st.granted && !!st.enabled && st.channel !== false;
-  const text = !st.granted ? "未授权"
-    : (!st.enabled ? "通知已关闭" : (st.channel === false ? "播放渠道被关闭" : "已开启"));
+  let st;
+  try { st = JSON.parse(n.notifyStatus()); } catch (e) {}
+  const known = st && typeof st.granted === "boolean";
+  const ok = known && st.granted && st.enabled;
+  const text = !known ? "状态读取失败" : !st.granted ? "未授权" : !st.enabled ? "已关闭" : "已开启";
+  const detail = [];
+  if (known) {
+    const media = st.mediaChannel === "blocked" ? "播放渠道已关闭" : st.mediaPosted ? "系统已登记"
+      : st.mediaChannel === "missing" ? "渠道尚未创建" : "系统未登记";
+    detail.push("媒体卡片：" + media);
+    if (st.separateList) {
+      const list = !ok ? text : st.mediaChannel === "blocked" ? "播放渠道已关闭"
+        : st.listChannel === "blocked" ? "列表渠道已关闭" : st.listPosted ? "系统已登记"
+        : st.listChannel === "missing" ? "渠道尚未创建" : "系统未登记";
+      detail.push("通知列表（播放时）：" + list);
+    }
+    if (st.error) detail.push(esc(st.error));
+  }
   return '<button class="login-row" id="notify-settings" type="button">' +
-    '<span class="login-left">系统播放通知</span>' +
-    '<span class="login-state' + (ok ? " on" : "") + '">' + text + " ›</span></button>";
+    '<span class="login-left">系统播放通知权限</span>' +
+    '<span class="login-state' + (ok ? " on" : "") + '">' + text + " ›</span></button>" +
+    (detail.length ? '<p class="login-note">' + detail.join("<br>") + "</p>" : "");
 }
+
+window.addEventListener("focus", () => {
+  if ($("notify-settings") && !$("loginpage").classList.contains("hidden")) renderLoginList();
+});
 
 function renderLoginList() {
   stopQr();

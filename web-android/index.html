@@ -24,19 +24,22 @@
 <div id="pullhint" class="hidden">下拉加载更多推荐</div>
 
 <section id="player">
-  <div id="pbar"><div id="pfill"></div></div>
-  <div class="ptime"><span id="ptcur">0:00</span><span id="ptdur">0:00</span></div>
-  <div class="prow">
-    <div id="pcover" class="ph">♪</div>
-    <div class="pmeta">
-      <div id="ptitle">未在播放</div>
-      <div id="partist">—</div>
-    </div>
+  <div id="pcover" class="ph">♪</div>
+  <div class="pmeta">
+    <div id="ptitle">未在播放</div>
+    <div id="partist">—</div>
+  </div>
+  <div class="pcontrols">
     <button id="pmode" type="button" title="播放模式">↻</button>
-    <button id="pprev" type="button">◀◀</button>
-    <button id="ptoggle" type="button">▶</button>
-    <button id="pnext" type="button">▶▶</button>
-    <button id="pqueue" type="button">☰</button>
+    <button id="pprev" type="button" aria-label="上一首">◀◀</button>
+    <button id="ptoggle" type="button" aria-label="播放或暂停">▶</button>
+    <button id="pnext" type="button" aria-label="下一首">▶▶</button>
+    <button id="pqueue" type="button" aria-label="播放队列">☰</button>
+  </div>
+  <div class="ptime">
+    <span id="ptcur">0:00</span>
+    <div id="pbar"><div id="pfill"></div></div>
+    <span id="ptdur">0:00</span>
   </div>
 </section>
 

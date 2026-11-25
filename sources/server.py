@@ -57,6 +57,7 @@ TOKEN = secrets.token_urlsafe(24)
 IMG_HOSTS = ("hdslb.com", "biliimg.com", "bilibili.com",
              "music.126.net", "p1.music.126.net", "p2.music.126.net",
              "gtimg.cn", "y.gtimg.cn", "qpic.cn", "y.qq.com",
+             "migu.cn", "miguvideo.com",
              "bytecdn.cn", "byteimg.com", "douyincdn.com", "douyinpic.com",
              "douyinstatic.com", "ixigua.com",
              "pstatp.com", "snssdk.com", "iesdouyin.com")
@@ -2494,6 +2495,8 @@ class Handler(BaseHTTPRequestHandler):
             referer = "https://music.163.com/"
         elif "gtimg.cn" in host or "qpic.cn" in host or host == "y.qq.com":
             referer = "https://y.qq.com/"
+        elif host.endswith((".migu.cn", ".miguvideo.com")) or host in ("migu.cn", "miguvideo.com"):
+            referer = "https://y.migu.cn/"
         elif any(x in host for x in ("bytecdn", "byteimg", "douyin", "iesdouyin", "ixigua", "pstatp", "snssdk")):
             referer = "https://www.douyin.com/"
         headers = {"User-Agent": UA, "Referer": referer}

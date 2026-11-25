@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Fit the same 72-unit artwork inside the adaptive icon's 108-unit layer. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/ic_launcher_note"
+    android:inset="16.6667%" />
