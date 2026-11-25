@@ -178,12 +178,12 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 #ptoggle { font-size: 16px; color: var(--acc); }
 
 @media (orientation: landscape) {
-  /* 页面和浮层的背景铺到窗口边缘，内容避开左侧或右侧的摄像头。 */
-  body, .page, .sheet {
-    padding-left: env(safe-area-inset-left);
-    padding-right: env(safe-area-inset-right);
+  /* 横屏直接铺满窗口，不为摄像头挖孔留边 */
+  #player {
+    left: 12px;
+    right: 12px;
+    max-width: none;
   }
-  #player { max-width: 736px; }
 }
 @media (orientation: landscape) and (min-width: 600px) {
   #player {

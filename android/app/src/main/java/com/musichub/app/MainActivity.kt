@@ -320,13 +320,6 @@ class MainActivity : Activity() {
 
         val overlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            if (Build.VERSION.SDK_INT >= 28) {
-                setOnApplyWindowInsetsListener { view, insets ->
-                    val cutout = insets.displayCutout
-                    view.setPadding(cutout?.safeInsetLeft ?: 0, 0, cutout?.safeInsetRight ?: 0, 0)
-                    insets
-                }
-            }
         }
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -384,7 +377,6 @@ class MainActivity : Activity() {
         overlay.addView(wv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(overlay, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        overlay.requestApplyInsets()
         loginOverlay = overlay
         loginWebView = wv
         webView.visibility = View.GONE
