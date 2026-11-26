@@ -501,7 +501,7 @@ class MainActivity : Activity() {
         val s = MediaSession(this, "MusicHub")
         s.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
             MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
-        s.setSessionActivity(actionIntent(ACT_OPEN, 1))
+        s.setSessionActivity(openPlayerIntent(this))
         s.setCallback(object : MediaSession.Callback() {
             override fun onPlay() = js("window.mhPlay && window.mhPlay()")
             override fun onPause() = js("window.mhPause && window.mhPause()")
@@ -512,13 +512,6 @@ class MainActivity : Activity() {
         })
         s.isActive = true
         mediaSession = s
-    }
-
-    private fun actionIntent(action: String, code: Int): PendingIntent {
-        val i = Intent(this, MainActivity::class.java).setAction(action)
-        var flags = PendingIntent.FLAG_UPDATE_CURRENT
-        if (Build.VERSION.SDK_INT >= 23) flags = flags or PendingIntent.FLAG_IMMUTABLE
-        return PendingIntent.getActivity(this, code, i, flags)
     }
 
     override fun onResume() {
@@ -574,16 +567,6 @@ class MainActivity : Activity() {
             .build())
     }
 
-    override fun onNewIntent(intent: Intent?) {
-        super.onNewIntent(intent)
-        when (intent?.action) {
-            ACT_PREV -> js("window.mhPrev && window.mhPrev()")
-            ACT_NEXT -> js("window.mhNext && window.mhNext()")
-            ACT_TOGGLE -> js("window.mhTogglePlay && window.mhTogglePlay()")
-            else -> {}
-        }
-    }
-
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (customView != null) {
@@ -621,10 +604,9 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_FILE = 1001
         private const val REQ_NOTIFY = 1002
-        private const val ACT_OPEN = "com.musichub.app.OPEN"
-        private const val ACT_PREV = "com.musichub.app.PREV"
-        private const val ACT_NEXT = "com.musichub.app.NEXT"
-        private const val ACT_TOGGLE = "com.musichub.app.TOGGLE"
+        fun openPlayerIntent(ctx: Context): PendingIntent = PendingIntent.getActivity(ctx, 1,
+            Intent(ctx, MainActivity::class.java).setAction("com.musichub.app.OPEN"),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
         // android.icu 的 Any-Latin 覆盖汉字->拼音、假名->罗马音、谚文->罗马字;
         // Latin-ASCII 去掉拼音声调符号, 便于跟唱

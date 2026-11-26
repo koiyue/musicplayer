@@ -319,9 +319,13 @@ function playAt(i) {
   if (i < 0 || i >= state.queue.length) return;
   state.index = i;
   const s = state.queue[i];
+  resumePending = null;
+  lastPosition = 0;
+  reloadStream = false;
   audio.src = proxyUrl(s);
-  audio.play().catch(() => toast("播放失败，可能需要先登录该音源"));
+  audio.load();
   updatePlayerBar(s);
+  playAudio();
   markRows();
   savePlayerState(true);
   // 视频源(B站/抖音): 打开静音画面并跟随音频; 音频源: 卡拉OK页开着时直接续播歌词
@@ -367,13 +371,48 @@ function updatePlayerBar(s) {
   img.src = cov;
 }
 function setToggleIcon() {
-  $("ptoggle").textContent = audio.paused ? "▶" : "❚❚";
+  $("ptoggle").textContent = isAudioPlaying() ? "❚❚" : "▶";
 }
 
 /* ---------------- 播放记录: 记住上次的歌曲与播放列表 ---------------- */
 const PLAYER_STORE = "mh.player.v1";
 let resumePending = null;   // 上次进度, 音频元数据就绪后恢复
 let playerSavedAt = 0;
+let lastPosition = 0;
+let reloadStream = false;
+
+function isAudioPlaying() {
+  return !audio.paused && !audio.error && !(reloadStream && audio.readyState < audio.HAVE_FUTURE_DATA);
+}
+
+function playAudio() {
+  const revision = mediaRevision;
+  audio.play().catch((e) => {
+    if (e.name === "AbortError" || revision !== mediaRevision) return;
+    if (e.name !== "NotAllowedError") reloadStream = true;
+    setToggleIcon();
+    pushMedia(true);
+    toast("播放失败，请检查网络或音源登录状态后重试");
+  });
+}
+
+function resumeAudio() {
+  const s = state.queue[state.index];
+  if (!s || !audio.src) return;
+  if (reloadStream || audio.error || audio.networkState === audio.NETWORK_NO_SOURCE) {
+    const time = resumePending ? resumePending.time : (audio.currentTime || lastPosition);
+    resumePending = { time };
+    const retry = "&retry=" + Date.now();
+    audio.src = proxyUrl(s) + retry;
+    audio.load();
+    if (isVideoSong(s) && !$("videopage").classList.contains("hidden")) {
+      vid.src = videoUrl(s) + retry;
+      vid.load();
+    }
+    reloadStream = false;
+  }
+  playAudio();
+}
 
 function savePlayerState(force) {
   const now = Date.now();
@@ -383,7 +422,7 @@ function savePlayerState(force) {
     localStorage.setItem(PLAYER_STORE, JSON.stringify({
       songs: state.queue,
       index: state.index,
-      time: audio.currentTime || 0,
+      time: resumePending ? resumePending.time : (audio.currentTime || (audio.error ? lastPosition : 0)),
       duration: audio.duration || 0,
       at: now,
     }));
@@ -437,18 +476,18 @@ function pushMedia(force) {
     n.updateMedia(
       s ? (s.title || "未命名") : "未在播放",
       s ? ((s.artist || "未知") + " · " + (SRC_NAME[s.source] || s.source || "")) : "",
-      !audio.paused,
+      isAudioPlaying(),
       Math.round((audio.currentTime || 0) * 1000),
       Math.round((audio.duration || 0) * 1000), mediaRevision);
   } catch (e) {}
 }
 // 通知栏 / 锁屏控制回调(原生 MediaSession 与通知按钮会调用)
 window.mhPushMedia = () => pushMedia(true);
-window.mhPlay = () => { if (audio.src) audio.play().catch(() => {}); };
+window.mhPlay = resumeAudio;
 window.mhPause = () => { if (audio.src) audio.pause(); };
 window.mhTogglePlay = () => {
   if (!audio.src) return;
-  if (audio.paused) audio.play().catch(() => {}); else audio.pause();
+  if (isAudioPlaying()) audio.pause(); else resumeAudio();
 };
 window.mhNext = () => playStep(1);
 window.mhPrev = () => playStep(-1);
@@ -486,8 +525,10 @@ function playStep(step) {
   if (!state.queue.length) return;
   const n = state.queue.length;
   if (state.mode === "single" && step > 0) {
+    lastPosition = 0;
+    resumePending = null;
     audio.currentTime = 0;
-    audio.play().catch(() => {});
+    resumeAudio();
     return;
   }
   let i = state.index;
@@ -961,10 +1002,7 @@ $("sresults").addEventListener("click", (e) => {
   notifyBack();
 });
 
-$("ptoggle").addEventListener("click", () => {
-  if (!audio.src) return;
-  if (audio.paused) audio.play().catch(() => {}); else audio.pause();
-});
+$("ptoggle").addEventListener("click", window.mhTogglePlay);
 $("pprev").addEventListener("click", () => playStep(-1));
 $("pnext").addEventListener("click", () => playStep(1));
 $("pqueue").addEventListener("click", openQueue);
@@ -1164,9 +1202,11 @@ $("pbar").addEventListener("click", (e) => {
 });
 
 audio.addEventListener("play", () => { state.playing = true; setToggleIcon(); pushMedia(true); });
+audio.addEventListener("playing", () => { reloadStream = false; setToggleIcon(); pushMedia(true); });
 audio.addEventListener("pause", () => { state.playing = false; setToggleIcon(); savePlayerState(true); pushMedia(true); });
 audio.addEventListener("timeupdate", () => {
   const d = audio.duration || 0, t = audio.currentTime || 0;
+  if (!audio.error && !resumePending && t > 0) lastPosition = t;
   $("pfill").style.width = (d ? Math.min(1, t / d) * 100 : 0) + "%";
   $("ptcur").textContent = fmt(t);
   $("ptdur").textContent = fmt(d);
@@ -1174,9 +1214,21 @@ audio.addEventListener("timeupdate", () => {
   savePlayerState();
   pushMedia();
 });
-audio.addEventListener("ended", () => playStep(1));
+audio.addEventListener("ended", () => { if (!audio.error && audio.ended) playStep(1); });
+function markStreamInterrupted() {
+  if (!audio.src) return;
+  reloadStream = true;
+  setToggleIcon();
+  pushMedia(true);
+}
+window.addEventListener("offline", markStreamInterrupted);
+audio.addEventListener("stalled", () => {
+  if (audio.readyState < audio.HAVE_FUTURE_DATA) markStreamInterrupted();
+});
 audio.addEventListener("error", () => {
-  if (audio.src) toast("音频加载失败，请检查网络或登录状态");
+  if (!audio.error || !audio.src) return;
+  markStreamInterrupted();
+  toast("音频加载失败，网络恢复后可点播放重试");
 });
 /* 播放模式: 播放器上的模式按钮循环切换 */
 const MODE_ORDER = ["loop", "order", "single", "shuffle"];
@@ -1342,11 +1394,6 @@ function romajiBridge() {
 
 function openKaraoke(s) {
   if (!s) return;
-  $("karaoke-song").textContent = s.title || "未在播放";
-  $("karaoke-artist").textContent =
-    (s.artist || "未知") + " · " + (SRC_NAME[s.source] || s.source || "");
-  const cov = coverUrl(s.cover);
-  $("karaoke-cover").innerHTML = cov ? '<img src="' + esc(cov) + '" alt="">' : "♪";
   $("karaokepage").classList.remove("hidden");
   loadKaraoke(s);
   notifyBack();
@@ -1364,7 +1411,15 @@ async function loadKaraoke(s) {
   karaoke.lines = [];
   karaoke.active = -1;
   karaoke.romajiFor = "";
+  karaoke.userScroll = 0;
+  $("karaoke-song").textContent = s.title || "未在播放";
+  $("karaoke-artist").textContent =
+    (s.artist || "未知") + " · " + (SRC_NAME[s.source] || s.source || "");
+  const cov = coverUrl(s.cover);
+  $("karaoke-cover").innerHTML = cov ? '<img src="' + esc(cov) + '" alt="">' : "♪";
   const box = $("karaoke-lyrics");
+  box.scrollTop = 0;
+  setKaraokeTools();
   box.innerHTML = '<div class="loading">歌词加载中…</div>';
   if (s.source === "local") {
     box.innerHTML = '<div class="loading">本地歌曲暂无歌词</div>';
@@ -1401,6 +1456,8 @@ async function loadKaraoke(s) {
     '<div class="kl-line" data-i="' + i + '"><span class="kt">' + esc(l.text) + "</span>" +
     '<span class="kro"></span><span class="ktr">' + esc(l.tr) + "</span></div>").join("");
   syncKaraoke(true);
+  const bridge = romajiBridge();
+  if (karaoke.showRomaji && bridge) ensureRomaji(bridge);
   setKaraokeTools();
 }
 
@@ -1668,7 +1725,7 @@ function notifyStatusHtml() {
       const list = !ok ? text : st.mediaChannel === "blocked" ? "播放渠道已关闭"
         : st.listChannel === "blocked" ? "列表渠道已关闭" : st.listPosted ? "系统已登记"
         : st.listChannel === "missing" ? "渠道尚未创建" : "系统未登记";
-      detail.push("通知列表（播放时）：" + list);
+      detail.push("通知列表播放器：" + list);
     }
     if (st.error) detail.push(esc(st.error));
   }

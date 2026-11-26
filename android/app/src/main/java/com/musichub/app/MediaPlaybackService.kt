@@ -5,14 +5,20 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.media.AudioManager
+import android.media.session.MediaController
 import android.media.session.MediaSession
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
+import android.widget.RemoteViews
 
 class MediaPlaybackService : Service() {
 
@@ -26,22 +32,66 @@ class MediaPlaybackService : Service() {
 
     private val notifications by lazy { getSystemService(NotificationManager::class.java) }
     private var published: Payload? = null
+    private var listIconColor: Int? = null
+    private val audioRouteReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != AudioManager.ACTION_AUDIO_BECOMING_NOISY) return
+            val playback = pending ?: return
+            if (playback.playing) {
+                MediaController(context, playback.token).transportControls.pause()
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(audioRouteReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(audioRouteReceiver, filter)
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startRequested = false
         instance = this
         val p = pending
-        if (p == null) stopSelf(startId) else publish(p)
+        if (p == null) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        publish(p)
+        val action = intent?.action
+        if (action != null) {
+            val controls = MediaController(this, p.token).transportControls
+            when (action) {
+                ACT_PREV -> controls.skipToPrevious()
+                ACT_PLAY -> controls.play()
+                ACT_PAUSE -> controls.pause()
+                ACT_NEXT -> controls.skipToNext()
+            }
+        }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        unregisterReceiver(audioRouteReceiver)
         notifications.cancel(LIST_ID)
         stopForeground(STOP_FOREGROUND_REMOVE)
         if (instance === this) instance = null
         super.onDestroy()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val p = published ?: return
+        if (listIconColor != null && listIconColor != getColor(R.color.notification_control_icon) &&
+            notifications.activeNotifications.any { it.id == LIST_ID }) {
+            notifications.notify(LIST_ID, listPlayer(p))
+        }
     }
 
     private fun publish(p: Payload) {
@@ -49,7 +99,12 @@ class MediaPlaybackService : Service() {
         try {
             ensureChannels()
             val media = builder(p, CHANNEL_ID)
+                .setLargeIcon(p.artwork)
                 .setCategory(Notification.CATEGORY_TRANSPORT)
+                .addAction(action(android.R.drawable.ic_media_previous, "上一首", ACT_PREV))
+                .addAction(if (p.playing) action(android.R.drawable.ic_media_pause, "暂停", ACT_PAUSE)
+                    else action(android.R.drawable.ic_media_play, "播放", ACT_PLAY))
+                .addAction(action(android.R.drawable.ic_media_next, "下一首", ACT_NEXT))
                 .setStyle(Notification.MediaStyle().setMediaSession(p.token)
                     .setShowActionsInCompactView(0, 1, 2))
             if (Build.VERSION.SDK_INT >= 31) {
@@ -72,9 +127,9 @@ class MediaPlaybackService : Service() {
             // Android 11+ 的 SystemUI 可将 MediaStyle 通知移到快捷设置播放器。
             // 用独立的静默渠道在普通通知列表中显示当前播放的歌曲。
             if (Build.VERSION.SDK_INT >= 30) {
-                if (p.playing && notifications.areNotificationsEnabled() &&
+                if (notifications.areNotificationsEnabled() &&
                     channelEnabled(CHANNEL_ID) && channelEnabled(LIST_CHANNEL_ID)) {
-                    notifications.notify(LIST_ID, builder(p, LIST_CHANNEL_ID).build())
+                    notifications.notify(LIST_ID, listPlayer(p))
                 } else {
                     notifications.cancel(LIST_ID)
                 }
@@ -95,29 +150,47 @@ class MediaPlaybackService : Service() {
         val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, channelId)
         else Notification.Builder(this)
         return b.setSmallIcon(android.R.drawable.ic_media_play)
-            .setLargeIcon(p.artwork)
             .setContentTitle(p.title)
             .setContentText(p.artist)
-            .setContentIntent(actionIntent(ACT_OPEN, 1))
+            .setContentIntent(MainActivity.openPlayerIntent(this))
             .setOngoing(p.playing)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .addAction(Notification.Action.Builder(
-                android.R.drawable.ic_media_previous, "上一首",
-                actionIntent(ACT_PREV, 2)).build())
-            .addAction(Notification.Action.Builder(
-                if (p.playing) android.R.drawable.ic_media_pause
-                else android.R.drawable.ic_media_play,
-                if (p.playing) "暂停" else "播放", actionIntent(ACT_TOGGLE, 3)).build())
-            .addAction(Notification.Action.Builder(
-                android.R.drawable.ic_media_next, "下一首",
-                actionIntent(ACT_NEXT, 4)).build())
     }
 
-    private fun actionIntent(action: String, code: Int): PendingIntent {
-        val i = Intent(this, MainActivity::class.java).setAction(action)
-        return PendingIntent.getActivity(this, code, i,
+    private fun listPlayer(p: Payload): Notification {
+        val iconColor = getColor(R.color.notification_control_icon)
+        listIconColor = iconColor
+        val views = RemoteViews(packageName, R.layout.playback_notification).apply {
+            setTextViewText(R.id.track_title, p.title)
+            setTextViewText(R.id.track_artist, p.artist)
+            if (p.artwork != null) setImageViewBitmap(R.id.cover, p.artwork)
+            else setImageViewResource(R.id.cover, R.mipmap.ic_launcher)
+            setImageViewResource(R.id.play_pause, if (p.playing) android.R.drawable.ic_media_pause
+                else android.R.drawable.ic_media_play)
+            setContentDescription(R.id.play_pause, if (p.playing) "暂停" else "播放")
+            for (button in intArrayOf(R.id.previous, R.id.play_pause, R.id.next_track)) {
+                setInt(button, "setColorFilter", iconColor)
+            }
+            setOnClickPendingIntent(R.id.previous, transportIntent(ACT_PREV))
+            setOnClickPendingIntent(R.id.play_pause, transportIntent(if (p.playing) ACT_PAUSE else ACT_PLAY))
+            setOnClickPendingIntent(R.id.next_track, transportIntent(ACT_NEXT))
+        }
+        return builder(p, LIST_CHANNEL_ID)
+            .setStyle(Notification.DecoratedCustomViewStyle())
+            .setCustomContentView(views)
+            .setCustomBigContentView(views)
+            .build()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun action(icon: Int, label: String, command: String): Notification.Action =
+        Notification.Action.Builder(icon, label, transportIntent(command)).build()
+
+    private fun transportIntent(action: String): PendingIntent {
+        val i = Intent(this, MediaPlaybackService::class.java).setAction(action)
+        return PendingIntent.getService(this, 0, i,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
 
@@ -141,10 +214,10 @@ class MediaPlaybackService : Service() {
         const val NOTIFY_ID = 2001
         const val LIST_ID = 2002
         private const val TAG = "MusicHubPlayback"
-        private const val ACT_OPEN = "com.musichub.app.OPEN"
         private const val ACT_PREV = "com.musichub.app.PREV"
         private const val ACT_NEXT = "com.musichub.app.NEXT"
-        private const val ACT_TOGGLE = "com.musichub.app.TOGGLE"
+        private const val ACT_PLAY = "com.musichub.app.PLAY"
+        private const val ACT_PAUSE = "com.musichub.app.PAUSE"
 
         @Volatile var lastError: String? = null
             private set
