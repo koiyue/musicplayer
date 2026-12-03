@@ -1,4 +1,4 @@
-/* MusicHub P2P 一起听: 手工邀请码 + WebRTC 音视频 + LAN HTTP 回退 */
+/* MusicHub P2P 一起听: 手工邀请码 + WebRTC 音频 + LAN HTTP 回退 */
 "use strict";
 (function () {
   const L = window.Listen || {};
@@ -13,6 +13,7 @@
 
   L.role = L.role || "";
   L.active = false;
+  L.instId = L.instId || ("i" + Math.random().toString(36).slice(2, 10));
   L.room = null;
   L.slots = [];
   L.members = [];
@@ -21,12 +22,15 @@
   L.rev = 0;
   L.transport = "webrtc";
   L.generation = 0;
-  L.video = { mode: "C", failReason: "", autoplayBlocked: false, userActivated: false };
   L.network = {
     state: "detecting", reason: "", candTypes: [], relaySeen: false,
     connectMs: 0, rttMs: 0, reconnectCount: 0, lastFailure: "", startedAt: 0,
   };
-  L.metrics = { corrections: [], videoFallbacks: [], events: [] };
+  // 房间独立播放列表: 进入房间时快照日常队列, 离开时还原
+  L.roomQueue = [];
+  L.roomIndex = -1;
+  L.savedQueue = null;
+  L.metrics = { corrections: [], events: [] };
   let memberPc = null, memberDc = null, remoteStream = null;
   let timelineTimer = null, pingTimer = null;
   function logMetric(kind, data) {
@@ -42,8 +46,8 @@
     return { role: L.role, active: L.active, transport: L.transport, seq: L.seq, rev: L.rev,
              room_id: L.room && L.room.room_id, members: L.members.length,
              slots: L.slots.map((s) => s.state), base: L.base, reason: L.fallbackReason,
-             timeline: c, video: Object.assign({}, L.video),
-             network: Object.assign({}, L.network), metrics: L.metrics.events.slice(-20) };
+             timeline: c, network: Object.assign({}, L.network),
+             metrics: L.metrics.events.slice(-20) };
   };
 
   const $ = (id) => document.getElementById(id);
@@ -314,9 +318,8 @@
     sendData({ kind: "resync", since: L.seq });
   }
 
-  // ---------- WebRTC 房主媒体捕获 ----------
+  // ---------- WebRTC 房主音频捕获 ----------
   let audioCtx = null, mediaSource = null, localGain = null, sendGain = null, audioTrack = null;
-  let videoTrack = null, canvasTrack = null, captureCanvas = null, captureTimer = null;
   async function ensureAudioTrack() {
     if (audioTrack && audioTrack.readyState === "live") return audioTrack;
     const a = window.MusicHubPlayer.audio;
@@ -334,44 +337,9 @@
     audioTrack = dest.stream.getAudioTracks()[0];
     return audioTrack;
   }
-  function placeholderVideoTrack() {
-    const c = $("room-capture-canvas") || document.createElement("canvas");
-    c.width = 320; c.height = 180;
-    const ctx = c.getContext("2d");
-    ctx.fillStyle = "#12121a"; ctx.fillRect(0, 0, c.width, c.height);
-    const stream = c.captureStream ? c.captureStream(1) : null;
-    if (!stream) return null;
-    return stream.getVideoTracks()[0] || null;
-  }
-  async function ensureVideoTrack() {
-    const vel = $("lo-video-el");
-    if (vel && typeof vel.captureStream === "function" && vel.videoWidth) {
-      try {
-        const t = vel.captureStream(15).getVideoTracks()[0];
-        if (t) { videoTrack = t; return t; }
-      } catch (e) {}
-    }
-    if (canvasTrack && canvasTrack.readyState === "live") return canvasTrack;
-    const c = $("room-capture-canvas");
-    if (!c || !c.captureStream || !vel) return placeholderVideoTrack();
-    c.width = 640; c.height = 360;
-    const ctx = c.getContext("2d");
-    if (!ctx) return placeholderVideoTrack();
-    if (captureTimer) clearInterval(captureTimer);
-    const draw = () => {
-      try { ctx.drawImage(vel, 0, 0, c.width, c.height); }
-      catch (e) { ctx.fillStyle = "#12121a"; ctx.fillRect(0, 0, c.width, c.height); }
-    };
-    draw();
-    captureTimer = setInterval(draw, 66);
-    canvasTrack = c.captureStream(15).getVideoTracks()[0] || placeholderVideoTrack();
-    return canvasTrack;
-  }
   async function hostTracks() {
     const a = await ensureAudioTrack();
-    let v = null;
-    try { v = await ensureVideoTrack(); } catch (e) { v = placeholderVideoTrack(); }
-    return { audio: a, video: v };
+    return { audio: a };
   }
   L.captureHostMedia = hostTracks;
 
@@ -447,7 +415,8 @@
     L.transport = "webrtc"; L.fallbackReason = "";
     L.generation += 1; L.chat = [];
     L.seq = 0; L.rev = 0; L.lastEvent = null; L.hostProposalSeq = 0;
-    L.video = { mode: "B", failReason: "", autoplayBlocked: false, userActivated: false };
+    L.failReason = ""; L.userActivated = false;
+    enterRoomQueue();
     L.network = { state: "detecting", reason: "", candTypes: [], relaySeen: false,
                   connectMs: 0, rttMs: 0, reconnectCount: 0, lastFailure: "", startedAt: Date.now() };
     startTimelineTicker();
@@ -477,11 +446,13 @@
   }
   L.createRoom = createRoom;
 
-  async function makeOffer(slot) {
+  async function makeOffer(slot, targetId) {
     const s = L.slots[slot - 1];
     if (!s || typeof RTCPeerConnection !== "function") throw new Error("当前环境不支持 WebRTC");
     if (s.pc) { try { s.pc.close(); } catch (e) {} }
-    s.pc = null; s.dc = null; s.offer = ""; s.answer = ""; s.state = "pending";
+    s.pc = null; s.dc = null; s.offer = ""; s.answer = "";
+    // 自动握手时保持 offering, 避免多个 join 抢同一个席位
+    s.state = targetId ? "offering" : "pending";
     if (L.transport === "http") {
       try {
         const j = await fetch("/api/room/grant?slot=" + encodeURIComponent(slot)).then((r) => r.json());
@@ -491,7 +462,6 @@
     const pc = new RTCPeerConnection(pcConfig());
     s.pc = pc;
     pc.addTransceiver("audio", { direction: "sendonly" });
-    pc.addTransceiver("video", { direction: "sendonly" });
     const dc = pc.createDataChannel("room", { ordered: true });
     s.dc = dc;
     dc.onopen = () => {
@@ -552,8 +522,8 @@
       host_id: L.room.host_id, epoch: L.room.epoch, slot: s.slot, member_id: s.member_id,
       role: "member", sdp: pc.localDescription, grant: s.grant,
       fallback_urls: L.room.fallback_urls || [], room_port: L.room.room_port,
-      exp: now() + 600000, cap: { audio: true, video: true } });
-    s.state = "pending";
+      exp: now() + 600000, cap: { audio: true } });
+    if (!targetId) s.state = "pending";
     if (window.ListenUI) window.ListenUI.render();
     return s.offer;
   }
@@ -571,6 +541,81 @@
   }
   L.acceptAnswer = acceptAnswer;
 
+  // ---------- 局域网自动握手(不用复制邀请码) ----------
+  // 房主收到 join: 找空闲席位生成 offer, 通过组播发给申请者
+  async function offerFor(ev) {
+    const free = L.slots.find((s) => s.state !== "online" && s.state !== "offering");
+    if (!free) { toast("房间已满"); return; }
+    free.state = "offering";
+    free.pendingFor = ev.from;
+    free.pendingNick = ev.nickname || "成员";
+    let invite;
+    try {
+      invite = await makeOffer(free.slot, ev.from);
+    } catch (e) {
+      free.state = "pending";
+      free.pendingFor = "";
+      throw e;
+    }
+    await fetch("/api/room/discovery", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ t: "offer", room_id: L.room.room_id, from: L.instId,
+                             to: ev.from, slot: free.slot, code: invite }),
+    }).catch(() => {});
+    feedSlotHint(free, ev.nickname);
+  }
+  L.offerFor = offerFor;
+
+  // 成员收到 offer: 直接用应答码 + 邀请码完成连接
+  async function acceptOffer(ev) {
+    if (!ev.code) return;
+    if (L.pendingRoom && ev.room_id && ev.room_id !== L.pendingRoom) return;
+    const answer = await joinRoom(ev.code);
+    L.pendingRoom = "";
+    L.hostInst = ev.from;
+    await fetch("/api/room/discovery", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ t: "answer", room_id: ev.room_id, from: L.instId,
+                             to: ev.from, code: answer }),
+    }).catch(() => {});
+    toast("已自动加入房间");
+    if (window.ListenUI) window.ListenUI.render();
+  }
+  L.acceptOffer = acceptOffer;
+
+  // 房主收到 answer: 应用应答码, 数据通道随即建立
+  async function applyAnswer(ev) {
+    if (!ev.code) return;
+    const inv = decodeInvite(ev.code);
+    const s = L.slots[inv.slot - 1];
+    if (!s || !s.pc) return;
+    if (s.pendingFor && ev.from !== s.pendingFor) return;
+    await acceptAnswer(inv.slot, ev.code);
+    s.member_id = inv.member_id;
+    s.pendingFor = "";
+  }
+  L.applyAnswer = applyAnswer;
+
+  function feedSlotHint(slot, nickname) {
+    if (window.ListenUI && window.ListenUI.render) window.ListenUI.render();
+    if (nickname) toast(nickname + " 申请加入，已自动分配席位");
+  }
+
+  // 成员: 从局域网列表直接申请加入
+  async function joinNearby(room) {
+    if (!room || !room.room_id) throw new Error("房间信息无效");
+    if (L.active) await leaveRoom();
+    L.role = "member"; L.active = false;
+    L.pendingRoom = room.room_id;
+    L.member_id = "";
+    await fetch("/api/room/discovery", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ t: "join", room_id: room.room_id, from: L.instId,
+                             nickname: (L.nickname || "成员") }),
+    });
+  }
+  L.joinNearby = joinNearby;
+
   // ---------- 成员: 加入房间 ----------
   async function joinRoom(text) {
     const inv = decodeInvite(text);
@@ -578,7 +623,8 @@
     L.role = "member"; L.active = true; L.room = inv; L.member_id = inv.member_id;
     L.seq = 0; L.rev = 0; L.generation = 0; L.chat = []; L.members = [];
     L.lastEvent = null; L.fallbackReason = ""; L.transport = "webrtc";
-    L.video = { mode: "C", failReason: "", autoplayBlocked: false, userActivated: false };
+    L.failReason = ""; L.userActivated = false;
+    enterRoomQueue();
     L.network = { state: "detecting", reason: "", candTypes: [], relaySeen: false,
                   connectMs: 0, rttMs: 0, reconnectCount: 0, lastFailure: "", startedAt: Date.now() };
     startTimelineTicker();
@@ -641,10 +687,9 @@
   }
   L.joinRoom = joinRoom;
 
-  function UI_hideRemoteVideo() {
-    const box = $("lo-video"), overlay = $("lyric-overlay");
-    if (box) box.classList.add("hidden");
-    if (overlay && !L.active) overlay.classList.add("hidden");
+  function UI_hideRemoteAudio() {
+    const a = $("room-fallback-audio");
+    if (a) { a.pause(); a.removeAttribute("src"); }
     if (window.ListenUI) window.ListenUI.setSoundButton(false);
   }
   function autoplayReason(err) {
@@ -653,46 +698,41 @@
       : err && err.name === "NotSupportedError" ? "media_error"
       : err && err.message ? String(err.message).slice(0, 40) : "not_ready";
   }
-  function setVideoFailure(reason, mode) {
-    L.video = L.video || {};
-    L.video.failReason = reason || "not_ready";
-    L.video.autoplayBlocked = reason === "NotAllowedError";
-    L.video.mode = mode || "C";
-    logMetric("video_fallback", { reason: L.video.failReason, value: L.video.mode });
+  function setAudioFailure(reason) {
+    L.failReason = reason || "not_ready";
+    logMetric("audio_fallback", { reason: L.failReason });
     if (window.ListenUI && window.ListenUI.setSoundButton)
-      window.ListenUI.setSoundButton(true, L.video.failReason);
-    if (window.ListenUI && window.ListenUI.showRemoteVideo) window.ListenUI.showRemoteVideo();
+      window.ListenUI.setSoundButton(true, L.failReason);
     if (window.ListenUI && window.ListenUI.render) window.ListenUI.render();
   }
   function playRemoteMedia() {
-    L.video.userActivated = true;
-    const v = $("room-remote-video"), a = $("room-fallback-audio");
-    [v, a].forEach((el) => { if (!el) return; const p = el.play(); if (p && p.catch) p.catch((e) => setVideoFailure(autoplayReason(e), "C")); });
-    if (L.video.autoplayBlocked) { L.video.autoplayBlocked = false; L.video.failReason = ""; }
-    logMetric("video_user_activation", { reason: "play_clicked" });
+    L.userActivated = true;
+    const a = $("room-fallback-audio");
+    const vel = $("room-remote-audio");
+    [a, vel].forEach((el) => {
+      if (!el || !el.src) return;
+      const p = el.play();
+      if (p && p.catch) p.catch((e) => setAudioFailure(autoplayReason(e)));
+    });
+    if (L.failReason === "NotAllowedError") L.failReason = "";
+    logMetric("audio_user_activation", { reason: "play_clicked" });
   }
   L.playRemoteMedia = playRemoteMedia;
   function mountRemote() {
-    const v = $("room-remote-video");
-    if (!v || !remoteStream) return;
-    v.classList.remove("hidden");
-    const tracks = remoteStream.getTracks ? remoteStream.getTracks() : [];
-    const hasVideo = tracks.some((t) => t.kind === "video" && t.readyState === "live");
-    const hasAudio = tracks.some((t) => t.kind === "audio" && t.readyState === "live");
-    L.video.mode = hasVideo ? "B" : "C";
-    if (v.srcObject !== remoteStream) v.srcObject = remoteStream;
-    v.muted = false;
-    if (L.video.userActivated) {
-      const p = v.play(); if (p && p.catch) p.catch((e) => setVideoFailure(autoplayReason(e), hasVideo ? "B" : "C"));
+    const el = $("room-remote-audio");
+    if (!el || !remoteStream) return;
+    const hasAudio = remoteStream.getTracks().some((t) => t.kind === "audio" && t.readyState === "live");
+    if (!hasAudio) return;
+    if (el.srcObject !== remoteStream) el.srcObject = remoteStream;
+    if (L.userActivated) {
+      const p = el.play(); if (p && p.catch) p.catch((e) => setAudioFailure(autoplayReason(e)));
     } else {
-      setVideoFailure("NotAllowedError", hasVideo ? "B" : "C");
+      setAudioFailure("NotAllowedError");
     }
+    // 成员端以房主音频为准, 本地不再播放自己的音轨
     const a = window.MusicHubPlayer.audio;
     a.pause(); a.removeAttribute("src"); a.load();
-    if (window.ListenUI) {
-      window.ListenUI.showRemoteVideo();
-      window.ListenUI.setSoundButton(true, L.video.failReason);
-    }
+    if (window.ListenUI) window.ListenUI.setSoundButton(true, L.failReason);
   }
 
   async function chooseBase(urls, grant) {
@@ -784,23 +824,14 @@
     if (L.role === "member") {
       const gen = L.generation + 1;
       L.generation = gen;
-      const v = $("room-remote-video"), a = $("room-fallback-audio");
-      L.video.mode = "C";
-      L.video.failReason = "webrtc_fallback";
-      if (v) {
-        v.classList.remove("hidden");
-        if (window.ListenUI && window.ListenUI.showRemoteVideo) window.ListenUI.showRemoteVideo();
-        v.srcObject = null; v.muted = true;
-        v.src = L.base + "/room/stream?kind=video&grant=" + encodeURIComponent(L.grant) + "&gen=" + gen;
-        const pv = v.play(); if (pv && pv.catch) pv.catch((e) => setVideoFailure(autoplayReason(e), "C"));
-      }
+      const a = $("room-fallback-audio");
       if (a) {
         a.src = L.base + "/room/stream?kind=audio&grant=" + encodeURIComponent(L.grant) + "&gen=" + gen;
-        const pa = a.play(); if (pa && pa.catch) pa.catch((e) => setVideoFailure(autoplayReason(e), "C"));
+        const pa = a.play(); if (pa && pa.catch) pa.catch((e) => setAudioFailure(autoplayReason(e)));
       }
       const localAudio = window.MusicHubPlayer.audio;
       localAudio.pause(); localAudio.removeAttribute("src"); localAudio.load();
-      if (window.ListenUI) window.ListenUI.setSoundButton(true, L.video.failReason);
+      if (window.ListenUI) window.ListenUI.setSoundButton(true, L.failReason);
       syncHttpState(); pollHttpEvents();
     }
     window.MusicHubPlayer.setStatus("reconnecting", "http_fallback", false);
@@ -816,12 +847,11 @@
       memberPc = null; memberDc = null; remoteStream = null;
     }
     L.transport = "webrtc"; L.fallbackReason = "";
-    const v = $("room-remote-video"), a = $("room-fallback-audio");
-    if (v) { v.pause(); v.srcObject = null; v.removeAttribute("src"); v.classList.add("hidden"); }
+    const a = $("room-fallback-audio"), el = $("room-remote-audio");
     if (a) { a.pause(); a.removeAttribute("src"); }
+    if (el) { el.pause(); el.srcObject = null; }
     L.network.state = "detecting"; L.network.lastFailure = "";
     L.network.reconnectCount += 1;
-    L.video = { mode: L.role === "host" ? "B" : "C", failReason: "", autoplayBlocked: false, userActivated: false };
     logMetric("network", { reason: "webrtc_retry" });
     toast("已重置为 WebRTC，请重新生成/粘贴邀请码");
     if (window.ListenUI) window.ListenUI.render();
@@ -841,22 +871,77 @@
   }
   L.sendChat = sendChat;
 
+  // ---------- 房间独立播放列表 ----------
+  // 房间用一份独立且持久化的列表(localStorage), 日常播放列表原样保留;
+  // 进入房间时把日常队列换下, 退出时换回, 房间列表留到下次继续用。
+  const ROOM_QUEUE_KEY = "mh.room.queue.v1";
+  function readRoomQueue() {
+    try {
+      const d = JSON.parse(localStorage.getItem(ROOM_QUEUE_KEY) || "null");
+      if (d && Array.isArray(d.songs)) return d;
+    } catch (e) {}
+    return null;
+  }
+  function writeRoomQueue() {
+    if (!L.active) return;
+    const st = window.MusicHubPlayer.state;
+    try {
+      localStorage.setItem(ROOM_QUEUE_KEY, JSON.stringify({
+        songs: st.queue || [], index: st.index, mode: st.mode,
+      }));
+    } catch (e) {}
+  }
+  L.saveRoomQueue = writeRoomQueue;
+  function enterRoomQueue() {
+    const st = window.MusicHubPlayer.state;
+    if (!L.savedQueue) {
+      L.savedQueue = {
+        songs: JSON.parse(JSON.stringify(st.queue || [])),
+        index: st.index,
+        mode: st.mode,
+      };
+    }
+    const saved = readRoomQueue();
+    st.queue = saved ? JSON.parse(JSON.stringify(saved.songs || [])) : [];
+    st.index = saved && saved.songs && saved.songs.length
+      ? Math.min(Math.max(saved.index, -1), saved.songs.length - 1) : -1;
+    if (saved && saved.mode) st.mode = saved.mode;
+    L.roomQueue = st.queue;
+    L.roomIndex = st.index;
+  }
+  function leaveRoomQueue() {
+    const saved = L.savedQueue;
+    L.savedQueue = null;
+    L.roomQueue = [];
+    L.roomIndex = -1;
+    if (!saved) return;
+    const st = window.MusicHubPlayer.state;
+    st.queue = saved.songs;
+    st.index = Math.min(Math.max(saved.index, -1), saved.songs.length - 1);
+    st.mode = saved.mode || st.mode;
+  }
+
   async function leaveRoom() {
     L.active = false;
     if (L.anchorTimer) clearInterval(L.anchorTimer);
-    if (captureTimer) clearInterval(captureTimer);
     stopTimelineTicker();
     L.slots.forEach((s) => { try { s.dc && s.dc.close(); } catch (e) {} try { s.pc && s.pc.close(); } catch (e) {} });
     if (memberPc) { try { memberPc.close(); } catch (e) {} }
-    const v = $("room-remote-video"), a = $("room-fallback-audio");
-    if (v) { v.pause(); v.srcObject = null; v.removeAttribute("src"); v.classList.add("hidden"); }
+    const a = $("room-fallback-audio"), el = $("room-remote-audio");
     if (a) { a.pause(); a.removeAttribute("src"); }
-    UI_hideRemoteVideo();
+    if (el) { el.pause(); el.srcObject = null; }
+    UI_hideRemoteAudio();
     if (L.role === "host") { try { await fetch("/api/room/close", { method: "POST" }); } catch (e) {} }
     window.MusicHubPlayer.reset();
     L.role = ""; L.transport = "webrtc"; L.room = null; L.slots = []; L.members = []; L.chat = [];
-    L.video = { mode: "C", failReason: "", autoplayBlocked: false, userActivated: false };
+    L.failReason = ""; L.userActivated = false;
     L.network.state = "detecting"; L.network.lastFailure = "";
+    leaveRoomQueue();
+    L.pendingRoom = "";
+    // 还原日常播放列表后刷新界面, 避免仍显示房间里的歌曲
+    if (window.MusicHubPlayer && window.MusicHubPlayer.renderLists) {
+      window.MusicHubPlayer.renderLists();
+    }
     if (window.ListenUI) window.ListenUI.render();
   }
   L.leaveRoom = leaveRoom;

@@ -369,6 +369,7 @@
       <button class="go-btn ghost" id="settings-reset">恢复默认</button>
       <button class="go-btn" id="settings-save">保存</button>
     </div>
+    <p class="set-hint set-version">MusicHub <span id="set-version">—</span></p>
   </div>
 </div>
 
@@ -394,8 +395,6 @@
   <div class="lo-body">
     <div class="lo-video hidden" id="lo-video">
       <video id="lo-video-el" muted playsinline></video>
-      <video id="room-remote-video" class="room-remote-video hidden" autoplay playsinline></video>
-      <canvas id="room-capture-canvas" class="room-capture-only" width="640" height="360"></canvas>
       <div class="lo-danmaku" id="lo-danmaku"></div>
       <div class="lo-gesture" id="lo-g-left"></div>
       <div class="lo-gesture right" id="lo-g-right"></div>
@@ -505,6 +504,7 @@
 
 <audio id="audio" preload="auto"></audio>
 <audio id="room-fallback-audio" preload="auto"></audio>
+<audio id="room-remote-audio" autoplay></audio>
 
 <!-- P2P 一起听 -->
 <div id="room-panel" class="modal hidden">
@@ -512,8 +512,9 @@
     <button class="modal-close" id="room-close" title="关闭">✕</button>
     <h3>P2P 一起听</h3>
     <div id="room-landing">
-      <p class="set-hint">优先 WebRTC 音视频直连；失败后自动使用房主自动开放的 LAN HTTP 回退。邀请码包含短期房间凭据，请勿公开分享。</p>
-      <p class="set-hint">已确认支持局域网连接，非局域网 P2P 能力待验证。</p>
+      <p class="set-hint">优先 WebRTC 音频直连；失败后自动使用房主开放的 LAN HTTP 回退。邀请码包含短期房间凭据，请勿公开分享。</p>
+      <p class="set-hint">同一局域网内的房间会自动出现在下面，直接点加入即可；跨网络时用邀请码。</p>
+      <div class="room-nearby" id="room-nearby"></div>
       <div class="set-row">
         <label for="room-nick">昵称</label>
         <input id="room-nick" type="text" maxlength="20" placeholder="房主 / 成员">
@@ -540,7 +541,7 @@
     </div>
 
     <div id="room-join" class="hidden">
-      <p class="set-hint">粘贴房主生成的邀请码，生成应答码后发回房主。已确认支持局域网连接，非局域网 P2P 能力待验证。</p>
+      <p class="set-hint">粘贴房主生成的邀请码，生成应答码后发回房主。同一局域网通常可直接从列表加入，无需邀请码。</p>
       <div class="room-sync" id="room-sync-member"></div>
       <textarea id="room-invite" class="room-code" spellcheck="false" placeholder="粘贴 MH1. 开头的邀请码"></textarea>
       <div class="set-actions">

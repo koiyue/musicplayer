@@ -25,6 +25,61 @@
   UI.open = openPanel;
   UI.close = closePanel;
 
+  // ---------- 局域网房间自动发现(常驻轮询: 房间开着也能接加入请求) ----------
+  let discoverTimer = null, discoverSeq = 0, discoverRooms = [];
+  function startDiscovery() {
+    if (discoverTimer) return;
+    const poll = async () => {
+      try {
+        const j = await fetch("/api/room/discovery?since=" + discoverSeq).then((r) => r.json());
+        if (j && j.ok) {
+          if (typeof j.seq === "number") discoverSeq = j.seq;
+          discoverRooms = j.rooms || [];
+          if (!$("room-panel").classList.contains("hidden")) renderNearby();
+          (j.events || []).forEach(dispatchSignal);
+        }
+      } catch (e) {}
+    };
+    poll();
+    discoverTimer = setInterval(poll, 2000);
+  }
+  UI.startDiscovery = startDiscovery;
+
+  // 组播信令分发: 房主接 join/answer, 成员接 offer
+  function dispatchSignal(ev) {
+    if (!ev || !ev.t) return;
+    if (ev.t === "join" && L.role === "host" && L.room && ev.room_id === L.room.room_id) {
+      if (L.offerFor) L.offerFor(ev).catch((e) => { if (window.console) console.warn("生成邀请码失败", e); });
+    } else if (ev.t === "offer" && L.role === "member" && ev.to === L.instId && L.acceptOffer) {
+      L.acceptOffer(ev).catch((e) => toast(e.message || String(e)));
+    } else if (ev.t === "answer" && L.role === "host" && L.room && ev.room_id === L.room.room_id) {
+      if (L.applyAnswer) L.applyAnswer(ev).catch((e) => { if (window.console) console.warn("应用应答码失败", e); });
+    }
+  }
+
+  function renderNearby() {
+    const box = $("room-nearby");
+    if (!box) return;
+    const self = L.role === "host" && L.room && L.room.room_id;
+    const rooms = (discoverRooms || []).filter((r) => r.room_id !== self);
+    if (!rooms.length) { box.innerHTML = ""; return; }
+    box.innerHTML = rooms.map((r, i) =>
+      '<button class="room-nearby-row" type="button" data-nearby="' + i + '">' +
+      '<span class="rn-name">' + esc(r.song || "空闲房间") + (r.artist ? " · " + esc(r.artist) : "") + "</span>" +
+      '<span class="rn-meta">' + (r.members || 1) + "/" + (r.max_members || 3) + " 人 ›</span></button>").join("");
+    box.onclick = async (e) => {
+      const row = e.target.closest("[data-nearby]");
+      if (!row) return;
+      const room = rooms[Number(row.getAttribute("data-nearby"))];
+      if (!room) return;
+      try {
+        await L.joinNearby(room);
+        toast("已发送加入请求，等待房主响应");
+        UI.render();
+      } catch (err) { toast(err.message || String(err)); }
+    };
+  }
+
   function membersHtml() {
     if (!L.members || !L.members.length) return '<span class="room-empty">暂无成员</span>';
     return L.members.map((m) => '<span class="room-member"><i></i>' + esc(m.nickname || m.member_id) +
@@ -42,9 +97,6 @@
     });
   };
 
-  const VIDEO_MODE = {
-    A: "视频已同步", B: "跟随房主画面（需手动播放）", C: "当前仅支持音频同步",
-  };
   const NET_TEXT = {
     detecting: "正在检测网络", lan: "局域网直连", wan: "跨网络直连",
     relay: "检测到中继（本版未配置 TURN，若出现 relay 需排查）",
@@ -53,10 +105,6 @@
   function networkLabel() {
     const n = L.network || {};
     return NET_TEXT[n.state || (L.active ? "lan" : "detecting")] || "网络状态待验证";
-  }
-  function videoLabel() {
-    const mode = (L.video && L.video.mode) || (L.role === "member" ? "C" : "B");
-    return VIDEO_MODE[mode] || VIDEO_MODE.C;
   }
   UI.setSoundButton = (on, reason) => {
     let box = $("room-video-host");
@@ -68,28 +116,19 @@
     }
     const names = {
       NotAllowedError: "浏览器自动播放拦截", not_ready: "播放器未准备完成",
-      media_error: "视频资源不可用", network: "网络缓冲超时", permission: "跨域或权限限制",
+      media_error: "音频资源不可用", network: "网络缓冲超时", permission: "跨域或权限限制",
     };
-    box.innerHTML = '<div><b>一起听视频</b></div><div class="set-hint">' +
-      esc(videoLabel()) + "</div>" + (reason ? '<div class="set-hint">原因：' + esc(names[reason] || reason) + "</div>" : "") +
-      '<button class="go-btn" id="room-video-start">点击开始播放</button>';
+    box.innerHTML = '<div><b>一起听音频</b></div><div class="set-hint">' +
+      "已连接房主音频" + "</div>" + (reason ? '<div class="set-hint">原因：' + esc(names[reason] || reason) + "</div>" : "") +
+      '<button class="go-btn" id="room-video-start">点击开始收听</button>';
     const btn = $("room-video-start");
     if (btn) btn.onclick = () => {
       if (L.playRemoteMedia) L.playRemoteMedia();
       box.remove();
     };
   };
-  UI.showRemoteVideo = () => {
-    const overlay = $("lyric-overlay"), box = $("lo-video"), v = $("room-remote-video");
-    if (overlay) overlay.classList.remove("hidden");
-    if (box) box.classList.remove("hidden");
-    if (v) v.classList.remove("hidden");
-    if ($("lo-lyric")) $("lo-lyric").classList.add("hidden");
-    UI.setSoundButton(true, L.video && L.video.failReason);
-  };
-  UI.renderSync = (c) => {
+  UI.showRemoteVideo = () => {};  UI.renderSync = (c) => {
     const staticBadges = '<span class="room-badge">' + esc(networkLabel()) + "</span>" +
-      '<span class="room-badge warn">' + esc(videoLabel()) + "</span>" +
       '<p class="set-hint room-video-note">已确认支持局域网连接，非局域网 P2P 能力待验证；本版未配置 TURN 中继。</p>';
     ["room-sync-host", "room-sync-member"].forEach((id) => {
       const el = $(id); if (!el) return;
@@ -120,10 +159,8 @@
         '<div class="room-badge">房间 ' + esc(L.room && L.room.room_id) + "</div>" +
         '<div class="room-badge">' + esc(networkLabel()) + "</div>" +
         '<div class="room-badge ' + (L.transport === "http" ? "warn" : "") + '">' +
-        esc(L.transport === "webrtc" ? "WebRTC 连接（音视频能力见下）" : "LAN HTTP 回退") +
+        esc(L.transport === "webrtc" ? "WebRTC 音频直连" : "LAN HTTP 回退") +
         " · seq " + L.seq + " · " + L.members.length + " 人</div>" +
-        '<div class="room-badge warn">' + esc(videoLabel()) + "</div>" +
-        '<p class="set-hint room-video-note">已确认支持局域网连接，非局域网 P2P 能力待验证；本版未配置 TURN 中继。</p>' +
         '<div class="room-members">' + membersHtml() + "</div>" +
         '<p class="set-hint">' + esc((L.room && L.room.fallback_urls || []).join(" / ")) + "</p>" +
         '<p class="set-hint">' + esc(L.room && L.room.firewall_hint) + "</p>" +
@@ -206,4 +243,5 @@
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", bind);
   else bind();
+  startDiscovery();
 })();

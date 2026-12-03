@@ -574,8 +574,17 @@ body:not(.show-queue) #playlist-panel { display: none; }
 .room-chat-input input:focus { border-color: var(--accent); }
 .room-chat-input .go-btn { height: 38px; padding: 0 16px; }
 .room-sound-btn { position: fixed; right: 24px; bottom: 90px; z-index: 950; }
-.room-remote-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; z-index: 2; }
-.room-capture-only { position: absolute; left: -10px; top: -10px; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.room-nearby { display: flex; flex-direction: column; gap: 6px; margin: 0 0 14px; }.room-nearby-row {
+  display: flex; justify-content: space-between; align-items: center; gap: 10px;
+  width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--bg3); color: var(--fg); font-size: calc(13px * var(--font-scale));
+  font-family: inherit; text-align: left; cursor: pointer;
+}
+.room-nearby-row:hover { border-color: var(--accent); }
+.room-nearby-row .rn-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.room-nearby-row .rn-meta { flex: none; color: var(--fg-dim); font-size: calc(11px * var(--font-scale)); }
+.set-version { margin: 14px 0 0; text-align: center; opacity: .55; font-size: calc(11px * var(--font-scale)); }
+#room-remote-audio { display: none; }
 #room-fallback-audio { display: none; }
 
 /* ---------- 长按菜单 ---------- */

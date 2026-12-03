@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import netease, qq, migu, bilibili, douyin, asr, common
+from . import netease, qq, migu, bilibili, douyin, asr, common, discovery
 from .common import UA
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -823,6 +823,49 @@ _ROOM_RFC1918 = tuple(ipaddress.ip_network(x) for x in
 _room_cond = threading.Condition(threading.RLock())
 _room_state = None
 _room_stopping = []
+_room_beacon_started = False
+
+
+def _room_beacon_info(room):
+    with _room_cond:
+        state = room.state if isinstance(room.state, dict) else {}
+        song = state.get("song") if isinstance(state.get("song"), dict) else {}
+        return {
+            "room_id": room.room_id,
+            "host_id": room.host_id,
+            "epoch": room.epoch,
+            "room_port": room.room_port,
+            "fallback_urls": list(room.fallback_urls),
+            "lan_available": bool(room.lan_available),
+            "members": len(room.members),
+            "max_members": room.max_members,
+            "song": song.get("title") or "",
+            "artist": song.get("artist") or "",
+            "status": state.get("status") or "idle",
+        }
+
+
+def _room_beacon():
+    """房主在线时每 3 秒广播房间 beacon, 供局域网内其他实例直接发现并加入."""
+    while True:
+        time.sleep(3.0)
+        room = _room_state
+        if room is None:
+            continue
+        try:
+            discovery.beacon(_room_beacon_info(room))
+        except Exception:
+            continue
+
+
+def _room_start_beacon():
+    global _room_beacon_started
+    if _room_beacon_started:
+        return
+    _room_beacon_started = True
+    # 即使还没创建房间也先监听组播, 这样房主端能收到其他人的 join 请求
+    discovery.start()
+    threading.Thread(target=_room_beacon, daemon=True).start()
 
 
 class RoomState:
@@ -856,6 +899,69 @@ class RoomState:
         self.fallback_urls = []
         self.loopback_url = ""
         self.start_error = ""
+        self.saved_at = 0.0
+
+
+ROOM_STATE_FILE = os.path.join(DATA_DIR, "room.json")
+
+
+def _room_save_locked(room, force=False):
+    """把房间持久化到 data/room.json, 关闭应用后还能恢复同一个房间.
+
+    只有纯进度更新走 2 秒节流; 切歌/播放状态变化必须立即落盘,
+    否则刚切歌就退出会丢失当前歌曲。
+    """
+    now = time.time()
+    if not force and now - room.saved_at < 2.0:
+        return
+    room.saved_at = now
+    data = {
+        "room_id": room.room_id,
+        "host_id": room.host_id,
+        "epoch": room.epoch,
+        "secret": base64.b64encode(room.room_secret).decode("ascii"),
+        "seq": room.seq,
+        "rev": room.rev,
+        "state": room.state,
+        "members": room.members,
+        "chat_tail": room.chat_tail[-50:],
+        "slots": [{"slot": s["slot"], "member_id": s["member_id"]}
+                  for s in room.slots],
+        "saved_at": now,
+    }
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        tmp = ROOM_STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, ROOM_STATE_FILE)
+    except Exception:
+        pass
+
+
+def _room_drop_saved():
+    try:
+        os.remove(ROOM_STATE_FILE)
+    except OSError:
+        pass
+
+
+def _room_restore_on_boot():
+    """启动时恢复上次没解散的房间: 重新监听端口并广播, 成员可直接连回."""
+    global _room_state
+    with _room_cond:
+        if _room_state is not None:
+            return
+        room = _room_restore_locked()
+        if room is None:
+            return
+        _room_state = room
+        _room_cond.notify_all()
+    try:
+        _room_save_locked(room, force=True)
+        discovery.beacon(_room_beacon_info(room))
+    except Exception:
+        pass
 
 
 def _room_refresh_slot(room, slot):
@@ -1015,17 +1121,63 @@ def _room_start_locked(room):
     return True
 
 
+def _room_restore_locked():
+    """启动时恢复上次未解散的房间: 复用 room_id/密钥/播放状态, 端口重新监听.
+
+    成员侧保存的邀请码里有 room_id 与 epoch, 只要房间没解散, 重新打开应用后仍能连上。
+    """
+    try:
+        with open(ROOM_STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not data.get("room_id"):
+        return None
+    room = RoomState(epoch=int(data.get("epoch") or 1))
+    try:
+        room.room_id = str(data["room_id"])
+        room.host_id = str(data.get("host_id") or room.host_id)
+        room.room_secret = base64.b64decode(data.get("secret") or "") or room.room_secret
+        room.seq = int(data.get("seq") or 0)
+        room.rev = int(data.get("rev") or 0)
+        room.state = data.get("state") if isinstance(data.get("state"), dict) else {}
+        room.members = data.get("members") if isinstance(data.get("members"), list) else []
+        room.chat_tail = data.get("chat_tail") if isinstance(data.get("chat_tail"), list) else []
+    except Exception:
+        return None
+    # 席位 member_id 必须沿用, 否则已发出去的邀请码对不上
+    room.slots = []
+    saved = data.get("slots") if isinstance(data.get("slots"), list) else []
+    for i in range(1, ROOM_MAX_MEMBERS + 1):
+        old = next((s for s in saved if int(s.get("slot") or 0) == i), None)
+        slot = {"slot": i,
+                "member_id": str((old or {}).get("member_id") or secrets.token_urlsafe(9)),
+                "grant": "", "exp": 0, "nonce": ""}
+        room.slots.append(slot)
+        _room_refresh_slot(room, slot)
+    if not _room_start_locked(room):
+        return None
+    return room
+
+
 def _room_local(reset):
     global _room_state
     with _room_cond:
         room = _room_state
+        restored = False
         if room is None:
-            room = RoomState(epoch=1)
-            _room_state = room
-            _room_new_slots(room)
-            if not _room_start_locked(room):
-                _room_state = None
-                return {"ok": False, "error": "无法启动房间监听: " + room.start_error}
+            # reset=1 表示显式新建房间, 不复用磁盘上的旧房间
+            room = None if reset else _room_restore_locked()
+            if room is not None:
+                _room_state = room
+                restored = True
+            else:
+                room = RoomState(epoch=1)
+                _room_state = room
+                _room_new_slots(room)
+                if not _room_start_locked(room):
+                    _room_state = None
+                    return {"ok": False, "error": "无法启动房间监听: " + room.start_error}
         elif reset:
             old_room = room
             room = RoomState(epoch=old_room.epoch + 1)
@@ -1043,7 +1195,15 @@ def _room_local(reset):
         for slot in room.slots:
             if slot["exp"] - now < 30:
                 _room_refresh_slot(room, slot)
-        return {"ok": True, "room_id": room.room_id, "host_id": room.host_id,
+        _room_save_locked(room, force=True)
+        _room_start_beacon()
+        # 新建/恢复后立刻广播一次, 不必等下一个 3 秒周期
+        try:
+            discovery.beacon(_room_beacon_info(room))
+        except Exception:
+            pass
+        return {"ok": True, "restored": restored,
+                "room_id": room.room_id, "host_id": room.host_id,
                 "epoch": room.epoch, "max_members": room.max_members,
                 "room_port": room.room_port, "loopback_url": room.loopback_url,
                 "fallback_urls": list(room.fallback_urls),
@@ -1169,6 +1329,10 @@ def _room_commit(body):
             room.chat_tail = copy.deepcopy(chat[-50:])
             room.generation = gen
             room.transport = transport
+            # anchor 每 2 秒一次, 只在歌曲或状态发生变化时落盘
+            changed = (state.get("song_key") != (prev.get("song_key") if isinstance(prev, dict) else None)
+                       or state.get("status") != (prev.get("status") if isinstance(prev, dict) else None))
+            _room_save_locked(room, force=changed)
             _room_cond.notify_all()
             return {"ok": True, "event": ev, "seq": room.seq, "rev": room.rev}
         seq = max(want, room.seq + 1)
@@ -1190,6 +1354,8 @@ def _room_commit(body):
         room.chat_tail = copy.deepcopy(chat[-50:])
         room.generation = gen
         room.transport = transport
+        # 正常 commit(切歌/播放/暂停/拖动)立即落盘
+        _room_save_locked(room, force=True)
         _room_cond.notify_all()
     return {"ok": True, "event": ev, "seq": seq, "rev": seq}
 
@@ -1222,7 +1388,9 @@ def _room_close():
         if room is not None:
             _room_cond.notify_all()
             _room_stop_servers(room.servers, room.room_port)
-        return {"ok": True}
+    # 解散后删除持久化文件, 下次启动不会恢复这个房间
+    _room_drop_saved()
+    return {"ok": True}
 
 
 def _room_verify_locked(room, token):
@@ -1821,6 +1989,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"code": 0, "message": "扫码状态由桌面客户端监控"})
         if path == "/api/sources":
             return self._send(200, {"sources": list(SRC.keys())})
+        if path == "/api/version":
+            from .version import VERSION
+            return self._send(200, {"version": VERSION})
+        if path == "/api/room/discovery":
+            try:
+                since = int(g("since", "0") or 0)
+            except ValueError:
+                since = 0
+            return self._send(200, discovery.events(since))
+        if path == "/api/room/discovery/status":
+            return self._send(200, discovery.status())
         if path == "/api/fonts":
             return self._send(200, {"families": list(FONT_FAMILIES),
                                     "lyrics_min": 16, "lyrics_max": 72})
@@ -2009,6 +2188,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/room/commit":
             out = _room_commit(body)
             return self._send(200 if out.get("ok") else 400, out)
+        if path == "/api/room/discovery":
+            if body.get("t") not in ("join", "offer", "answer", "bye"):
+                return self._send(400, {"ok": False, "error": "类型无效"})
+            return self._send(200, {"ok": discovery.send(body)})
         if path == "/api/queue":
             err = _validate_queue(body)
             if err:
@@ -2627,6 +2810,10 @@ def serve_auto(preferred=8787):
     os.makedirs(DATA_DIR, exist_ok=True)
     common.configure_proxy(_load_settings().get("proxy"))
     _dl_restore()
+    try:
+        _room_start_beacon()
+    except Exception:
+        pass
     last = None
     for p in [preferred] + [preferred + i for i in range(1, 20)] + [0]:
         try:
@@ -2643,6 +2830,12 @@ def serve(port):
     os.makedirs(DATA_DIR, exist_ok=True)
     common.configure_proxy(_load_settings().get("proxy"))
     _dl_restore()
+    # 启动即开始组播监听; 若上次房间没解散则自动恢复并继续广播
+    try:
+        _room_start_beacon()
+        _room_restore_on_boot()
+    except Exception:
+        pass
     httpd = _ExclusiveServer(("127.0.0.1", port), Handler)
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()

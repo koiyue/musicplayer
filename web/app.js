@@ -263,7 +263,7 @@ function roomApplyIntent(p) {
       settings.rate = Number(pl.rate) || 1;
       audio.playbackRate = settings.rate;
       $("lo-video-el").playbackRate = settings.rate;
-      $("room-remote-video").playbackRate = settings.rate;
+      $("room-remote-audio").playbackRate = settings.rate;
       $("room-fallback-audio").playbackRate = settings.rate;
     }
     else if (t === "set_mode") { state.mode = pl.mode || state.mode; $("btn-mode").innerHTML = MODES[state.mode].icon; }
@@ -321,6 +321,7 @@ function roomApplyIntent(p) {
       drift_ms: 0, correction: "none",
     }));
     renderQueue(); markPlayingRows();
+    if (window.Listen && window.Listen.saveRoomQueue) window.Listen.saveRoomQueue();
   });
 }
 function roomSnapshot() {
@@ -384,7 +385,7 @@ function roomApplyState(st) {
     settings.rate = Number(raw.rate || 1) || 1;
     audio.playbackRate = settings.rate;
     $("lo-video-el").playbackRate = settings.rate;
-    $("room-remote-video").playbackRate = settings.rate;
+    $("room-remote-audio").playbackRate = settings.rate;
     $("room-fallback-audio").playbackRate = settings.rate;
     const loSpeed = $("lo-speed");
     if (loSpeed) loSpeed.value = String(settings.rate);
@@ -416,14 +417,11 @@ function roomApplyState(st) {
         if (audio.hasAttribute("src")) { audio.pause(); audio.removeAttribute("src"); audio.load(); }
         const vel = $("lo-video-el");
         if (vel && vel.getAttribute("src")) { vel.pause(); vel.removeAttribute("src"); vel.load(); }
-        if (s.source === "bilibili" && window.ListenUI && window.ListenUI.showRemoteVideo)
-          window.ListenUI.showRemoteVideo();
       }
       if (desktopLyrics.enabled) desktopBeginSong(s);
       if (lyricOpen) {
         if (Listen.role === "host" && s.source !== "bilibili") setupVideo(s);
-        else if (Listen.role !== "host" && window.ListenUI && window.ListenUI.showRemoteVideo)
-          window.ListenUI.showRemoteVideo();
+        else if (Listen.role !== "host") setupVideo(s);
       }
       loadLyrics(s);
     }
@@ -433,6 +431,10 @@ function roomApplyState(st) {
     if (modeBtn) { modeBtn.innerHTML = MODES[state.mode].icon; modeBtn.title = MODES[state.mode].name; }
     Listen.suppressPersist = false;
     roomTick();
+    // 房间内列表变化也要落到房间自己的存储里
+    if (window.Listen && window.Listen.active && window.Listen.saveRoomQueue) {
+      window.Listen.saveRoomQueue();
+    }
   });
 }
 window.MusicHubPlayer = {
@@ -450,6 +452,7 @@ window.MusicHubPlayer = {
   songKey: songKey,
   state: state,
   audio: audio,
+  renderLists: () => { renderQueue(); markPlayingRows(); },
 };
 window.toast = toast;
 window.esc = esc;
@@ -583,6 +586,11 @@ function flushPendingSaves() {
 }
 function saveQueue() {
   if (window.Listen && window.Listen.suppressPersist) return;
+  // 房间内有独立播放列表, 不写入日常队列, 改存房间自己的列表
+  if (roomActive()) {
+    if (window.Listen && window.Listen.saveRoomQueue) window.Listen.saveRoomQueue();
+    return;
+  }
   userTouchedQueue = true;
   pendingQueueBody = queueBody();
   clearTimeout(saveTimer);
@@ -988,6 +996,7 @@ function renderSettingsFormDefault() {
   refreshSetSelects();
 }
 async function openSettings() {
+  loadVersion();
   const nativeFont = {};
   const apiObj = desktopApi();
   if (apiObj && typeof apiObj.desktop_lyrics_state === "function") {
@@ -1021,6 +1030,19 @@ async function openSettings() {
   memStatsTimer = setInterval(refreshMemStats, 3000);
 }
 let memStatsTimer = null;
+let appVersion = "";
+async function loadVersion() {
+  const el = $("set-version");
+  if (!el) return;
+  if (appVersion) { el.textContent = appVersion; return; }
+  try {
+    const j = await api("/api/version");
+    appVersion = j.version || "—";
+  } catch (e) {
+    appVersion = "—";
+  }
+  el.textContent = appVersion;
+}
 async function refreshMemStats() {
   const apiObj = desktopApi();
   if (!apiObj || typeof apiObj.memory_stats !== "function") {
@@ -2834,7 +2856,11 @@ function renderQueue() {
   const q = vq();
   $("pl-count").textContent = q.length;
   const ttl = document.querySelector(".pl-title");
-  if (ttl) ttl.textContent = (state.feedMode && !showMain) ? "当前视频列表" : "播放列表";
+  if (ttl) {
+    // 一起听期间列表是房间的独立列表, 标题标明避免和日常列表混淆
+    if (roomActive()) ttl.textContent = state.feedMode && !showMain ? "当前视频列表（一起听）" : "一起听播放列表";
+    else ttl.textContent = (state.feedMode && !showMain) ? "当前视频列表" : "播放列表";
+  }
   box.innerHTML = "";
   if (!q.length) {
     box.innerHTML = showMain ? '<div class="pl-empty">播放列表为空<br>点击歌曲行的 ＋ 加入</div>'
@@ -6170,6 +6196,7 @@ async function boot() {
   applySkinSettings(settings.skin);
   $("btn-mode").innerHTML = MODES[state.mode].icon;
   renderQueue();
+  loadVersion();
   refreshLoginState();
   showMusicHome(state.source);
   try {
