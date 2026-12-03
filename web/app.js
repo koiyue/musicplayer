@@ -1147,8 +1147,25 @@ function showEmpty(html) {
   e.innerHTML = html || DEFAULT_EMPTY;
 }
 
+// 列表去重: 上游接口同一页可能返回同一条(推荐/歌单/新歌合并), 按 songKey 保序去重,
+// 避免界面上出现两条一模一样的歌曲, 也避免它们被当作两首写进播放列表。
+function uniqueSongs(list) {
+  if (!Array.isArray(list) || list.length < 2) return list || [];
+  const seen = new Set();
+  const out = [];
+  list.forEach((s) => {
+    const k = songKey(s);
+    if (!k || seen.has(k)) return;
+    seen.add(k);
+    out.push(s);
+  });
+  return out;
+}
+
 function renderSongs(songs, opts) {
   opts = opts || {};
+  songs = uniqueSongs(songs);
+  if (opts.songs) opts.songs = uniqueSongs(opts.songs);
   const e = $("empty");
   e.classList.add("hidden");
   e.innerHTML = "";
@@ -2713,7 +2730,7 @@ function curSong() { return state.index >= 0 ? aq()[state.index] : null; }
 // 推荐流播放: 进入 feed 模式, 用独立的当前视频列表作为前后切换序列(不占用/不修改播放列表)
 // lockExtend=true 表示列表是固定集合(如收藏), 播到末尾不再自动续拉推荐
 function playFeed(s, list, lockExtend) {
-  const copyList = (list || []).map((x) => JSON.parse(JSON.stringify(x)));
+  const copyList = uniqueSongs((list || []).map((x) => JSON.parse(JSON.stringify(x))));
   roomIntent("feed_enter", { song: JSON.parse(JSON.stringify(s)), list: copyList,
                              lock: !!lockExtend }, () => {
     userTouchedQueue = true;   // 进入推荐流也算用户操作, 启动恢复不得覆盖

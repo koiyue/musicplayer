@@ -91,7 +91,24 @@ function rowHtml(s, i) {
     '<div class="s">' + esc((s.artist || "未知") + " · " + (SRC_NAME[s.source] || s.source || "")) + "</div></div>" +
     '<div class="dur">' + (s.duration ? fmt(s.duration) : "") + "</div></div>";
 }
+/* ---------------- 列表去重 ---------------- */
+// 上游接口同一页可能返回同一条(推荐/歌单/搜索合并), 按歌曲身份保序去重,
+// 否则界面会出现两条一模一样的歌曲, 播放时还会被当成两首写进队列。
+function uniqueSongs(list) {
+  if (!Array.isArray(list) || list.length < 2) return list || [];
+  const seen = new Set();
+  const out = [];
+  list.forEach((s) => {
+    const k = songKey(s);
+    if (!k || seen.has(k)) return;
+    seen.add(k);
+    out.push(s);
+  });
+  return out;
+}
+
 function renderList(songs, title, opts) {
+  songs = uniqueSongs(songs);
   state.viewSongs = songs || [];
   if (!songs || !songs.length) {
     $("view").innerHTML = '<div class="loading">没有内容</div>';
@@ -298,7 +315,7 @@ async function doSearch(kw, srcOverride) {
   try {
     const j = await api("/api/search?source=" + encodeURIComponent(src) +
       "&keyword=" + encodeURIComponent(kw) + "&limit=40");
-    const songs = j.songs || [];
+    const songs = uniqueSongs(j.songs || []);
     state.searchSongs = songs;
     $("sresults").innerHTML = songs.length
       ? songs.map(rowHtml).join("")
@@ -557,8 +574,18 @@ function openQueue() {
 let lpTimer = null, lpStart = null, lpMoved = false, suppressClick = false;
 let menuActions = [];
 
+// 歌曲身份: 音源 + ID + extra(键序无关), 与后端口径一致;
+// 用 JSON.stringify 直接比较 extra 会因键顺序不同把同一首歌判成两首。
+function canonJson(v) {
+  if (Array.isArray(v)) return "[" + v.map(canonJson).join(",") + "]";
+  if (v && typeof v === "object") {
+    return "{" + Object.keys(v).sort().map((k) =>
+      JSON.stringify(k) + ":" + canonJson(v[k])).join(",") + "}";
+  }
+  return JSON.stringify(v === undefined ? null : v);
+}
 function songKey(s) {
-  return (s.source || "") + ":" + s.id + ":" + JSON.stringify(s.extra || {});
+  return (s.source || "") + ":" + s.id + ":" + canonJson(s.extra || {});
 }
 function suppressNextClick() {
   suppressClick = true;
