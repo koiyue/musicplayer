@@ -244,4 +244,8 @@
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", bind);
   else bind();
   startDiscovery();
+  // 房主: 启动时若上次房间没解散, 自动回到一起听
+  setTimeout(() => {
+    if (L && L.restoreHostRoom) L.restoreHostRoom();
+  }, 1200);
 })();

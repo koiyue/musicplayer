@@ -1160,17 +1160,48 @@ def _room_restore_locked():
     return room
 
 
+def _room_status():
+    """查询当前房间. 若磁盘上有未解散的房间但还没加载, 顺手恢复, 保证房主总能接管."""
+    global _room_state
+    with _room_cond:
+        room = _room_state
+        if room is None and os.path.exists(ROOM_STATE_FILE):
+            room = _room_restore_locked()
+            if room is not None:
+                _room_state = room
+                _room_cond.notify_all()
+                try:
+                    discovery.beacon(_room_beacon_info(room))
+                except Exception:
+                    pass
+        if room is None:
+            return {"ok": True, "active": False, "saved": False}
+        return {"ok": True, "active": True,
+                "room_id": room.room_id, "host_id": room.host_id,
+                "epoch": room.epoch, "seq": room.seq, "rev": room.rev,
+                "state": copy.deepcopy(room.state),
+                "members": copy.deepcopy(room.members),
+                "chat_tail": copy.deepcopy(room.chat_tail[-50:]),
+                "room_port": room.room_port, "loopback_url": room.loopback_url,
+                "fallback_urls": list(room.fallback_urls),
+                "lan_available": bool(room.lan_available),
+                "max_members": room.max_members,
+                "firewall_hint": room.firewall_hint}
+
+
 def _room_local(reset):
     global _room_state
     with _room_cond:
         room = _room_state
         restored = False
+        existing = room is not None
         if room is None:
             # reset=1 表示显式新建房间, 不复用磁盘上的旧房间
             room = None if reset else _room_restore_locked()
             if room is not None:
                 _room_state = room
                 restored = True
+                existing = True
             else:
                 room = RoomState(epoch=1)
                 _room_state = room
@@ -1202,7 +1233,10 @@ def _room_local(reset):
             discovery.beacon(_room_beacon_info(room))
         except Exception:
             pass
-        return {"ok": True, "restored": restored,
+        return {"ok": True, "restored": restored or existing,
+                "members": copy.deepcopy(room.members),
+                "chat_tail": copy.deepcopy(room.chat_tail[-50:]),
+                "seq": room.seq, "rev": room.rev,
                 "room_id": room.room_id, "host_id": room.host_id,
                 "epoch": room.epoch, "max_members": room.max_members,
                 "room_port": room.room_port, "loopback_url": room.loopback_url,
@@ -1946,6 +1980,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._send(500, {"ok": False, "error": str(e)})
             return self._send(200 if out.get("ok") else 500, out)
+        if path == "/api/room/status":
+            return self._send(200, _room_status())
         if path == "/api/room/grant":
             try:
                 slot = int(g("slot", "1") or 1)

@@ -406,45 +406,93 @@
   async function createRoom(reset) {
     const j = await fetch("/api/room/local?reset=" + (reset ? "1" : "0")).then((r) => r.json());
     if (!j.ok) throw new Error(j.error || "创建房间失败");
+    applyHostRoom(j, true);
+    return j;
+  }
+  L.createRoom = createRoom;
+
+  /** 把后端房间数据接入为当前房主状态; freshCommit=false 表示恢复已有房间, 不覆盖已有播放状态 */
+  function applyHostRoom(j, freshCommit) {
     L.role = "host"; L.active = true; L.room = j; L.member_id = j.host_id;
-    L.members = [{ member_id: j.host_id, nickname: "房主", role: "host", online: true }];
+    L.members = (j.members && j.members.length) ? j.members.slice()
+      : [{ member_id: j.host_id, nickname: "房主", role: "host", online: true }];
     L.slots = j.slots.map((s) => ({ slot: s.slot, member_id: s.member_id,
                                     grant: s.grant, state: "pending", pc: null, dc: null,
                                     offer: "", answer: "" }));
     L.base = j.loopback_url; L.fallback_urls = j.fallback_urls || [];
     L.transport = "webrtc"; L.fallbackReason = "";
-    L.generation += 1; L.chat = [];
-    L.seq = 0; L.rev = 0; L.lastEvent = null; L.hostProposalSeq = 0;
+    L.generation += 1; L.chat = j.chat_tail || [];
+    L.seq = j.seq || 0; L.rev = j.rev || 0;
+    L.lastEvent = null; L.hostProposalSeq = 0;
     L.failReason = ""; L.userActivated = false;
     enterRoomQueue();
     L.network = { state: "detecting", reason: "", candTypes: [], relaySeen: false,
                   connectMs: 0, rttMs: 0, reconnectCount: 0, lastFailure: "", startedAt: Date.now() };
     startTimelineTicker();
-    const st = snapshot(); updateTimeline(st);
-    const initial = { v: ROOM_VERSION, room_id: j.room_id, seq: 1, rev: 1,
-      state_hash: await stateHash(st), type: "commit", actor: j.host_id, ts: now(), transport: L.transport,
-      song_key: st.song_key || "", song_rev: Number(st.song_rev) || 0,
-      state_seq: Number(st.state_seq) || 1, status: st.status || "idle",
-      anchor_wall_ms: Number(st.anchor_wall_ms) || Date.now(),
-      server_time_ms: 0,
-      payload: { proposal: { type: "state" }, state: st } };
-    const r = await fetch("/api/room/commit", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ event: initial, state: st, members: L.members, chat_tail: [],
-                             transport: L.transport, generation: L.generation }) });
-    const commit = await r.json();
-    if (commit.ok && commit.event) {
-      L.seq = commit.seq; L.rev = commit.rev;
-      L.lastEvent = Object.assign({}, initial, { seq: commit.seq, rev: commit.rev });
-    } else {
-      L.seq = 1; L.rev = 1; L.lastEvent = initial;
-    }
     startHostProposalPoll();
     startAnchor();
-    try { await hostTracks(); } catch (e) { toast("音频捕获不可用，将尝试 LAN 回退：" + e.message); enableHttpFallback("media_capture_failed"); }
+    try { hostTracks().catch(() => {}); } catch (e) {}
+    if (!freshCommit && j.state && window.MusicHubPlayer) {
+      // 恢复房间: 把持久化的歌曲/进度重新挂到播放器上, 并直接续播(不等用户操作)
+      try {
+        window.MusicHubPlayer.apply(j.state);
+        window.MusicHubPlayer.setTimeline(Object.assign({}, j.state, {
+          anchor_wall_ms: Date.now(), server_time_ms: 0, reason: "room_restored",
+        }), { render: true });
+      } catch (e) {}
+      if (j.state.playing) {
+        const audio = window.MusicHubPlayer.audio;
+        const st = window.MusicHubPlayer.state;
+        if (audio && st && st.queue && st.queue.length) {
+          audio.play().catch(() => {});
+        }
+      }
+    }
     if (window.ListenUI) window.ListenUI.render();
-    return j;
+    if (!freshCommit) return;
+    // 新建房间才需要把当前快照提交为初始状态
+    (async () => {
+      const st = snapshot(); updateTimeline(st);
+      const initial = { v: ROOM_VERSION, room_id: j.room_id, seq: 1, rev: 1,
+        state_hash: await stateHash(st), type: "commit", actor: j.host_id, ts: now(),
+        transport: L.transport,
+        song_key: st.song_key || "", song_rev: Number(st.song_rev) || 0,
+        state_seq: Number(st.state_seq) || 1, status: st.status || "idle",
+        anchor_wall_ms: Number(st.anchor_wall_ms) || Date.now(),
+        server_time_ms: 0,
+        payload: { proposal: { type: "state" }, state: st } };
+      try {
+        const r = await fetch("/api/room/commit", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ event: initial, state: st, members: L.members,
+                                 chat_tail: [], transport: L.transport,
+                                 generation: L.generation }) });
+        const commit = await r.json();
+        if (commit.ok && commit.event) {
+          L.seq = commit.seq; L.rev = commit.rev;
+          L.lastEvent = Object.assign({}, initial, { seq: commit.seq, rev: commit.rev });
+        } else {
+          L.seq = 1; L.rev = 1; L.lastEvent = initial;
+        }
+      } catch (e) {}
+      if (window.ListenUI) window.ListenUI.render();
+    })();
   }
-  L.createRoom = createRoom;
+
+  /** 启动时若后端仍有未解散的房间, 房主强制恢复到该房间(不询问, 直接接管播放) */
+  async function restoreHostRoom() {
+    if (L.active) return false;
+    try {
+      const st = await fetch("/api/room/status").then((r) => r.json());
+      if (!st || !st.active) return false;
+      applyHostRoom(st, false);
+      toast("已恢复上次的一起听房间");
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+  L.restoreHostRoom = restoreHostRoom;
 
   async function makeOffer(slot, targetId) {
     const s = L.slots[slot - 1];
