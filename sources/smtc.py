@@ -40,7 +40,7 @@ _MEDIA_TYPE = "Windows.Media.MediaPlaybackType, Windows.Media, ContentType=Windo
 _MEDIA_STATUS = "Windows.Media.MediaPlaybackStatus, Windows.Media, ContentType=WindowsRuntime"
 
 _smtc = {"controls": None, "display": None, "lock": threading.RLock(),
-         "hwnd": None, "last": {}, "started": False, "error": ""}
+         "hwnd": None, "last": {}, "started": False, "error": "", "meta": None}
 _combase = None
 _user32 = None
 
@@ -160,23 +160,34 @@ def _app_icon_png():
 
 
 def _apply_controls(controls, display, info, state, position):
-    """把前端传来的歌曲/播放状态写入 Windows 媒体控件."""
-    display.Type = _enum(_MEDIA_TYPE, "Music")
-    try:
-        display.AppMediaId = AUMID
-    except Exception:
-        pass
-    _set_app_icon(display)
-    props = display.MusicProperties
-    props.Title = str(info.get("title") or "未在播放")[:128]
-    props.Artist = str(info.get("artist") or "—")[:128]
-    props.AlbumTitle = str(info.get("album") or "MusicHub")[:128]
-    try:
-        props.AlbumArtist = "MusicHub"
-    except Exception:
-        pass
-    _set_thumbnail(display, info.get("artwork"))
-    display.Update()
+    """把前端传来的歌曲/播放状态写入 Windows 媒体控件.
+
+    重新给 Thumbnail 赋值会让卡片重新解码图片, 期间显示占位图, 表现为封面闪烁;
+    而进度条更新每秒都会推一次。所以元数据只在歌曲/封面真正变化时写入,
+    其余时刻只更新播放状态和时间轴。
+    """
+    meta = (info.get("title"), info.get("artist"), info.get("album"), info.get("artwork"))
+    if meta != _smtc.get("meta"):
+        _smtc["meta"] = meta
+        display.Type = _enum(_MEDIA_TYPE, "Music")
+        try:
+            display.AppMediaId = AUMID
+        except Exception:
+            pass
+        props = display.MusicProperties
+        props.Title = str(info.get("title") or "未在播放")[:128]
+        props.Artist = str(info.get("artist") or "—")[:128]
+        props.AlbumTitle = str(info.get("album") or "MusicHub")[:128]
+        try:
+            props.AlbumArtist = "MusicHub"
+        except Exception:
+            pass
+        # 有封面用封面, 没有才退回应用图标; 两者都只在元数据变化时设置
+        if info.get("artwork"):
+            _set_thumbnail(display, info.get("artwork"))
+        else:
+            _set_app_icon(display)
+        display.Update()
     controls.IsEnabled = True
     controls.IsPlayEnabled = True
     controls.IsPauseEnabled = True
