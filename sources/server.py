@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """本地 HTTP 服务: 标准库 http.server, 提供 /api/* 音源接口 + /proxy 音频代理 + 静态前端."""
 import base64
+import contextlib
 import copy
 import hashlib
 import hmac
+import http.client
 import inspect
 import ipaddress
 import json
@@ -11,14 +13,17 @@ import os
 import re
 import secrets
 import socket
+import sqlite3
+import ssl
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import netease, qq, migu, bilibili, douyin, asr, common, discovery
+from . import netease, qq, migu, bilibili, douyin, douyu, asr, common, discovery, watch, watch_relay, media_cache, secure_store
 from .common import UA
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -33,7 +38,12 @@ DATA_DIR = (os.path.abspath(os.path.expanduser(os.environ["MUSICHUB_DATA_DIR"]))
 SKIN_DIR = os.path.join(DATA_DIR, "skins")
 QUEUE_FILE = os.path.join(DATA_DIR, "queue.json")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+WATCH_PROFILE_FILE = os.path.join(DATA_DIR, "watch_profile.json")
+WATCH_KOOK_OWNERS_FILE = os.path.join(DATA_DIR, "watch_kook_owners.json")
+WATCH_KOOK_MEMBERS_FILE = os.path.join(DATA_DIR, "watch_kook_members.json")
 PLAYLISTS_FILE = os.path.join(DATA_DIR, "playlists.json")
+SEARCH_HISTORY_DB = os.path.join(DATA_DIR, "search_history.db")
+SEARCH_HISTORY_LEGACY_JSON = os.path.join(DATA_DIR, "search_history.json")
 DY_FAVORITES_PID = "dy_favorites"
 DL_DIR = os.path.join(DATA_DIR, "downloads")
 DL_FILE = os.path.join(DL_DIR, "index.json")
@@ -50,9 +60,20 @@ SKIN_TYPES = {
 }
 SKIN_MAX = 256 * 1024 * 1024
 
-# 本地 API 访问令牌: 每次启动随机生成, 注入到 index.html, 前端经请求头/查询参数带回.
-# 跨域网页拿不到该令牌(服务不再返回 CORS 头), 无法调用本地 API.
+# 本地 API 访问令牌与网页入口随机码: 每次启动随机生成.
+# - ENTRY_CODE 用于构成当次启动专属网页入口 /app/<ENTRY_CODE>/, 拒绝根路径与静态资源盲扫探测.
+# - TOKEN 仅注入到合法入口页中, 跨域网页无法读取且无 CORS 头, 无法调用本地 API.
 TOKEN = secrets.token_urlsafe(24)
+ENTRY_CODE = secrets.token_urlsafe(16)
+ENTRY_PREFIX = "/app/" + ENTRY_CODE
+
+
+def entry_path():
+    return ENTRY_PREFIX + "/"
+
+
+def entry_url(port):
+    return "http://127.0.0.1:%d%s" % (int(port), entry_path())
 # 图片代理白名单(B站封面防盗链); 只允许这些域名及其子域
 IMG_HOSTS = ("hdslb.com", "biliimg.com", "bilibili.com",
              "music.126.net", "p1.music.126.net", "p2.music.126.net",
@@ -60,7 +81,8 @@ IMG_HOSTS = ("hdslb.com", "biliimg.com", "bilibili.com",
              "migu.cn", "miguvideo.com",
              "bytecdn.cn", "byteimg.com", "douyincdn.com", "douyinpic.com",
              "douyinstatic.com", "ixigua.com",
-             "pstatp.com", "snssdk.com", "iesdouyin.com")
+             "pstatp.com", "snssdk.com", "iesdouyin.com",
+             "douyucdn.cn", "douyu.com")
 IMG_MAX = 10 * 1024 * 1024
 
 SRC = {
@@ -69,11 +91,754 @@ SRC = {
     "migu": migu,
     "bilibili": bilibili,
     "douyin": douyin,
+    "douyu": douyu,
 }
 
 _queue_lock = threading.Lock()
 _pl_lock = threading.Lock()
 _settings_lock = threading.Lock()
+WATCH = watch.WatchService(DATA_DIR)
+_watch_sessions_lock = threading.Lock()
+_watch_sessions = {}  # 随机公开 ID -> 房主私有会话; 成员不需要知道房主身份
+_watch_media_keys = {}
+_watch_lan_lock = threading.Lock()
+_watch_lan_servers = []
+_watch_relay_lock = threading.Lock()
+_watch_relays = {}
+_watch_lan_beacon_started = False
+_IS_ANDROID = (os.environ.get("MUSICHUB_CLIENT") or "").strip().lower() == "android"
+MEDIA_CACHE = media_cache.MediaDiskCache(
+    os.path.join(DATA_DIR, "cache", "media"),
+    max_bytes=96 * 1024 * 1024 if _IS_ANDROID else media_cache.MAX_CACHE_BYTES,
+    max_entries=6 if _IS_ANDROID else media_cache.MAX_ENTRIES,
+    prefetch_workers=3 if _IS_ANDROID else media_cache.PREFETCH_WORKERS,
+)
+_PEER_DIRECT_LOCK = threading.Lock()
+_PEER_DIRECT_CACHE = {}   # cache_key -> (ts, {"urls": [...], "headers": {...}, "failed": bool, "fails": int})
+_PEER_DIRECT_TTL = 240
+_PEER_DIRECT_FAIL_TTL = 45
+_SLOW_CDN_LOCK = threading.Lock()
+_SLOW_CDN = {}              # hostname -> expire_monotonic
+
+
+def reclaim_backend_caches(aggressive=False):
+    """清理后端过期内存缓存并确保一起看房间状态落盘, 不影响当前活跃播放与一起看会话."""
+    now_mono = time.monotonic()
+    now_wall = time.time()
+    cleared = 0
+    # 1) 一起看状态及时落盘(不清空活跃会话/媒体凭证)
+    try:
+        WATCH.flush_to_disk()
+    except Exception:
+        pass
+    # 2) 清理过期的慢速 CDN 标记与成员直连缓存
+    try:
+        with _SLOW_CDN_LOCK:
+            expired = [h for h, exp in _SLOW_CDN.items() if exp <= now_mono]
+            for h in expired:
+                _SLOW_CDN.pop(h, None)
+            cleared += len(expired)
+    except Exception:
+        pass
+    try:
+        with _PEER_DIRECT_LOCK:
+            expired = [
+                k for k, (ts, info) in _PEER_DIRECT_CACHE.items()
+                if now_mono - ts >= (_PEER_DIRECT_FAIL_TTL if info.get("failed") else _PEER_DIRECT_TTL)
+            ]
+            for k in expired:
+                _PEER_DIRECT_CACHE.pop(k, None)
+            cleared += len(expired)
+    except Exception:
+        pass
+    # 3) 清理热搜缓存
+    try:
+        for k in list(_HOT_SEARCH_CACHE.keys()):
+            rec = _HOT_SEARCH_CACHE.get(k)
+            if not rec or aggressive or rec[0] <= now_wall:
+                _HOT_SEARCH_CACHE.pop(k, None)
+                cleared += 1
+    except Exception:
+        pass
+    # 4) 清理各音源模块过期内存缓存(保留当前活跃流地址防重拉)
+    try:
+        with bilibili._CACHE_LOCK:
+            for k in [k for k, (ts, _) in bilibili._CID_CACHE.items() if now_wall - ts >= 600 or aggressive]:
+                bilibili._CID_CACHE.pop(k, None)
+                cleared += 1
+            for k in [k for k, (ts, _) in bilibili._PLAY_CACHE.items() if now_wall - ts >= 300]:
+                bilibili._PLAY_CACHE.pop(k, None)
+                cleared += 1
+    except Exception:
+        pass
+    try:
+        with douyin._CACHE_LOCK:
+            for k in [k for k, (ts, _) in douyin._HOME_CACHE.items() if now_wall - ts >= 300 or aggressive]:
+                douyin._HOME_CACHE.pop(k, None)
+                cleared += 1
+            for k in [k for k, (ts, _) in douyin._STREAM_CACHE.items() if now_wall - ts >= 300]:
+                douyin._STREAM_CACHE.pop(k, None)
+                cleared += 1
+            for k in [k for k, (ts, _) in douyin._VIDEO_CACHE.items() if now_wall - ts >= 300]:
+                douyin._VIDEO_CACHE.pop(k, None)
+                cleared += 1
+    except Exception:
+        pass
+    for mod in (netease, qq):
+        try:
+            lock = getattr(mod, "_HOME_CACHE_LOCK", None)
+            cache = getattr(mod, "_HOME_CACHE", None)
+            if lock is not None and isinstance(cache, dict):
+                with lock:
+                    for k in [k for k, (exp, _) in cache.items() if exp <= now_wall or aggressive]:
+                        cache.pop(k, None)
+                        cleared += 1
+        except Exception:
+            pass
+    # 5) 清理已过期未活跃的磁盘媒体缓存条目与错误记录
+    try:
+        cleared += MEDIA_CACHE.prune_expired()
+    except Exception:
+        pass
+    return cleared
+
+
+def _is_safe_public_url(url):
+    """校验成员直连 CDN URL: 仅允许公网 http(s) 域名或公网 IP, 拒绝本机/内网地址防 SSRF, 兼容 Clash Fake-IP 及全量省级 CDN 镜像."""
+    try:
+        u = urllib.parse.urlsplit(url)
+        if u.scheme not in ("http", "https") or not u.hostname or u.username is not None:
+            return False
+        host = u.hostname.strip().lower().rstrip(".")
+        if (not host or host == "localhost" or "." not in host or
+                host.endswith((".local", ".internal", ".lan", ".home.arpa", ".localhost"))):
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+            return bool(ip.is_global)
+        except ValueError:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+class _UpstreamPool:
+    """线程安全的 HTTP/1.1 Keep-Alive 连接池: 复用 CDN TLS 会话与 TCP 连接, 避免每分块重握手与慢启动."""
+
+    def __init__(self, max_per_host=8, idle_ttl=25.0):
+        self._lock = threading.Lock()
+        self._pools = {}  # (scheme, host, port) -> [(ts, conn), ...]
+        self._max_per_host = max_per_host
+        self._idle_ttl = idle_ttl
+
+    def _acquire(self, scheme, host, port, timeout):
+        key = (scheme, host, port)
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._pools.get(key)
+            while bucket:
+                ts, conn = bucket.pop()
+                if now - ts < self._idle_ttl and conn.sock is not None:
+                    conn.timeout = timeout
+                    try:
+                        conn.sock.settimeout(timeout)
+                        return conn, True
+                    except OSError:
+                        pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        return cls(host, port, timeout=timeout), False
+
+    def _release(self, scheme, host, port, conn):
+        if conn.sock is None:
+            return
+        key = (scheme, host, port)
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._pools.setdefault(key, [])
+            if len(bucket) >= self._max_per_host:
+                old = bucket.pop(0)[1]
+                try:
+                    old.close()
+                except Exception:
+                    pass
+            bucket.append((now, conn))
+
+    def get_range(self, url, headers, start, end, timeout=20):
+        u = urllib.parse.urlsplit(url)
+        scheme = u.scheme.lower()
+        host = u.hostname
+        port = u.port or (443 if scheme == "https" else 80)
+        path = (u.path or "/") + ("?" + u.query if u.query else "")
+        req_headers = dict(headers)
+        req_headers["Range"] = "bytes=%d-%d" % (start, end)
+        req_headers["Connection"] = "keep-alive"
+        # 复用连接若恰好被远端空闲关闭, 透明重试一次新建连接
+        for attempt in range(2):
+            conn, reused = self._acquire(scheme, host, port, timeout)
+            try:
+                conn.request("GET", path, headers=req_headers)
+                if not reused and conn.sock is not None:
+                    try:
+                        conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
+                resp = conn.getresponse()
+                code = resp.status
+                hdrs = {
+                    "Content-Type": resp.getheader("Content-Type") or "",
+                    "Content-Range": resp.getheader("Content-Range") or "",
+                    "Content-Length": resp.getheader("Content-Length") or "",
+                }
+                data = resp.read()
+                keep = (not resp.will_close) and (resp.getheader("Connection") or "").lower() != "close"
+                if keep:
+                    self._release(scheme, host, port, conn)
+                else:
+                    conn.close()
+                return code, hdrs, data
+            except (http.client.HTTPException, OSError):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused and attempt == 0:
+                    continue
+                raise
+
+
+_UPSTREAM_POOL = _UpstreamPool()
+
+
+def _order_cdn_urls(urls):
+    """将近期被标记为限速/慢速的 CDN 节点临时降权, 优先尝试更快的备用镜像."""
+    if len(urls) <= 1:
+        return urls
+    now = time.monotonic()
+    with _SLOW_CDN_LOCK:
+        slow = {h for h, exp in list(_SLOW_CDN.items()) if exp > now}
+    if not slow:
+        return urls
+    fast = [u for u in urls if (urllib.parse.urlsplit(u).hostname or "").lower() not in slow]
+    demoted = [u for u in urls if (urllib.parse.urlsplit(u).hostname or "").lower() in slow]
+    return fast + demoted
+
+
+def _mark_slow_cdn(url, elapsed, nbytes):
+    # 512KB 分块耗时 > 1.8s (< ~280KB/s) 时临时降权该节点 60s
+    if nbytes >= 256 * 1024 and elapsed > 1.8:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        if host:
+            with _SLOW_CDN_LOCK:
+                _SLOW_CDN[host] = time.monotonic() + 60.0
+
+
+def _set_stream_timeout(sock_owner, seconds=180):
+    """响应头已收到后放宽流式读超时, 避免 Chromium 媒体背压触发过早断流."""
+    try:
+        sock = getattr(sock_owner, "sock", None)
+        if sock is None:
+            fp = getattr(sock_owner, "fp", None)
+            raw = getattr(fp, "raw", None)
+            sock = getattr(raw, "_sock", None)
+        if sock is not None:
+            sock.settimeout(seconds)
+    except Exception:
+        pass
+
+
+def _http_fetch_range(urls, headers, start, end, timeout=20):
+    """按候选 URL 顺序拉取固定字节区间 [start, end]; 无代理时走 Keep-Alive 连接池."""
+    ordered = _order_cdn_urls(urls)
+    last_err = None
+    for idx, url in enumerate(ordered):
+        scheme = (urllib.parse.urlsplit(url).scheme or "https").lower()
+        t0 = time.monotonic()
+        if common.use_direct_pool(scheme):
+            try:
+                code, hdrs, data = _UPSTREAM_POOL.get_range(url, headers, start, end, timeout=timeout)
+                if code in (200, 206):
+                    if len(ordered) > 1:
+                        _mark_slow_cdn(url, time.monotonic() - t0, len(data))
+                    return code, hdrs, data
+                if code in (301, 302, 303, 307, 308):
+                    # 遇重定向时退回 urllib 自动跟随
+                    pass
+                elif code in (403, 410, 404) or code >= 500:
+                    last_err = (code, hdrs, b"")
+                    if idx + 1 < len(ordered):
+                        continue
+                    return last_err
+                else:
+                    return code, hdrs, data
+            except Exception as e:
+                last_err = (502, {"Content-Type": "application/json; charset=utf-8"},
+                            json.dumps({"error": "上游取流失败: %s" % e}, ensure_ascii=False).encode("utf-8"))
+                if idx + 1 < len(ordered):
+                    continue
+                return last_err
+        req_headers = dict(headers)
+        req_headers["Range"] = "bytes=%d-%d" % (start, end)
+        req = urllib.request.Request(url, headers=req_headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                code = resp.getcode()
+                hdrs = {
+                    "Content-Type": resp.headers.get("Content-Type") or "",
+                    "Content-Range": resp.headers.get("Content-Range") or "",
+                    "Content-Length": resp.headers.get("Content-Length") or "",
+                }
+                data = resp.read()
+                if len(ordered) > 1:
+                    _mark_slow_cdn(url, time.monotonic() - t0, len(data))
+                return code, hdrs, data
+        except urllib.error.HTTPError as e:
+            code = e.code
+            hdrs = {}
+            if e.headers:
+                for k in ("Content-Type", "Content-Range", "Content-Length"):
+                    v = e.headers.get(k)
+                    if v:
+                        hdrs[k] = v
+            if code in (403, 410, 404) or code >= 500:
+                last_err = (code, hdrs, b"")
+                if idx + 1 < len(ordered):
+                    continue
+                return last_err
+            return code, hdrs, b""
+        except Exception as e:
+            last_err = (502, {"Content-Type": "application/json; charset=utf-8"},
+                        json.dumps({"error": "上游取流失败: %s" % e}, ensure_ascii=False).encode("utf-8"))
+            if idx + 1 < len(ordered):
+                continue
+    return last_err or (502, {}, b"")
+
+
+class _WatchLanServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def _watch_stop_relay(sid):
+    with _watch_relay_lock:
+        relay = _watch_relays.pop(sid, None)
+    if relay:
+        httpd, agent = relay
+        agent.closed.set()
+        httpd.shutdown()
+        httpd.server_close()
+        threading.Thread(target=agent.close, daemon=True).start()
+
+
+_watch_kook_lock = threading.Lock()
+_watch_kook_cookies = {}   # sid -> {"code": code, "roomId": room_id, "cookies": {...}} (仅存内存, 绝不落盘)
+
+
+def _kook_owner_tokens_load():
+    data = secure_store.load_json(WATCH_KOOK_OWNERS_FILE)
+    return data if isinstance(data, dict) else {}
+
+
+def _kook_save_owner_token(room_id, token):
+    if not room_id or not token:
+        return
+    with _watch_kook_lock:
+        data = _kook_owner_tokens_load()
+        data[str(room_id)] = str(token)
+        if len(data) > 64:
+            for k in list(data.keys())[:-64]:
+                data.pop(k, None)
+        try:
+            secure_store.save_json(WATCH_KOOK_OWNERS_FILE, data)
+        except Exception:
+            pass
+
+
+def _kook_get_owner_token(room_id):
+    if not room_id:
+        return ""
+    with _watch_kook_lock:
+        return str(_kook_owner_tokens_load().get(str(room_id)) or "")
+
+
+def _kook_del_owner_token(room_id):
+    if not room_id:
+        return
+    with _watch_kook_lock:
+        data = _kook_owner_tokens_load()
+        if str(room_id) in data:
+            data.pop(str(room_id), None)
+            try:
+                secure_store.save_json(WATCH_KOOK_OWNERS_FILE, data)
+            except Exception:
+                pass
+
+
+def _kook_member_tokens_load():
+    data = secure_store.load_json(WATCH_KOOK_MEMBERS_FILE)
+    return data if isinstance(data, dict) else {}
+
+
+def _kook_save_member_token(room_id, token):
+    if not room_id or not token:
+        return
+    with _watch_kook_lock:
+        data = _kook_member_tokens_load()
+        data[str(room_id)] = str(token)
+        if len(data) > 128:
+            for k in list(data.keys())[:-128]:
+                data.pop(k, None)
+        try:
+            secure_store.save_json(WATCH_KOOK_MEMBERS_FILE, data)
+        except Exception:
+            pass
+
+
+def _kook_get_member_token(room_id):
+    if not room_id:
+        return ""
+    with _watch_kook_lock:
+        return str(_kook_member_tokens_load().get(str(room_id)) or "")
+
+
+def _kook_del_member_token(room_id):
+    if not room_id:
+        return
+    with _watch_kook_lock:
+        data = _kook_member_tokens_load()
+        if str(room_id) in data:
+            data.pop(str(room_id), None)
+            try:
+                secure_store.save_json(WATCH_KOOK_MEMBERS_FILE, data)
+            except Exception:
+                pass
+
+
+def _kook_has_saved_access(room_id):
+    rid = str(room_id or "")
+    if not rid:
+        return False
+    with _watch_kook_lock:
+        return bool(_kook_owner_tokens_load().get(rid) or _kook_member_tokens_load().get(rid))
+
+
+def _collect_shareable_cookies():
+    out = {}
+    for name, mod in (("bilibili", bilibili), ("netease", netease), ("qq", qq), ("douyin", douyin), ("douyu", douyu)):
+        try:
+            ck = mod.export_cookie()
+            if isinstance(ck, dict) and ck:
+                out[name] = ck
+        except Exception:
+            pass
+    return out
+
+
+@contextlib.contextmanager
+def _use_kook_cookies(sid):
+    """为 KOOK 持久房间的媒体/元数据请求临时注入内存解密的房间 Cookie(仅覆盖房间有提供的平台)."""
+    if not sid:
+        yield
+        return
+    with _watch_kook_lock:
+        rec = _watch_kook_cookies.get(str(sid))
+        cookies = dict(rec.get("cookies") or {}) if isinstance(rec, dict) else {}
+    if not cookies:
+        yield
+        return
+    mod_map = {"bilibili": bilibili, "netease": netease, "qq": qq, "douyin": douyin, "douyu": douyu}
+    with contextlib.ExitStack() as stack:
+        for plat, ck in cookies.items():
+            mod = mod_map.get(plat)
+            if mod and isinstance(ck, dict) and ck:
+                stack.enter_context(mod.use_cookie(ck))
+        yield
+
+
+def _kook_clear_session(sid):
+    if not sid:
+        return
+    with _watch_kook_lock:
+        _watch_kook_cookies.pop(str(sid), None)
+
+
+def _relay_json_request(method, path, body=None, timeout=10):
+    parsed, connect = watch_relay.endpoint(watch_relay.DEFAULT_RELAY)
+    conn = connect()
+    conn.timeout = timeout
+    try:
+        hdrs = {}
+        payload = None
+        if method == "POST":
+            payload = json.dumps(body if body is not None else {}).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+        conn.request(method, path, payload, hdrs)
+        resp = conn.getresponse()
+        raw = resp.read(watch_relay.MAX_BODY)
+        try:
+            data = json.loads(raw.decode("utf-8", "replace"))
+        except Exception:
+            data = {"ok": False, "error": "服务器返回异常 (HTTP %s)" % resp.status}
+        return resp.status, data if isinstance(data, dict) else {"ok": False, "error": "服务器返回格式无效"}
+    finally:
+        conn.close()
+
+
+def _kook_fetch_and_cache_cookies(code, sid, media_key, room_id=""):
+    """从服务器拉取信道加密的房间 Cookie 并仅解密保存在本地内存 RAM."""
+    if not code or not sid or not media_key:
+        return False
+    nonce = secrets.token_urlsafe(16)
+    try:
+        status, data = _relay_json_request(
+            "POST",
+            "/w/%s/api/watch/cookie-grant" % code,
+            {"session": sid, "mediaKey": media_key, "nonce": nonce},
+            timeout=8,
+        )
+    except Exception:
+        return False
+    if status != 200 or not data.get("ok"):
+        return False
+    cookies = {}
+    env = data.get("cookieEnvelope") or ""
+    if env:
+        try:
+            ctx = "grant|%s|%s|%s|%s" % (code, sid, media_key, nonce)
+            cookies = watch_relay.open_wire(ctx, env)
+        except Exception:
+            cookies = {}
+    with _watch_kook_lock:
+        _watch_kook_cookies[str(sid)] = {
+            "code": str(code),
+            "roomId": str(room_id or ""),
+            "cookies": cookies if isinstance(cookies, dict) else {},
+        }
+    return bool(cookies)
+
+
+def _kook_sync_cookies_to_room(code, sid, room_id):
+    """将当前客户端已登录的平台 Cookie 信道加密后上传至 KOOK 持久房间."""
+    cookies = _collect_shareable_cookies()
+    if not cookies:
+        return 400, {"ok": False, "error": "本机尚未登录任何平台账号（如哔哩哔哩/网易云等），无法同步 Cookie"}
+    nonce = secrets.token_urlsafe(16)
+    try:
+        envelope = watch_relay.seal_wire("upload|%s|%s" % (room_id, nonce), cookies)
+        status, data = _relay_json_request(
+            "POST",
+            "/w/%s/api/watch/cookie" % code,
+            {"session": sid, "cookieEnvelope": envelope, "cookieNonce": nonce},
+            timeout=10,
+        )
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        return 502, {"ok": False, "error": "上传 Cookie 失败: %s" % e}
+    if status == 200 and data.get("ok"):
+        with _watch_kook_lock:
+            _watch_kook_cookies[str(sid)] = {
+                "code": str(code),
+                "roomId": str(room_id or ""),
+                "cookies": cookies,
+            }
+        data["platforms"] = list(cookies.keys())
+    return status, data
+
+
+def _watch_start_relay(sid):
+    with WATCH.cond:
+        if not sid or sid != WATCH.host_id:
+            return {"ok": False, "error": "仅房主可以开启异地邀请"}
+        info = WATCH.discovery_info()
+        if not info:
+            return {"ok": False, "error": "房主连接已中断"}
+    _watch_stop_relay(sid)
+    httpd = _WatchLanServer(("127.0.0.1", 0), _WatchRelayIngress)
+    httpd.watch_bound_ips = ("127.0.0.1",)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        agent = watch_relay.RelayAgent(watch_relay.DEFAULT_RELAY, httpd.server_address[1], info["roomId"], info["name"])
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        httpd.shutdown()
+        httpd.server_close()
+        return {"ok": False, "error": "无法开启异地邀请：" + str(error)}
+    with WATCH.cond:
+        with _watch_relay_lock:
+            if sid == WATCH.host_id:
+                _watch_relays[sid] = (httpd, agent)
+                return {"ok": True, "relayUrl": agent.opaque_url}
+    httpd.shutdown()
+    httpd.server_close()
+    threading.Thread(target=agent.close, daemon=True).start()
+    return {"ok": False, "error": "房间已关闭"}
+
+
+def _watch_lan_beacon():
+    while True:
+        with _watch_lan_lock:
+            endpoint = _watch_lan_servers[0].server_address if _watch_lan_servers else None
+        if endpoint:
+            info = WATCH.discovery_info()
+            if info:
+                try:
+                    discovery.watch_beacon(dict(info, port=endpoint[1]), endpoint[0])
+                except OSError:
+                    pass
+        time.sleep(discovery.BEACON_EVERY)
+
+
+def _watch_directory(source):
+    if source == "lan":
+        return {"ok": True, "rooms": [dict(room, source="lan") for room in discovery.watch_rooms()]}
+    parsed, connect = watch_relay.endpoint(watch_relay.DEFAULT_RELAY)
+    connection = connect()
+    connection.timeout = 3
+    try:
+        connection.request("GET", "/rooms")
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError("HTTP %s" % response.status)
+        rooms = json.loads(response.read(watch_relay.MAX_BODY)).get("rooms", [])
+        out_rooms = []
+        for room in rooms[:64]:
+            if not (isinstance(room, dict) and
+                    re.fullmatch(r"[A-Za-z0-9_-]{32}", str(room.get("code", ""))) and
+                    re.fullmatch(r"[A-Za-z0-9_-]{8,32}", str(room.get("roomId", "")))):
+                continue
+            item = {
+                "roomId": room["roomId"],
+                "name": room.get("name") or ("持久房间" if room.get("persistent") else "房主"),
+                "base": "relay://" + room["code"],
+                "source": "server",
+                "persistent": bool(room.get("persistent")),
+                "roomType": room.get("roomType") or ("kook" if room.get("persistent") else "instant"),
+            }
+            if room.get("title"):
+                item["title"] = str(room["title"])[:100]
+            if room.get("persistent"):
+                item["onlineCount"] = int(room.get("onlineCount") or 0)
+                item["memberCount"] = int(room.get("memberCount") or item["onlineCount"] or 0)
+                item["memberLimit"] = int(room.get("memberLimit") or 20)
+                item["hasPassword"] = bool(room.get("hasPassword"))
+                item["hasCookie"] = bool(room.get("hasCookie"))
+                item["savedAccess"] = _kook_has_saved_access(room["roomId"])
+            out_rooms.append(item)
+        return {"ok": True, "rooms": out_rooms}
+    except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError):
+        return {"ok": False, "error": "房间服务器未连接"}
+    finally:
+        connection.close()
+
+
+def _watch_public_id(sid, create=False):
+    with _watch_sessions_lock:
+        found = next((key for key, value in _watch_sessions.items() if value == sid), None)
+        if create and sid and not found:
+            found = secrets.token_urlsafe(18)
+            _watch_sessions[found] = sid
+        return found
+
+
+def _watch_private_id(public_id):
+    with _watch_sessions_lock:
+        return _watch_sessions.get(public_id or "")
+
+
+def _watch_grant(sid):
+    return WATCH.media_grant(_watch_private_id(sid))
+
+
+def _watch_media_allowed(sid, key):
+    with _watch_sessions_lock:
+        return _watch_media_keys.get((sid, key), 0) > time.time()
+
+
+def _watch_public_media_key(sid, key):
+    with _watch_sessions_lock:
+        _watch_media_keys[(sid, key)] = time.time() + 3600
+        for item, exp in list(_watch_media_keys.items()):
+            if exp <= time.time():
+                del _watch_media_keys[item]
+
+
+def _watch_ensure_lan(ips=None):
+    global _watch_lan_beacon_started
+    if not WATCH.room:
+        return []
+    with _watch_lan_lock:
+        if _watch_lan_servers:
+            httpd = _watch_lan_servers[0]
+            old_ip, old_port = httpd.server_address
+            if ips is None or old_ip in ips:
+                return ["http://%s:%d" % (old_ip, old_port)]
+            httpd.shutdown()
+            httpd.server_close()
+            _watch_lan_servers.clear()
+        for ip in _room_lan_ips() if ips is None else ips:
+            for port in list(range(8820, 8830)) + [0]:
+                try:
+                    httpd = _WatchLanServer((ip, port), Handler)
+                except OSError:
+                    continue
+                httpd.watch_bound_ips = (ip,)
+                _watch_lan_servers.append(httpd)
+                threading.Thread(target=httpd.serve_forever, daemon=True).start()
+                if not _watch_lan_beacon_started:
+                    _watch_lan_beacon_started = True
+                    threading.Thread(target=_watch_lan_beacon, daemon=True).start()
+                return ["http://%s:%d" % (ip, httpd.server_address[1])]
+        return []
+
+
+def _watch_native_lan_ips(values):
+    addresses = []
+    for value in values[:8]:
+        try:
+            ip = ipaddress.IPv4Address(value) if isinstance(value, str) else None
+        except ipaddress.AddressValueError:
+            continue
+        if ip and any(ip in network for network in _ROOM_RFC1918) and str(ip) not in addresses:
+            addresses.append(str(ip))
+    return addresses
+
+
+def _watch_proxy(g, headers):
+    sid = g("watch_session")
+    key = g("watch_key")
+    if key and not _watch_media_allowed(sid, key):
+        return 403, {"error": "媒体授权无效或已过期"}
+    sid = _watch_private_id(sid)
+    song = WATCH.media_song(sid, g("source"), g("id"), g("cid"))
+    if not song:
+        return 403, {"error": "资源不属于当前一起看房间"}
+    src = SRC.get(g("source"))
+    if not src:
+        return 400, {"error": "该资源不支持一起看"}
+    try:
+        # 本调用始终运行在提供解析的房主进程, 因此 src 使用房主自己的 Cookie。
+        if g("kind") == "audio":
+            info = src.get_stream(song)
+        else:
+            info = src.get_video(song, qn=g("qn") or 127)
+    except Exception as exc:
+        return 502, {"error": str(exc)}
+    if not isinstance(info, dict) or info.get("error") or not info.get("url"):
+        return 502, info if isinstance(info, dict) else {"error": "无可用视频流"}
+    headers.update(dict(info.get("headers") or {}))
+    headers.setdefault("User-Agent", UA)
+    urls = [info["url"]] + [u for u in (info.get("segments") or []) if u != info["url"]]
+    backups = [u for u in (info.get("backup_urls") or [])
+               if isinstance(u, str) and urllib.parse.urlparse(u).scheme in ("http", "https")]
+    if any(urllib.parse.urlparse(u).scheme not in ("http", "https") for u in urls):
+        return 502, {"error": "上游地址无效"}
+    return 200, {"url": info["url"], "segments": urls, "backup_urls": backups, "headers": headers}
 
 STATIC_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -124,13 +889,36 @@ def _load_settings():
     return {}
 
 
-def _save_settings(obj):
+def _save_settings(obj, merge=False):
     os.makedirs(DATA_DIR, exist_ok=True)
     with _settings_lock:
+        if merge:
+            obj = dict(_load_settings(), **obj)
         tmp = SETTINGS_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(obj if isinstance(obj, dict) else {}, f, ensure_ascii=False)
         os.replace(tmp, SETTINGS_FILE)
+
+
+def _watch_client_nickname(value=None):
+    with _settings_lock:
+        try:
+            with open(WATCH_PROFILE_FILE, encoding="utf-8") as profile:
+                current = json.load(profile)
+        except (FileNotFoundError, ValueError):
+            current = ""
+        if not isinstance(current, str) or len(current) > 20:
+            current = ""
+        if value is None:
+            return current
+        nickname = value or current or "用户-" + secrets.token_hex(2).upper()
+        if nickname != current:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            temporary = WATCH_PROFILE_FILE + ".tmp"
+            with open(temporary, "w", encoding="utf-8") as profile:
+                json.dump(nickname, profile)
+            os.replace(temporary, WATCH_PROFILE_FILE)
+        return nickname
 
 
 def _load_pls():
@@ -150,6 +938,122 @@ def _save_pls(obj):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(obj, f, ensure_ascii=False)
     os.replace(tmp, PLAYLISTS_FILE)
+
+
+_search_hist_lock = threading.Lock()
+_search_hist_db_ready = False
+_MAX_SEARCH_HISTORY = 50
+
+
+def _sanitize_search_history(items):
+    if not isinstance(items, list):
+        return []
+    out, seen = [], set()
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        kw = str(it.get("kw") or "").strip()[:120]
+        if not kw:
+            continue
+        src = str(it.get("source") or "").strip().lower()
+        if src and src not in _QUEUE_SOURCES:
+            src = ""
+        key = (kw, src)
+        if key in seen:
+            continue
+        seen.add(key)
+        ts = it.get("ts")
+        ts = int(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else int(time.time() * 1000)
+        out.append({"kw": kw, "source": src, "ts": ts})
+        if len(out) >= _MAX_SEARCH_HISTORY:
+            break
+    return out
+
+
+def _open_search_history_db():
+    """打开/初始化搜索记录 SQLite 数据库(需在 _search_hist_lock 内调用)."""
+    global _search_hist_db_ready
+    os.makedirs(DATA_DIR, exist_ok=True)
+    conn = sqlite3.connect(SEARCH_HISTORY_DB, timeout=5.0)
+    try:
+        if not _search_hist_db_ready:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS search_history ("
+                "  kw TEXT NOT NULL,"
+                "  source TEXT NOT NULL DEFAULT '',"
+                "  ts INTEGER NOT NULL,"
+                "  PRIMARY KEY (kw, source)"
+                ")"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_search_history_ts "
+                "ON search_history (ts DESC)"
+            )
+            # 兼容迁移旧版 JSON 搜索记录到 SQLite
+            if os.path.exists(SEARCH_HISTORY_LEGACY_JSON):
+                cur = conn.execute("SELECT COUNT(1) FROM search_history")
+                if (cur.fetchone() or (0,))[0] == 0:
+                    try:
+                        with open(SEARCH_HISTORY_LEGACY_JSON, "r", encoding="utf-8") as f:
+                            raw = json.load(f)
+                        legacy = raw.get("items") if isinstance(raw, dict) else raw
+                        clean = _sanitize_search_history(legacy)
+                        if clean:
+                            conn.executemany(
+                                "INSERT OR REPLACE INTO search_history (kw, source, ts) VALUES (?, ?, ?)",
+                                [(x["kw"], x["source"], x["ts"]) for x in clean],
+                            )
+                    except Exception:
+                        pass
+                try:
+                    os.remove(SEARCH_HISTORY_LEGACY_JSON)
+                except OSError:
+                    pass
+            conn.commit()
+            _search_hist_db_ready = True
+        return conn
+    except Exception:
+        conn.close()
+        raise
+
+
+def _load_search_history(limit=_MAX_SEARCH_HISTORY):
+    limit = max(1, min(int(limit or _MAX_SEARCH_HISTORY), _MAX_SEARCH_HISTORY))
+    with _search_hist_lock:
+        conn = None
+        try:
+            conn = _open_search_history_db()
+            rows = conn.execute(
+                "SELECT kw, source, ts FROM search_history ORDER BY ts DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [{"kw": r[0], "source": r[1], "ts": r[2]} for r in rows]
+        except Exception:
+            return []
+        finally:
+            if conn is not None:
+                conn.close()
+
+
+def _save_search_history(items):
+    clean = _sanitize_search_history(items)
+    with _search_hist_lock:
+        conn = None
+        try:
+            conn = _open_search_history_db()
+            with conn:
+                conn.execute("DELETE FROM search_history")
+                if clean:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO search_history (kw, source, ts) VALUES (?, ?, ?)",
+                        [(x["kw"], x["source"], x["ts"]) for x in clean],
+                    )
+        finally:
+            if conn is not None:
+                conn.close()
+    return clean
 
 
 # ---------- 写接口业务校验 ----------
@@ -315,6 +1219,9 @@ def _validate_skin(v):
     return None
 
 
+_APPEARANCE_STYLES = ("classic", "capsule", "capsule-light")
+
+
 def _validate_settings(obj):
     """校验 POST /api/settings 请求体(JSON 对象已由 _json_body 保证).
     合法返回 None, 非法返回 "<字段>:<原因码>"; 未知字段原样保留."""
@@ -330,6 +1237,14 @@ def _validate_settings(obj):
         err = _validate_skin(obj["skin"])
         if err:
             return err
+    if "appearance" in obj and obj["appearance"] not in _APPEARANCE_STYLES:
+        return "appearance:invalid_style"
+    if "biliAnonymous" in obj and not isinstance(obj["biliAnonymous"], bool):
+        return "biliAnonymous:invalid_type"
+    if "biliFeedCols" in obj:
+        cols = obj["biliFeedCols"]
+        if isinstance(cols, bool) or not isinstance(cols, int) or cols not in (1, 2, 3, 4, 5):
+            return "biliFeedCols:invalid_value"
     if "volume" in obj:
         v = obj["volume"]
         if not _is_number(v):
@@ -1633,7 +2548,7 @@ class RoomHandler(BaseHTTPRequestHandler):
                        "transport": room.transport,
                        "generation": room.generation,
                        "server_time": time.time()}
-            return self._send(200, out)
+            return self._send(200 if out.get("ok") else 403, out)
         if path == "/room/events":
             try:
                 since = int(g("since", "0") or 0)
@@ -1882,12 +2797,54 @@ class RoomHandler(BaseHTTPRequestHandler):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "MusicHub/1.0"
+    protocol_version = "HTTP/1.1"
+    server_version = ""
+    sys_version = ""
+    timeout = 60
+
+    def version_string(self):
+        return ""
+
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+    def handle_one_request(self):
+        self._body_consumed = False
+        return super().handle_one_request()
+
+    def end_headers(self):
+        if self.protocol_version == "HTTP/1.1":
+            raw = b"".join(getattr(self, "_headers_buffer", ()))
+            low = raw.lower()
+            first = raw.split(b"\r\n", 1)[0]
+            no_body = b" 204 " in first or b" 304 " in first
+            unread_post = False
+            if getattr(self, "command", "") == "POST" and not getattr(self, "_body_consumed", False):
+                try:
+                    unread_post = int(self.headers.get("Content-Length") or 0) > 0
+                except (TypeError, ValueError):
+                    unread_post = True
+            if (unread_post or (not no_body and b"\r\ncontent-length:" not in low and
+                    b"\r\ntransfer-encoding:" not in low)) and b"\r\nconnection:" not in low:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+        super().end_headers()
 
     def log_message(self, *a):
         pass
 
     # ---------- 响应工具 ----------
+    def _watch_cors_headers(self):
+        origin = (self.headers.get("Origin") or "").strip().rstrip("/")
+        if not re.match(r"^https?://(?:127\.0\.0\.1|localhost):\d+$", origin, re.I):
+            return {}
+        return {"Access-Control-Allow-Origin": origin, "Vary": "Origin",
+                "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+
     def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
         if isinstance(body, (dict, list)):
             body = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -1897,6 +2854,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        for k, v in self._watch_cors_headers().items():
             self.send_header(k, v)
         self.end_headers()
         try:
@@ -1918,7 +2877,9 @@ class Handler(BaseHTTPRequestHandler):
             return None
         try:
             body = json.loads(self.rfile.read(n).decode("utf-8"))
+            self._body_consumed = True
         except Exception:
+            self._body_consumed = True
             return None
         return body if isinstance(body, dict) else None
 
@@ -1942,38 +2903,76 @@ class Handler(BaseHTTPRequestHandler):
         tok = self.headers.get("X-MH-Token") or (qs.get("t") or [""])[0]
         return hmac.compare_digest(tok.encode("utf-8"), TOKEN.encode("utf-8"))
 
+    def _entry_path_ok(self, path):
+        """仅当次启动生成的随机入口路径 /app/<ENTRY_CODE>[/] 允许进入首页."""
+        if not path.startswith("/app/"):
+            return False
+        seg = path[5:].rstrip("/")
+        if not seg or "/" in seg:
+            return False
+        return hmac.compare_digest(seg.encode("utf-8"), ENTRY_CODE.encode("utf-8"))
+
+    def _entry_cookie_ok(self):
+        """校验静态资源请求携带当次启动入口 Cookie 或同源入口 Referer, 防止外部/本地盲扫探测静态文件."""
+        if not self._host_ok():
+            return False
+        raw_ck = self.headers.get("Cookie") or ""
+        for part in raw_ck.split(";"):
+            k, sep, v = part.strip().partition("=")
+            if sep and k == "mh_entry" and hmac.compare_digest(v.encode("utf-8"), ENTRY_CODE.encode("utf-8")):
+                return True
+        ref = (self.headers.get("Referer") or "").strip()
+        if ref:
+            try:
+                pr = urllib.parse.urlparse(ref)
+                if (pr.netloc or "").lower() in self._expected_hosts()[0]:
+                    if self._entry_path_ok(pr.path):
+                        return True
+            except Exception:
+                pass
+        return False
+
     def _index(self):
         # 非预期 Host(如 DNS rebinding)不返回首页, 更不注入令牌
         if not self._host_ok():
-            return self._send(403, {"error": "forbidden"})
+            return self._send(404, b"", "text/plain")
         root = WEB_ANDROID_DIR if MOBILE_UI else WEB_DIR
         fp = os.path.join(root, "index.html")
         with open(fp, "r", encoding="utf-8") as f:
             html = f.read()
         tag = '<meta name="mh-token" content="%s">' % TOKEN
         html = html.replace("<head>", "<head>\n" + tag, 1)
-        return self._send(200, html, "text/html; charset=utf-8",
-                          {"Cache-Control": "no-store"})
+        return self._send(200, html, "text/html; charset=utf-8", {
+            "Cache-Control": "no-store",
+            "Set-Cookie": "mh_entry=%s; Path=/; HttpOnly; SameSite=Strict" % ENTRY_CODE,
+        })
 
     # ---------- 路由 ----------
     def do_GET(self):
+        if self.server.server_address[0] not in ("127.0.0.1", "localhost", "::1"):
+            return self._watch_lan_get()
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
         g = lambda k, d="": (qs.get(k) or [d])[0]
 
-        if path in ("/", "/index.html"):
+        if self._entry_path_ok(path):
             return self._index()
+        if path in ("/", "/index.html"):
+            # 拒绝默认根路径盲扫探测, 不暴露应用特征
+            return self._send(404, b"", "text/plain")
         if path.startswith("/m/"):
-            if not self._host_ok():
-                return self._send(403, {"error": "forbidden"})
+            if not (self._entry_cookie_ok() or self._authorized(qs)):
+                return self._send(404, b"", "text/plain")
             return self._static_from(WEB_ANDROID_DIR, path[3:])
         if path.startswith("/web/"):
-            if not self._host_ok():
-                return self._send(403, {"error": "forbidden"})
+            if not (self._entry_cookie_ok() or self._authorized(qs)):
+                return self._send(404, b"", "text/plain")
             return self._static_from(WEB_DIR, path[5:])
         if not self._authorized(qs):
-            return self._send(403, {"error": "forbidden"})
+            return self._send(404, b"", "text/plain")
+        if path.startswith("/api/watch/peer/"):
+            return self._watch_peer(path, qs)
         if path == "/api/room/local":
             try:
                 out = _room_local(g("reset", "0") == "1")
@@ -1997,6 +2996,158 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, _room_proposals(since, g("wait", "0")))
         if path == "/api/room/state":
             return self._send(200, _room_debug_state())
+        if path == "/api/watch/session":
+            sid = g("session")
+            return self._send(200, WATCH.status(_watch_private_id(sid)))
+        if path == "/api/watch/nickname":
+            try:
+                return self._send(200, {"nickname": _watch_client_nickname()}, extra={"Cache-Control": "no-store"})
+            except OSError:
+                return self._send(500, {"error": "无法读取本地昵称"})
+        if path == "/api/watch/rooms":
+            source = g("source")
+            if source not in ("lan", "server"):
+                return self._send(400, {"error": "房间来源无效"})
+            return self._send(200, _watch_directory(source))
+        if path == "/api/watch/events":
+            sid = g("session")
+            try:
+                since = int(g("since", "0") or 0)
+            except ValueError:
+                since = 0
+            try:
+                wait = float(g("wait", "0") or 0)
+            except ValueError:
+                wait = 0.0
+            return self._send(200, WATCH.poll(_watch_private_id(sid), since, wait))
+        if path == "/api/watch/kook/metadata":
+            ksid = g("session")
+            with _watch_kook_lock:
+                has_kook = ksid in _watch_kook_cookies
+            if not has_kook:
+                return self._send(403, {"ok": False, "error": "持久房间会话无效"})
+            source = SRC.get(g("source"))
+            if not source:
+                return self._send(400, {"ok": False, "error": "不支持的音源"})
+            extra_m = {}
+            if g("cid"):
+                extra_m["cid"] = int(g("cid")) if g("cid").isdigit() else g("cid")
+            if g("ep_id"):
+                extra_m["ep_id"] = int(g("ep_id")) if g("ep_id").isdigit() else g("ep_id")
+            song_m = {"source": g("source"), "id": g("id"), "extra": extra_m}
+            try:
+                with _use_kook_cookies(ksid):
+                    kind = g("kind")
+                    if kind == "danmaku" and source == bilibili:
+                        return self._send(200, source.get_danmaku(song_m))
+                    if kind == "comments" and source in (bilibili, douyin):
+                        if source == bilibili:
+                            return self._send(200, source.get_comments(
+                                song_m, page=int(g("page", "1") or 1), size=int(g("size", "20") or 20),
+                                sort=int(g("sort", "2") or 2), next_cursor=g("next") or None))
+                        return self._send(200, source.comments(song_m["id"], g("cursor") or 0, g("count") or 20))
+                    if kind == "cmt_replies" and source == bilibili:
+                        return self._send(200, source.get_comment_replies(
+                            song_m, root=int(g("root", "0") or 0),
+                            page=int(g("page", "1") or 1), size=int(g("size", "10") or 10)))
+                    if kind == "parts" and source == bilibili:
+                        return self._send(200, source.get_playlist(song_m["id"]))
+                    if kind == "stats" and source == bilibili:
+                        return self._send(200, source.get_stats(song_m))
+                    if kind == "qualities" and source == bilibili:
+                        info = source.get_video(song_m, qn=g("qn") or 127)
+                        return self._send(200, {"qualities": info.get("qualities") or [], "picked": info.get("picked")})
+                    if kind == "lyrics" and hasattr(source, "get_lyrics"):
+                        return self._send(200, source.get_lyrics(song_m))
+            except Exception as e:
+                return self._send(502, {"ok": False, "error": str(e)})
+            return self._send(400, {"ok": False, "error": "不支持的元数据"})
+        if path == "/api/watch/media-grant":
+            sid = g("session")
+            out = _watch_grant(sid)
+            if out.get("ok"):
+                _watch_public_media_key(sid, out["mediaKey"])
+            return self._send(200, out)
+        if path == "/api/watch/search":
+            state = WATCH.status(_watch_private_id(g("session")))
+            if not state.get("ok"):
+                return self._send(403, {"ok": False, "error": "会话无效"})
+            source = SRC.get(g("source"))
+            if source not in (bilibili, douyin):
+                return self._send(400, {"ok": False, "error": "不支持的音源"})
+            try:
+                out = source.search(g("keyword"), limit=min(30, int(g("limit", "20") or 20)), page=1)
+                out["songs"] = [watch.public_song(s) for s in out.get("songs") or []]
+                return self._send(200, out)
+            except Exception as e:
+                return self._send(502, {"ok": False, "error": str(e)})
+        if path == "/api/watch/metadata":
+            out = WATCH.media_song(_watch_private_id(g("session")), g("source"), g("id"), g("cid"))
+            if not out:
+                return self._send(403, {"ok": False, "error": "资源不属于当前一起看房间"})
+            source = SRC.get(g("source"))
+            try:
+                kind = g("kind")
+                if kind == "danmaku" and source == bilibili:
+                    return self._send(200, source.get_danmaku(out))
+                if kind == "comments" and source in (bilibili, douyin):
+                    if source == bilibili:
+                        return self._send(200, source.get_comments(
+                            out, page=int(g("page", "1") or 1), size=int(g("size", "20") or 20),
+                            sort=int(g("sort", "2") or 2), next_cursor=g("next") or None))
+                    return self._send(200, source.comments(out["id"]))
+                if kind == "cmt_replies" and source == bilibili:
+                    return self._send(200, source.get_comment_replies(
+                        out, root=int(g("root", "0") or 0),
+                        page=int(g("page", "1") or 1), size=int(g("size", "10") or 10)))
+                if kind == "parts" and source == bilibili:
+                    return self._send(200, source.get_playlist(out["id"]))
+                if kind == "stats" and source == bilibili:
+                    return self._send(200, source.get_stats(out))
+                if kind == "qualities" and source == bilibili:
+                    info = source.get_video(out, qn=g("qn") or 127)
+                    return self._send(200, {"qualities": info.get("qualities") or [], "picked": info.get("picked")})
+                if kind == "lyrics" and source and hasattr(source, "get_lyrics"):
+                    return self._send(200, source.get_lyrics(out))
+                if ((kind == "stream_audio" and source in (netease, qq, migu, bilibili, douyin)) or
+                        (kind == "stream_video" and source in (bilibili, douyin))):
+                    # 房主用自己的 Cookie 代解析短期 CDN 签名地址(绝不返回 Cookie),
+                    # 供成员本地直连拉流; 多分片或失败时返回 direct=False 回退代理。
+                    wkey = g("watch_key")
+                    if not wkey or not _watch_media_allowed(g("session"), wkey):
+                        return self._send(403, {"ok": False, "error": "媒体授权无效或已过期"})
+                    if g("refresh") == "1" and hasattr(source, "invalidate_stream_cache"):
+                        source.invalidate_stream_cache(out.get("id"))
+                    if kind == "stream_audio":
+                        info = source.get_stream(out)
+                    else:
+                        info = source.get_video(out, qn=g("qn") or 127)
+                    if not isinstance(info, dict) or info.get("error") or not info.get("url"):
+                        return self._send(200, {"direct": False})
+                    segs = [u for u in (info.get("segments") or [])
+                            if isinstance(u, str) and u and u != info["url"] and
+                            urllib.parse.urlparse(u).scheme in ("http", "https")]
+                    safe_hdrs = {k: v for k, v in (info.get("headers") or {}).items()
+                                 if k in ("Referer", "User-Agent", "Origin") and isinstance(v, str)}
+                    safe_hdrs.setdefault("User-Agent", UA)
+                    backups = [u for u in (info.get("backup_urls") or [])
+                               if isinstance(u, str) and urllib.parse.urlparse(u).scheme in ("http", "https")]
+                    return self._send(200, {
+                        "direct": True,
+                        "url": info["url"],
+                        "segments": segs,
+                        "backup_urls": backups,
+                        "headers": safe_hdrs,
+                    })
+            except Exception as e:
+                return self._send(502, {"ok": False, "error": str(e)})
+            return self._send(400, {"ok": False, "error": "不支持的元数据"})
+        if path == "/api/watch/parts":
+            state = WATCH.status(_watch_private_id(g("session")))
+            song = (state.get("state") or {}).get("song") if state.get("ok") else None
+            if not song or song.get("source") != "bilibili" or str(song.get("id")) != g("id"):
+                return self._send(403, {"error": "资源不属于当前一起看房间"})
+            return self._send(200, bilibili.get_playlist(g("id")))
         if path == "/api/douyin/resolve":
             return self._send(200, douyin.resolve_share(g("text") or g("url") or ""))
         if path == "/api/douyin/status":
@@ -2039,6 +3190,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/fonts":
             return self._send(200, {"families": list(FONT_FAMILIES),
                                     "lyrics_min": 16, "lyrics_max": 72})
+        if path == "/api/search/history":
+            return self._send(200, {"items": _load_search_history()})
+        if path == "/api/search/hot":
+            return self._hot_search(g)
         if path == "/api/search":
             return self._search(g)
         if path == "/api/recommend":
@@ -2062,6 +3217,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, _load_queue())
         if path == "/api/settings":
             return self._send(200, _load_settings())
+        if path == "/api/appearance":
+            st = _load_settings()
+            cols = st.get("biliFeedCols")
+            if not isinstance(cols, int) or isinstance(cols, bool) or cols not in (1, 2, 3, 4, 5):
+                cols = 2
+            return self._send(200, {
+                "appearance": st.get("appearance", "classic"),
+                "biliAnonymous": bool(st.get("biliAnonymous", False)),
+                "biliFeedCols": cols,
+            })
         if path == "/api/locallists":
             with _pl_lock:
                 d = _load_pls()
@@ -2120,6 +3285,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/file":
             return self._local_file(g("name"))
         if path == "/proxy":
+            if g("watch_session"):
+                headers = {}
+                if g("watch_key"):
+                    code, info = _watch_proxy(g, headers)
+                    if code != 200:
+                        return self._send(code, info)
+                    return self._proxy(g, resolved=info)
             return self._proxy(g)
         if path == "/imgproxy":
             return self._imgproxy(g)
@@ -2149,9 +3321,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, bilibili.status())
         if path == "/api/bili/history":
             try:
-                return self._send(200, bilibili.history(int(g("limit", "30") or 30)))
+                return self._send(200, bilibili.history(
+                    int(g("limit", "30") or 30),
+                    max_id=int(g("max", "0") or 0),
+                    view_at=int(g("view_at", "0") or 0),
+                    business=g("business") or ""))
             except Exception as e:
-                return self._send(200, {"songs": [], "error": str(e)})
+                return self._send(200, {"songs": [], "has_more": False, "cursor": {}, "error": str(e)})
         if path == "/api/bili/qr":
             try:
                 png, link = bilibili.new_qr()
@@ -2165,6 +3341,30 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, bilibili.poll_qr())
             except Exception as e:
                 return self._send(200, {"error": str(e)})
+        if path == "/api/bili/emotes":
+            out = bilibili.emote_packages()
+            return self._send(200 if "packages" in out else 502, out)
+        if path == "/api/bili/emotes/resolve":
+            raw_ids = [x.strip() for x in g("ids").split(",") if x.strip()]
+            return self._send(200, bilibili.resolve_emotes(raw_ids))
+        if path in ("/api/bili/bangumi/list", "/api/bili/bangumi/search", "/api/bili/bangumi/episodes"):
+            try:
+                if path.endswith("/list"):
+                    page = max(1, min(int(g("page") or 1), 100))
+                    ps = max(1, min(int(g("pagesize") or 20), 30))
+                    return self._send(200, bilibili.bangumi_list(page, ps))
+                if path.endswith("/search"):
+                    page = max(1, min(int(g("page") or 1), 100))
+                    return self._send(200, bilibili.search_bangumi(g("keyword"), page))
+                season_id = int(g("season") or 0)
+                ep_id = int(g("ep_id") or 0)
+                if season_id <= 0 and ep_id <= 0:
+                    return self._send(400, {"error": "番剧编号无效"})
+                return self._send(200, bilibili.bangumi_episodes(
+                    season_id=season_id if season_id > 0 else None,
+                    ep_id=ep_id if ep_id > 0 else None))
+            except (ValueError, OSError) as error:
+                return self._send(200, {"error": str(error)})
         if path == "/api/bili/playinfo":
             try:
                 s = {"id": g("id"), "extra": json.loads(g("extra", "{}") or "{}")}
@@ -2184,7 +3384,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 return self._send(200, bilibili.recommend(
                     g("bvid") or None, int(g("limit", "30") or 30),
-                    int(g("pn", "1") or 1)))
+                    int(g("pn", "1") or 1), mode=g("mode") or None))
             except Exception as e:
                 return self._send(200, {"songs": [], "error": str(e)})
         if path == "/api/bili/stats":
@@ -2198,16 +3398,197 @@ class Handler(BaseHTTPRequestHandler):
                 s = {"id": g("id"), "extra": json.loads(g("extra", "{}") or "{}")}
                 return self._send(200, bilibili.get_comments(
                     s, page=int(g("page", "1") or 1), size=int(g("size", "20") or 20),
-                    sort=int(g("sort", "2") or 2)))
+                    sort=int(g("sort", "2") or 2), next_cursor=g("next") or None))
             except Exception as e:
                 return self._send(200, {"comments": [], "error": str(e)})
+        if path == "/api/bili/cmt_replies":
+            try:
+                s = {"id": g("id"), "extra": json.loads(g("extra", "{}") or "{}")}
+                return self._send(200, bilibili.get_comment_replies(
+                    s, root=int(g("root", "0") or 0),
+                    page=int(g("page", "1") or 1), size=int(g("size", "10") or 10)))
+            except Exception as e:
+                return self._send(200, {"replies": [], "total": 0, "has_more": False, "error": str(e)})
+        if path == "/api/bili/up_profile":
+            try:
+                return self._send(200, bilibili.up_profile(
+                    bvid=g("bvid") or None,
+                    mid=g("mid") or None))
+            except Exception as e:
+                return self._send(200, {"error": str(e)})
+        if path == "/api/bili/up_videos":
+            try:
+                return self._send(200, bilibili.up_videos(
+                    bvid=g("bvid") or None,
+                    mid=g("mid") or None,
+                    page=int(g("page", "1") or 1),
+                    size=int(g("size", "20") or 20),
+                    order=g("order") or "pubdate"))
+            except Exception as e:
+                return self._send(200, {"songs": [], "error": str(e)})
+        if path == "/api/bili/live/areas":
+            try:
+                return self._send(200, bilibili.live_areas())
+            except Exception as e:
+                return self._send(200, {"areas": [], "error": str(e)})
+        if path == "/api/bili/live/list":
+            try:
+                return self._send(200, bilibili.live_list(
+                    area_id=int(g("area", "0") or 0),
+                    page=int(g("page", "1") or 1),
+                    page_size=int(g("size", "24") or 24)))
+            except Exception as e:
+                return self._send(200, {"rooms": [], "has_more": False, "error": str(e)})
+        if path == "/api/bili/live/search":
+            try:
+                return self._send(200, bilibili.live_search(
+                    g("keyword") or "", page=int(g("page", "1") or 1)))
+            except Exception as e:
+                return self._send(200, {"rooms": [], "has_more": False, "error": str(e)})
+        if path == "/api/bili/live/info":
+            try:
+                kook_ck = None
+                ksid = g("watch_room_session")
+                if ksid:
+                    with _watch_kook_lock:
+                        rec = _watch_kook_cookies.get(ksid)
+                        if rec:
+                            kook_ck = (rec.get("cookies") or {}).get("bilibili")
+                if kook_ck:
+                    with bilibili.use_cookie(kook_ck):
+                        return self._send(200, bilibili.live_room_info(g("room_id") or g("id") or ""))
+                return self._send(200, bilibili.live_room_info(g("room_id") or g("id") or ""))
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": str(e)})
+        if path == "/api/bili/live/manifest":
+            try:
+                kook_ck = None
+                ksid = g("watch_room_session")
+                if ksid:
+                    with _watch_kook_lock:
+                        rec = _watch_kook_cookies.get(ksid)
+                        if rec:
+                            kook_ck = (rec.get("cookies") or {}).get("bilibili")
+                if kook_ck:
+                    with bilibili.use_cookie(kook_ck):
+                        res = bilibili.live_play_manifest(
+                            g("room_id") or g("id") or "",
+                            qn=int(g("qn", "10000") or 10000),
+                            line=int(g("line", "0") or 0),
+                            force_refresh=g("refresh") == "1")
+                else:
+                    res = bilibili.live_play_manifest(
+                        g("room_id") or g("id") or "",
+                        qn=int(g("qn", "10000") or 10000),
+                        line=int(g("line", "0") or 0),
+                        force_refresh=g("refresh") == "1")
+                return self._send(200, res, extra={"Cache-Control": "no-store"})
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": str(e)})
+        if path == "/api/bili/live/seg":
+            data, err = bilibili.live_fetch_segment(g("k") or g("token") or "")
+            if data is None:
+                return self._send(404 if err == "segment expired" else 502,
+                                  {"error": err or "分片拉取失败"})
+            return self._send(200, data, "video/mp4", {"Cache-Control": "no-store"})
+        if path == "/api/bili/live/danmaku":
+            try:
+                return self._send(200, bilibili.live_danmaku_poll(
+                    g("room_id") or g("id") or "",
+                    since=int(g("since", "0") or 0)),
+                    extra={"Cache-Control": "no-store"})
+            except Exception as e:
+                return self._send(200, {"ok": False, "items": [], "seq": 0, "error": str(e)})
+        if path == "/api/bili/live/danmaku/close":
+            try:
+                return self._send(200, bilibili.live_danmaku_close(g("room_id") or g("id") or ""))
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": str(e)})
+        if path == "/api/douyu/status":
+            return self._send(200, douyu.status())
+        if path == "/api/douyu/live/areas":
+            try:
+                return self._send(200, douyu.live_areas())
+            except Exception as e:
+                return self._send(200, {"areas": [], "error": str(e)})
+        if path == "/api/douyu/live/list":
+            try:
+                return self._send(200, douyu.live_list(
+                    area_id=int(g("area", "0") or 0),
+                    page=int(g("page", "1") or 1),
+                    page_size=int(g("size", "24") or 24)))
+            except Exception as e:
+                return self._send(200, {"rooms": [], "has_more": False, "error": str(e)})
+        if path == "/api/douyu/live/search":
+            try:
+                return self._send(200, douyu.live_search(
+                    g("keyword") or "", page=int(g("page", "1") or 1)))
+            except Exception as e:
+                return self._send(200, {"rooms": [], "has_more": False, "error": str(e)})
+        if path == "/api/douyu/live/info":
+            try:
+                kook_ck = None
+                ksid = g("watch_room_session")
+                if ksid:
+                    with _watch_kook_lock:
+                        rec = _watch_kook_cookies.get(ksid)
+                        if rec:
+                            kook_ck = (rec.get("cookies") or {}).get("douyu")
+                if kook_ck:
+                    with douyu.use_cookie(kook_ck):
+                        return self._send(200, douyu.live_room_info(g("room_id") or g("id") or ""))
+                return self._send(200, douyu.live_room_info(g("room_id") or g("id") or ""))
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": str(e)})
+        if path == "/api/douyu/live/stream":
+            try:
+                kook_ck = None
+                ksid = g("watch_room_session")
+                if ksid:
+                    with _watch_kook_lock:
+                        rec = _watch_kook_cookies.get(ksid)
+                        if rec:
+                            kook_ck = (rec.get("cookies") or {}).get("douyu")
+                if kook_ck:
+                    with douyu.use_cookie(kook_ck):
+                        res = douyu.live_stream_info(
+                            g("room_id") or g("id") or "",
+                            rate=int(g("qn", g("rate", "0")) or 0),
+                            cdn=g("cdn") or "")
+                else:
+                    res = douyu.live_stream_info(
+                        g("room_id") or g("id") or "",
+                        rate=int(g("qn", g("rate", "0")) or 0),
+                        cdn=g("cdn") or "")
+                return self._send(200, res, extra={"Cache-Control": "no-store"})
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": str(e)})
+        if path == "/api/douyu/live/flv":
+            return self._proxy_douyu_flv(g("k") or g("token") or "")
+        if path == "/api/douyu/live/danmaku":
+            try:
+                return self._send(200, douyu.live_danmaku_poll(
+                    g("room_id") or g("id") or "",
+                    since=int(g("since", "0") or 0)),
+                    extra={"Cache-Control": "no-store"})
+            except Exception as e:
+                return self._send(200, {"ok": False, "items": [], "seq": 0, "error": str(e)})
+        if path == "/api/douyu/live/danmaku/close":
+            try:
+                return self._send(200, douyu.live_danmaku_close(g("room_id") or g("id") or ""))
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": str(e)})
         return self._send(404, {"error": "not found"})
 
     def do_POST(self):
+        if self.server.server_address[0] not in ("127.0.0.1", "localhost", "::1"):
+            return self._watch_lan_post()
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         if not self._authorized(urllib.parse.parse_qs(parsed.query)):
-            return self._send(403, {"error": "forbidden"})
+            return self._send(404, b"", "text/plain")
+        if path.startswith("/api/watch/peer/"):
+            return self._watch_peer(path, urllib.parse.parse_qs(parsed.query))
         # ASR 控制接口无请求体, 放在 JSON 体校验之前
         if path == "/api/asr/start":
             return self._send(200, asr.start())
@@ -2221,6 +3602,159 @@ class Handler(BaseHTTPRequestHandler):
         body = self._json_body()
         if body is None:
             return self._send(400, {"error": "请求体无效或过大"})
+        if path == "/api/watch/nickname":
+            nickname = body.get("nickname")
+            if not isinstance(nickname, str) or len(nickname.strip()) > 20:
+                return self._send(400, {"error": "请输入不超过 20 个字符的昵称"})
+            try:
+                return self._send(200, {"nickname": _watch_client_nickname(nickname.strip())})
+            except OSError:
+                return self._send(500, {"error": "无法保存本地昵称"})
+        if path == "/api/watch/kook/cookie-sync":
+            raw_base = str(body.get("base") or "").strip()
+            m_code = re.fullmatch(r"relay://([A-Za-z0-9_-]{32})", raw_base)
+            ksid = str(body.get("session") or "").strip()
+            room_id = str(body.get("roomId") or "").strip()
+            if not m_code or not ksid or not room_id:
+                return self._send(400, {"ok": False, "error": "持久房间参数无效"})
+            status, out = _kook_sync_cookies_to_room(m_code.group(1), ksid, room_id)
+            return self._send(status, out)
+        if path == "/api/watch/kook/cookie-refresh":
+            raw_base = str(body.get("base") or "").strip()
+            m_code = re.fullmatch(r"relay://([A-Za-z0-9_-]{32})", raw_base)
+            ksid = str(body.get("session") or "").strip()
+            mkey = str(body.get("mediaKey") or "").strip()
+            room_id = str(body.get("roomId") or "").strip()
+            if not m_code or not ksid or not mkey:
+                return self._send(400, {"ok": False, "error": "持久房间参数无效"})
+            ok = _kook_fetch_and_cache_cookies(m_code.group(1), ksid, mkey, room_id)
+            return self._send(200, {"ok": True, "hasCookie": bool(ok)})
+        if path == "/api/watch/create":
+            scope = body.get("scope")
+            if scope == "kook":
+                # KOOK 持久房间: 直接在服务器创建并持久化, 可选加密上传本机已登录平台 Cookie
+                payload = {
+                    "nickname": body.get("nickname") or "",
+                    "roomName": body.get("roomName") or body.get("nickname") or "",
+                    "roomCode": body.get("roomCode") or "",
+                    "password": body.get("password") or "",
+                    "memberLimit": body.get("memberLimit", 0),
+                }
+                cookies = _collect_shareable_cookies()
+                if cookies:
+                    nonce = secrets.token_urlsafe(16)
+                    try:
+                        payload["cookieEnvelope"] = watch_relay.seal_wire("create|" + nonce, cookies)
+                        payload["cookieNonce"] = nonce
+                    except ValueError:
+                        cookies = {}
+                try:
+                    status, out = _relay_json_request("POST", "/api/watch/kook/create", payload, timeout=10)
+                except (ConnectionResetError, http.client.RemoteDisconnected) as e:
+                    return self._send(502, {
+                        "ok": False,
+                        "error": "服务器断开了持久房间创建连接（请确认已将最新 watch_relay.py 上传到服务器并重启）：" + str(e),
+                    })
+                except (OSError, http.client.HTTPException, ValueError) as e:
+                    return self._send(502, {"ok": False, "error": "无法连接持久房间服务器：" + str(e)})
+                if status == 404:
+                    return self._send(502, {
+                        "ok": False,
+                        "error": "服务器暂不支持 KOOK 持久房间接口，请将最新版 watch_relay.py 上传到服务器并重启",
+                    })
+                if status != 200 or not out.get("ok"):
+                    return self._send(status if status >= 400 else 400, out)
+                owner_token = out.pop("ownerToken", "")
+                if owner_token and out.get("roomId"):
+                    _kook_save_owner_token(out["roomId"], owner_token)
+                code = out.get("code") or ""
+                ksid = out.get("sessionId") or ""
+                if code and ksid:
+                    with _watch_kook_lock:
+                        _watch_kook_cookies[ksid] = {
+                            "code": code,
+                            "roomId": str(out.get("roomId") or ""),
+                            "cookies": cookies,
+                        }
+                    out["relayUrl"] = "relay://" + code
+                return self._send(200, out)
+            native_ips = body.get("lanIps") if MOBILE_UI else None
+            server_room = scope == "server"
+            if isinstance(native_ips, list):
+                native_ips = _watch_native_lan_ips(native_ips)
+                if not native_ips and not server_room:
+                    return self._send(409, {"error": "手机未取得 Wi-Fi 局域网地址，请连上 Wi-Fi 后重试"})
+            else:
+                native_ips = None
+            with WATCH.cond:
+                previous_host = WATCH.host_id
+                out = WATCH.create(body)
+            if not out.get("ok"):
+                return self._send(400, out)
+            _watch_stop_relay(previous_host)
+            sid = out.get("sessionId")
+            if sid:
+                if server_room:
+                    with _watch_lan_lock:
+                        old_listeners = _watch_lan_servers[:]
+                        _watch_lan_servers.clear()
+                    for listener in old_listeners:
+                        listener.shutdown()
+                        listener.server_close()
+                    relay = _watch_start_relay(sid)
+                    if not relay["ok"]:
+                        WATCH.leave(sid)
+                        return self._send(502, relay)
+                    out.update(relay)
+                    out["sessionId"] = _watch_public_id(sid, create=True)
+                    return self._send(200, out)
+                urls = _watch_ensure_lan() if native_ips is None else _watch_ensure_lan(native_ips)
+                if native_ips is not None and not urls:
+                    WATCH.leave(sid)
+                    return self._send(503, {"error": "无法在手机的 Wi-Fi 地址上启动房间，请重新连接 Wi-Fi 后重试"})
+                out["sessionId"] = _watch_public_id(sid, create=True)
+                out["lanUrls"] = urls
+            return self._send(200, out)
+        if path == "/api/watch/host-restore":
+            public_sid = str(body.get("session") or "")
+            private_sid = _watch_private_id(public_sid)
+            if public_sid and not private_sid:
+                with WATCH.cond:
+                    if public_sid in WATCH.sessions:
+                        private_sid = public_sid
+            body = dict(body, session=private_sid)
+            out = WATCH.reconnect_host(body)
+            sid = out.get("sessionId")
+            if sid:
+                out["sessionId"] = _watch_public_id(sid, create=True)
+                out["lanUrls"] = _watch_ensure_lan()
+            return self._send(200 if out.get("ok") else 403, out)
+        if path == "/api/watch/join":
+            out = WATCH.join(body)
+            sid = out.get("sessionId")
+            if sid:
+                out["sessionId"] = _watch_public_id(sid, create=True)
+            return self._send(200, out)
+        if path.startswith("/api/watch/"):
+            sid = _watch_private_id(str(body.get("session") or ""))
+            if path == "/api/watch/state":
+                out = WATCH.set_state(sid, body)
+            elif path == "/api/watch/control":
+                out = WATCH.control(sid, body)
+            elif path == "/api/watch/heartbeat":
+                out = WATCH.heartbeat(sid, body)
+            elif path == "/api/watch/chat":
+                out = WATCH.chat(sid, body.get("text"), body.get("image"))
+            elif path == "/api/watch/command":
+                out = WATCH.command(sid, body)
+            elif path == "/api/watch/permissions":
+                out = WATCH.permissions(sid, body)
+            elif path == "/api/watch/leave":
+                _watch_stop_relay(sid)
+                out = WATCH.leave(sid)
+            else:
+                return self._send(404, {"ok": False, "error": "not found"})
+            return self._send(200 if out.get("ok") else 403, out)
         if path == "/api/room/commit":
             out = _room_commit(body)
             return self._send(200 if out.get("ok") else 400, out)
@@ -2228,6 +3762,12 @@ class Handler(BaseHTTPRequestHandler):
             if body.get("t") not in ("join", "offer", "answer", "bye"):
                 return self._send(400, {"ok": False, "error": "类型无效"})
             return self._send(200, {"ok": discovery.send(body)})
+        if path == "/api/search/history":
+            items = body.get("items") if isinstance(body, dict) else []
+            if not isinstance(items, list):
+                return self._send(400, {"error": "搜索记录格式无效"})
+            saved = _save_search_history(items)
+            return self._send(200, {"ok": True, "items": saved})
         if path == "/api/queue":
             err = _validate_queue(body)
             if err:
@@ -2246,6 +3786,31 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     return self._send(400, {"error": "代理配置失败: %s" % e})
             return self._send(200, {"ok": True})
+        if path == "/api/appearance":
+            appearance = body.get("appearance")
+            if appearance not in _APPEARANCE_STYLES:
+                return self._send(400, {"error": "界面样式无效"})
+            patch = {"appearance": appearance}
+            if "biliAnonymous" in body:
+                if not isinstance(body["biliAnonymous"], bool):
+                    return self._send(400, {"error": "匿名观看开关值无效"})
+                patch["biliAnonymous"] = body["biliAnonymous"]
+            if "biliFeedCols" in body:
+                cols = body["biliFeedCols"]
+                if isinstance(cols, bool) or not isinstance(cols, int) or cols not in (1, 2, 3, 4, 5):
+                    return self._send(400, {"error": "视频卡片列数须为 1–5"})
+                patch["biliFeedCols"] = cols
+            _save_settings(patch, merge=True)
+            st = _load_settings()
+            saved_cols = st.get("biliFeedCols")
+            if not isinstance(saved_cols, int) or isinstance(saved_cols, bool) or saved_cols not in (1, 2, 3, 4, 5):
+                saved_cols = 2
+            return self._send(200, {
+                "ok": True,
+                "appearance": st.get("appearance", appearance),
+                "biliAnonymous": bool(st.get("biliAnonymous", False)),
+                "biliFeedCols": saved_cols,
+            })
         if path == "/api/netease/manual":
             return self._send(200, netease.manual_cookie(body.get("cookie", "")))
         if path == "/api/netease/logout":
@@ -2262,6 +3827,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, douyin.manual_cookie(body.get("cookie", "")))
         if path == "/api/douyin/logout":
             return self._send(200, douyin.logout())
+        if path == "/api/douyu/manual":
+            return self._send(200, douyu.manual_cookie(body.get("cookie", "")))
+        if path == "/api/douyu/logout":
+            return self._send(200, douyu.logout())
+        if path == "/api/douyu/live/send_dm":
+            try:
+                return self._send(200, douyu.live_send_danmaku(
+                    body.get("room_id") or body.get("id") or 0,
+                    body.get("text") or body.get("msg") or "",
+                    color=body.get("color", 0)))
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": str(e)})
         if path == "/api/bili/send_dm":
             try:
                 s = {"id": body.get("id"), "extra": body.get("extra") or {}}
@@ -2271,16 +3848,23 @@ class Handler(BaseHTTPRequestHandler):
                     body.get("progress", 0), body.get("length", 0)))
             except Exception as e:
                 return self._send(200, {"ok": False, "error": str(e)})
+        if path == "/api/bili/share":
+            try:
+                s = {"id": body.get("id"), "extra": body.get("extra") or {}}
+                return self._send(200, bilibili.share_url(s))
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": str(e)})
         if path == "/api/bili/like":
             try:
                 s = {"id": body.get("id"), "extra": body.get("extra") or {}}
-                return self._send(200, bilibili.like_video(s))
+                return self._send(200, bilibili.like_video(s, body.get("like", 1)))
             except Exception as e:
                 return self._send(200, {"ok": False, "error": str(e)})
         if path == "/api/bili/coin":
             try:
                 s = {"id": body.get("id"), "extra": body.get("extra") or {}}
-                return self._send(200, bilibili.coin_video(s, body.get("multiply", 1)))
+                return self._send(200, bilibili.coin_video(
+                    s, body.get("multiply", 1), body.get("select_like", 0)))
             except Exception as e:
                 return self._send(200, {"ok": False, "error": str(e)})
         if path == "/api/bili/cmt_like":
@@ -2302,6 +3886,33 @@ class Handler(BaseHTTPRequestHandler):
                 s = {"id": body.get("id"), "extra": body.get("extra") or {}}
                 return self._send(200, bilibili.delete_comment(
                     s, body.get("rpid")))
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": str(e)})
+        if path == "/api/bili/follow":
+            try:
+                return self._send(200, bilibili.follow_up(
+                    mid=body.get("mid"),
+                    bvid=body.get("bvid"),
+                    follow=body.get("follow", 1)))
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": str(e)})
+        if path == "/api/bili/live/send_dm":
+            try:
+                return self._send(200, bilibili.live_send_danmaku(
+                    body.get("room_id") or body.get("id") or 0,
+                    body.get("text") or body.get("msg") or "",
+                    color=body.get("color", 16777215)))
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": str(e)})
+        if path == "/api/bili/history/report":
+            if bool(_load_settings().get("biliAnonymous", False)):
+                return self._send(200, {"ok": True, "skipped": True, "anonymous": True})
+            try:
+                s = {"id": body.get("id"), "extra": body.get("extra") or {}}
+                return self._send(200, bilibili.report_history(
+                    s, progress=body.get("progress", 0),
+                    finished=bool(body.get("finished")),
+                    started=bool(body.get("started"))))
             except Exception as e:
                 return self._send(200, {"ok": False, "error": str(e)})
         if path == "/api/dl/add":
@@ -2336,7 +3947,564 @@ class Handler(BaseHTTPRequestHandler):
             return self._local_pl_action(path.split("/")[-1], body)
         return self._send(404, {"error": "not found"})
 
+    def _watch_peer(self, path, qs):
+        endpoint = path.removeprefix("/api/watch/peer/")
+        allowed = ({"events", "media-grant", "metadata", "proxy", "search", "chat-history"} if self.command == "GET"
+                   else {"join", "chat", "leave", "command", "permissions", "delete"})
+        if endpoint not in allowed:
+            return self._send(404, {"error": "不支持的一起看请求"})
+        try:
+            raw_host = (qs.get("host") or [""])[0].strip()
+            opaque = re.fullmatch(r"relay://([A-Za-z0-9_-]{32})", raw_host)
+            if opaque:
+                # 不透明中继地址由后端内部映射为真实中继, 前端与网络面板不暴露服务器 IP
+                configured = urllib.parse.urlsplit(watch_relay.DEFAULT_RELAY)
+                target = urllib.parse.urlsplit("%s://%s/w/%s" % (configured.scheme, configured.netloc, opaque.group(1)))
+                relayed = True
+                hostname = target.hostname
+                port = target.port or (443 if target.scheme == "https" else 80)
+            else:
+                target = urllib.parse.urlsplit(raw_host)
+                relayed = bool(re.fullmatch(r"/w/[A-Za-z0-9_-]{32}", target.path))
+                hostname = target.hostname
+                port = target.port or (443 if target.scheme == "https" else 80)
+                if (target.scheme not in ("http", "https") or not hostname or target.username is not None or
+                        target.query or target.fragment or (target.path and not relayed)):
+                    raise ValueError
+                if not relayed:
+                    ip = ipaddress.IPv4Address(hostname)
+                    if not target.port or not any(ip in network for network in _ROOM_RFC1918):
+                        raise ValueError
+                else:
+                    configured = urllib.parse.urlsplit(watch_relay.DEFAULT_RELAY)
+                    if target.scheme != configured.scheme or target.netloc != configured.netloc:
+                        raise ValueError
+        except (TypeError, ValueError):
+            return self._send(400, {"error": "请填写房主分享的完整地址"})
+        query = urllib.parse.urlencode({key: value for key, value in qs.items() if key not in ("host", "t")},
+                                       doseq=True)
+        route = "/proxy" if endpoint == "proxy" else "/api/watch/" + endpoint
+        if relayed:
+            route = target.path + route
+        headers = {}
+        data = None
+        post_body = None
+        if self.command == "POST":
+            body = self._json_body()
+            if body is None:
+                return self._send(400, {"error": "请求体无效"})
+            post_body = body
+            if relayed and endpoint in ("join", "delete") and body.get("roomId"):
+                saved_owner = _kook_get_owner_token(body.get("roomId"))
+                saved_member = _kook_get_member_token(body.get("roomId")) if endpoint == "join" else ""
+                if saved_owner or saved_member:
+                    body = dict(body)
+                    if saved_owner:
+                        body["ownerToken"] = saved_owner
+                    if saved_member:
+                        body["memberToken"] = saved_member
+            if relayed and endpoint in ("leave", "delete") and body.get("session"):
+                _kook_clear_session(body.get("session"))
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        elif endpoint == "proxy" and self.headers.get("Range"):
+            headers["Range"] = self.headers["Range"]
+        connection_type = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+        if endpoint == "proxy":
+            cache_key = (
+                "peer",
+                "%s://%s%s" % (target.scheme, target.netloc, target.path),
+                (qs.get("source") or [""])[0],
+                (qs.get("id") or [""])[0],
+                (qs.get("cid") or [""])[0],
+                (qs.get("kind") or ["audio"])[0],
+                (qs.get("qn") or [""])[0],
+            )
+            peer_path = route + ("?" + query if query else "")
+            meta_route = (target.path if relayed else "") + "/api/watch/metadata"
+            kind_str = (qs.get("kind") or ["audio"])[0]
+            meta_kind = "stream_video" if kind_str == "video" else "stream_audio"
+            watch_sid = (qs.get("watch_session") or [""])[0]
+            watch_key = (qs.get("watch_key") or [""])[0]
+            source_q = (qs.get("source") or [""])[0]
+            id_q = (qs.get("id") or [""])[0]
+            cid_q = (qs.get("cid") or [""])[0]
+            ep_id_q = (qs.get("ep_id") or [""])[0]
+            qn_q = (qs.get("qn") or [""])[0]
+
+            def _resolve_local_fallback():
+                """当房主无法给出直链时, 尝试由成员本机音源直接解析公网流."""
+                src_mod = SRC.get(source_q)
+                allowed_mods = (bilibili, douyin) if kind_str == "video" else (netease, qq, migu, bilibili, douyin)
+                if src_mod not in allowed_mods or not id_q:
+                    return None
+                extra_local = {}
+                extra_raw = (qs.get("extra") or [""])[0]
+                if extra_raw:
+                    try:
+                        parsed_extra = json.loads(extra_raw)
+                        if isinstance(parsed_extra, dict):
+                            extra_local.update(parsed_extra)
+                    except Exception:
+                        pass
+                if cid_q:
+                    extra_local["cid"] = int(cid_q) if cid_q.isdigit() else cid_q
+                if ep_id_q:
+                    extra_local["ep_id"] = int(ep_id_q) if ep_id_q.isdigit() else ep_id_q
+                song_local = {"id": id_q, "extra": extra_local}
+                try:
+                    if kind_str == "video":
+                        info = src_mod.get_video(song_local, qn=qn_q or 127)
+                    else:
+                        info = src_mod.get_stream(song_local)
+                except Exception:
+                    return None
+                if not isinstance(info, dict) or info.get("error") or not info.get("url"):
+                    return None
+                segs = [u for u in (info.get("segments") or []) if isinstance(u, str) and u and u != info["url"]]
+                cands = [info["url"]] + [u for u in (info.get("backup_urls") or [])
+                                         if isinstance(u, str) and u != info["url"]]
+                safe_urls = [u for u in cands if _is_safe_public_url(u)]
+                safe_segs = [u for u in segs if _is_safe_public_url(u)]
+                if not safe_urls:
+                    return None
+                safe_hdrs = {"User-Agent": UA}
+                for hk in ("Referer", "User-Agent", "Origin"):
+                    hv = (info.get("headers") or {}).get(hk)
+                    if isinstance(hv, str) and hv and "\r" not in hv and "\n" not in hv:
+                        safe_hdrs[hk] = hv
+                return {"urls": safe_urls, "segments": safe_segs, "headers": safe_hdrs,
+                        "source": "local", "failed": False, "fails": 0}
+
+            def _resolve_direct_from_host(refresh=False, force_local=False):
+                allowed_srcs = ("bilibili", "douyin") if kind_str == "video" else ("netease", "qq", "migu", "bilibili", "douyin")
+                if not watch_sid or not watch_key or source_q not in allowed_srcs:
+                    return None
+                now = time.monotonic()
+                if not refresh and not force_local:
+                    with _PEER_DIRECT_LOCK:
+                        rec = _PEER_DIRECT_CACHE.get(cache_key)
+                    if rec:
+                        ttl = _PEER_DIRECT_FAIL_TTL if rec[1].get("failed") else _PEER_DIRECT_TTL
+                        if now - rec[0] < ttl:
+                            return None if rec[1].get("failed") else rec[1]
+                entry_val = None
+                if force_local:
+                    entry_val = _resolve_local_fallback()
+                else:
+                    params = {
+                        "session": watch_sid,
+                        "watch_key": watch_key,
+                        "kind": meta_kind,
+                        "source": source_q,
+                        "id": id_q,
+                        "cid": cid_q,
+                        "qn": qn_q,
+                    }
+                    if refresh:
+                        params["refresh"] = "1"
+                    info = None
+                    host_unsupported = False
+                    for attempt in range(2):
+                        conn = connection_type(hostname, port, timeout=8)
+                        try:
+                            conn.request("GET", meta_route + "?" + urllib.parse.urlencode(params))
+                            resp = conn.getresponse()
+                            raw = resp.read(256 * 1024)
+                            if resp.status == 200:
+                                info = json.loads(raw.decode("utf-8", "replace"))
+                                break
+                            if resp.status in (400, 404):
+                                host_unsupported = True
+                                break
+                        except Exception:
+                            if attempt == 0:
+                                time.sleep(0.2)
+                                continue
+                        finally:
+                            conn.close()
+
+                    if isinstance(info, dict) and info.get("direct") and info.get("url"):
+                        cands = [info["url"]] + [u for u in (info.get("backup_urls") or [])
+                                                 if isinstance(u, str) and u != info["url"]]
+                        segs = [u for u in (info.get("segments") or [])
+                                if isinstance(u, str) and u and u != info["url"]]
+                        safe_urls = [u for u in cands if _is_safe_public_url(u)]
+                        safe_segs = [u for u in segs if _is_safe_public_url(u)]
+                        if safe_urls:
+                            safe_hdrs = {"User-Agent": UA}
+                            for hk in ("Referer", "User-Agent", "Origin"):
+                                hv = (info.get("headers") or {}).get(hk)
+                                if isinstance(hv, str) and hv and "\r" not in hv and "\n" not in hv:
+                                    safe_hdrs[hk] = hv
+                            entry_val = {"urls": safe_urls, "segments": safe_segs, "headers": safe_hdrs,
+                                         "source": "host", "failed": False, "fails": 0}
+                    if entry_val is None and (relayed or host_unsupported or
+                                              (isinstance(info, dict) and info.get("direct") is False)):
+                        # 服务器开房或旧版/安卓房主无法给出直链时, 用成员本机音源解析直连 CDN(不消耗中继流量)
+                        entry_val = _resolve_local_fallback()
+                if entry_val is None:
+                    with _PEER_DIRECT_LOCK:
+                        _PEER_DIRECT_CACHE[cache_key] = (now, {"failed": True, "fails": 2})
+                    return None
+                with _PEER_DIRECT_LOCK:
+                    if len(_PEER_DIRECT_CACHE) >= 128:
+                        oldest = min(_PEER_DIRECT_CACHE.items(), key=lambda kv: kv[1][0])[0]
+                        _PEER_DIRECT_CACHE.pop(oldest, None)
+                    _PEER_DIRECT_CACHE[cache_key] = (now, entry_val)
+                return entry_val
+
+            def _stream_direct_fallback(direct):
+                """直连 CDN 非分块/多分片流式转发(成员本机直连公网 CDN, 零中继服务器流量)."""
+                rng = self.headers.get("Range")
+                segs = list(direct.get("segments") or [])
+                m = re.match(r"bytes=(\d+)-", rng or "")
+                multi = bool(segs) and (not rng or (m and int(m.group(1)) == 0))
+                req_headers = dict(direct["headers"])
+                if rng and not multi:
+                    req_headers["Range"] = rng
+                resp = None
+                last_exc = None
+                for u_cand in _order_cdn_urls(direct["urls"]):
+                    try:
+                        resp = urllib.request.urlopen(
+                            urllib.request.Request(u_cand, headers=req_headers), timeout=20)
+                        break
+                    except Exception as e:
+                        last_exc = e
+                if resp is None:
+                    return self._send(502, {"error": "直连视频源失败: %s" % last_exc})
+                _set_stream_timeout(resp, 180)
+                code = resp.getcode()
+                self.send_response(code if not multi else 200)
+                if not multi:
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Cache-Control", "private, max-age=3600")
+                    for h in ("Content-Type", "Content-Length", "Content-Range"):
+                        v = resp.headers.get(h)
+                        if v:
+                            self.send_header(h, v)
+                else:
+                    ctype = resp.headers.get("Content-Type")
+                    if ctype:
+                        self.send_header("Content-Type", ctype)
+                    self.send_header("Accept-Ranges", "none")
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+
+                def _pump_direct(r):
+                    try:
+                        while True:
+                            chunk = r.read(64 * 1024)
+                            if not chunk:
+                                return True
+                            self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        self.close_connection = True
+                        return False
+                    finally:
+                        try:
+                            r.close()
+                        except Exception:
+                            pass
+
+                if not _pump_direct(resp):
+                    return
+                if multi:
+                    seg_headers = dict(direct["headers"])
+                    for u in segs:
+                        try:
+                            r2 = urllib.request.urlopen(
+                                urllib.request.Request(u, headers=seg_headers), timeout=20)
+                            _set_stream_timeout(r2, 180)
+                        except Exception:
+                            break
+                        if not _pump_direct(r2):
+                            break
+
+            def _fetch_peer_chunk(start, end):
+                # 1) 优先直连公网 CDN 拉取 512KB 分块(Keep-Alive 复用, 零房主上行/零中继流量)
+                direct = _resolve_direct_from_host(False)
+                if direct:
+                    code, hdrs, body_bytes = _http_fetch_range(
+                        direct["urls"], direct["headers"], start, end, timeout=15)
+                    if code in (200, 206) and body_bytes:
+                        return code, hdrs, body_bytes
+                    if code in (403, 410):
+                        refreshed = _resolve_direct_from_host(True)
+                        if refreshed:
+                            code2, hdrs2, body2 = _http_fetch_range(
+                                refreshed["urls"], refreshed["headers"], start, end, timeout=15)
+                            if code2 in (200, 206) and body2:
+                                return code2, hdrs2, body2
+                    # 若房主直链受 IP 校验/网络限制, 在走代理前先尝试成员本机解析直连 CDN
+                    if direct.get("source") != "local":
+                        local_direct = _resolve_direct_from_host(force_local=True)
+                        if local_direct:
+                            code3, hdrs3, body3 = _http_fetch_range(
+                                local_direct["urls"], local_direct["headers"], start, end, timeout=15)
+                            if code3 in (200, 206) and body3:
+                                return code3, hdrs3, body3
+                    if not relayed:
+                        with _PEER_DIRECT_LOCK:
+                            fails = int(direct.get("fails", 0)) + 1
+                            if fails >= 2:
+                                _PEER_DIRECT_CACHE[cache_key] = (time.monotonic(), {"failed": True, "fails": fails})
+                            else:
+                                direct["fails"] = fails
+
+                # 服务器开房严禁回退走中继服务器转发音视频流(避免产生服务器大流量)
+                if relayed:
+                    return (502, {"Content-Type": "application/json; charset=utf-8"},
+                            json.dumps({"error": "直连视频源失败（中继服务器不转发音视频流）"},
+                                       ensure_ascii=False).encode("utf-8"))
+
+                # 2) 纯局域网房间才允许回退走房主内网 /proxy (零公网服务器流量)
+                peer_url_full = "%s://%s:%d%s" % (target.scheme, hostname, port, peer_path)
+                last = (502, {"Content-Type": "application/json; charset=utf-8"},
+                        json.dumps({"error": "无法连接房主，请确认在同一局域网"},
+                                   ensure_ascii=False).encode("utf-8"))
+                for attempt in range(2):
+                    try:
+                        code, hdrs, body_bytes = _UPSTREAM_POOL.get_range(
+                            peer_url_full, {}, start, end, timeout=27)
+                        if code in (429, 502, 503, 504) and attempt == 0:
+                            last = (code, hdrs, body_bytes)
+                            time.sleep(0.25)
+                            continue
+                        return code, hdrs, body_bytes
+                    except (OSError, http.client.HTTPException):
+                        if attempt == 0:
+                            time.sleep(0.25)
+                            continue
+                        return last
+                return last
+
+            # 多分片旧版流直接由成员本机直连 CDN 接力, 不走磁盘分块缓存也不走中继
+            direct_meta = _resolve_direct_from_host(False)
+            if direct_meta and direct_meta.get("segments"):
+                return _stream_direct_fallback(direct_meta)
+
+            if MEDIA_CACHE.serve(self, cache_key, self.headers.get("Range"),
+                                 _fetch_peer_chunk, cache_control="private, max-age=3600",
+                                 prefetch=True):
+                return
+            if relayed:
+                direct_meta = _resolve_direct_from_host(False) or _resolve_direct_from_host(force_local=True)
+                if direct_meta:
+                    return _stream_direct_fallback(direct_meta)
+                return self._send(502, {"error": "无法直连视频源（中继服务器不转发音视频流）"})
+
+        timeout = 8 if endpoint in ("join", "media-grant", "chat", "leave", "command", "permissions", "delete") else 27
+        connection = connection_type(hostname, port, timeout=timeout)
+        try:
+            try:
+                connection.request(self.command, route + ("?" + query if query else ""), body=data, headers=headers)
+                response = connection.getresponse()
+            except (OSError, http.client.HTTPException):
+                return self._send(502, {"error": "无法连接中继服务器" if relayed else "无法连接房主，请确认在同一局域网"})
+            if relayed and endpoint == "join" and response.status == 403 and isinstance(post_body, dict):
+                if post_body.get("roomId") and not post_body.get("password"):
+                    _kook_del_member_token(post_body.get("roomId"))
+            if relayed and endpoint in ("join", "delete") and response.status == 200:
+                raw_resp = response.read(watch_relay.MAX_BODY)
+                try:
+                    parsed_resp = json.loads(raw_resp.decode("utf-8", "replace"))
+                except Exception:
+                    parsed_resp = None
+                if isinstance(parsed_resp, dict):
+                    if endpoint == "join" and parsed_resp.get("persistent"):
+                        ksid = str(parsed_resp.get("sessionId") or "")
+                        mkey = str(parsed_resp.get("mediaKey") or "")
+                        rcode = target.path.removeprefix("/w/")
+                        rid = str(parsed_resp.get("roomId") or "")
+                        member_tok = parsed_resp.pop("memberToken", "")
+                        if member_tok and rid:
+                            _kook_save_member_token(rid, member_tok)
+                            raw_resp = json.dumps(parsed_resp, ensure_ascii=False).encode("utf-8")
+                        if ksid and mkey and rcode:
+                            if parsed_resp.get("hasCookie"):
+                                _kook_fetch_and_cache_cookies(rcode, ksid, mkey, rid)
+                            else:
+                                with _watch_kook_lock:
+                                    _watch_kook_cookies[ksid] = {"code": rcode, "roomId": rid, "cookies": {}}
+                    elif endpoint == "delete" and parsed_resp.get("ok") and isinstance(post_body, dict):
+                        _kook_del_owner_token(post_body.get("roomId"))
+                        _kook_del_member_token(post_body.get("roomId"))
+                return self._send(200, raw_resp, response.getheader("Content-Type") or "application/json",
+                                  {"Cache-Control": "no-store"})
+            if endpoint == "proxy":
+                _set_stream_timeout(connection, 180)
+            self.send_response(response.status)
+            for name in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+                value = response.getheader(name)
+                if value:
+                    self.send_header(name, value)
+            if endpoint == "proxy" and response.status in (200, 206):
+                self.send_header("Cache-Control", "private, max-age=3600")
+            else:
+                self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                while chunk := response.read1(64 * 1024):
+                    self.wfile.write(chunk)
+            except (OSError, http.client.HTTPException):
+                self.close_connection = True
+        finally:
+            connection.close()
+
+    def _watch_lan_get(self):
+        """一起看 LAN 只读接口: 不注入主服务 TOKEN, 不开放其他 /api 或静态资源."""
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        g = lambda k, d="": (qs.get(k) or [d])[0]
+        path = parsed.path
+        expected = {"%s:%d" % (ip, self.server.server_address[1])
+                    for ip in getattr(self.server, "watch_bound_ips", ())}
+        origin = (self.headers.get("Origin") or "").strip().lower().rstrip("/")
+        if ((self.headers.get("Host") or "").lower() not in expected or
+                self.headers.get("X-MH-Token") or g("t") or
+                (origin and not re.match(r"^https?://(?:127\.0\.0\.1|localhost):\d+$", origin))):
+            return self._send(403, {"error": "forbidden"})
+        if path == "/api/watch/session":
+            out = WATCH.status(_watch_private_id(g("session")))
+            if out.get("ok"):
+                out["mediaKey"] = _watch_grant(g("session")).get("mediaKey", "")
+                if out["mediaKey"]:
+                    _watch_public_media_key(g("session"), out["mediaKey"])
+            return self._send(200, out)
+        if path == "/api/watch/events":
+            try:
+                since = int(g("since", "0") or 0)
+                wait = min(20.0, max(0.0, float(g("wait", "0") or 0)))
+            except ValueError:
+                return self._send(400, {"ok": False, "error": "轮询参数无效"})
+            return self._send(200, WATCH.poll(_watch_private_id(g("session")), since, wait))
+        if path == "/api/watch/media-grant":
+            out = _watch_grant(g("session"))
+            if out.get("ok"):
+                _watch_public_media_key(g("session"), out["mediaKey"])
+            return self._send(200, out)
+        if path == "/api/watch/search":
+            if not WATCH.can_control(_watch_private_id(g("session"))):
+                return self._send(403, {"ok": False, "error": "当前没有房间操作权限"})
+            source = SRC.get(g("source"))
+            if source not in (bilibili, douyin):
+                return self._send(400, {"ok": False, "error": "不支持的音源"})
+            try:
+                out = source.search(g("keyword"), limit=min(30, int(g("limit", "20") or 20)), page=1)
+                out["songs"] = [watch.public_song(s) for s in out.get("songs") or []]
+                return self._send(200, out)
+            except Exception as e:
+                return self._send(502, {"ok": False, "error": str(e)})
+        if path == "/api/watch/metadata":
+            out = WATCH.media_song(_watch_private_id(g("session")), g("source"), g("id"), g("cid"))
+            if not out:
+                return self._send(403, {"ok": False, "error": "资源不属于当前一起看房间"})
+            source = SRC.get(g("source"))
+            try:
+                kind = g("kind")
+                if kind == "danmaku" and source == bilibili:
+                    return self._send(200, source.get_danmaku(out))
+                if kind == "comments" and source in (bilibili, douyin):
+                    if source == bilibili:
+                        return self._send(200, source.get_comments(
+                            out, page=int(g("page", "1") or 1), size=int(g("size", "20") or 20),
+                            sort=int(g("sort", "2") or 2), next_cursor=g("next") or None))
+                    return self._send(200, source.comments(out["id"]))
+                if kind == "cmt_replies" and source == bilibili:
+                    return self._send(200, source.get_comment_replies(
+                        out, root=int(g("root", "0") or 0),
+                        page=int(g("page", "1") or 1), size=int(g("size", "10") or 10)))
+                if kind == "parts" and source == bilibili:
+                    return self._send(200, source.get_playlist(out["id"]))
+                if kind == "stats" and source == bilibili:
+                    return self._send(200, source.get_stats(out))
+                if kind == "qualities" and source == bilibili:
+                    info = source.get_video(out, qn=g("qn") or 127)
+                    return self._send(200, {"qualities": info.get("qualities") or [], "picked": info.get("picked")})
+                if kind == "lyrics" and source and hasattr(source, "get_lyrics"):
+                    return self._send(200, source.get_lyrics(out))
+                if ((kind == "stream_audio" and source in (netease, qq, migu, bilibili, douyin)) or
+                        (kind == "stream_video" and source in (bilibili, douyin))):
+                    # 房主用自己的 Cookie 代解析短期 CDN 签名地址(绝不返回 Cookie),
+                    # 供成员本地直连拉流; 多分片或失败时返回 direct=False 回退代理。
+                    wkey = g("watch_key")
+                    if not wkey or not _watch_media_allowed(g("session"), wkey):
+                        return self._send(403, {"ok": False, "error": "媒体授权无效或已过期"})
+                    if g("refresh") == "1" and hasattr(source, "invalidate_stream_cache"):
+                        source.invalidate_stream_cache(out.get("id"))
+                    if kind == "stream_audio":
+                        info = source.get_stream(out)
+                    else:
+                        info = source.get_video(out, qn=g("qn") or 127)
+                    if not isinstance(info, dict) or info.get("error") or not info.get("url"):
+                        return self._send(200, {"direct": False})
+                    segs = [u for u in (info.get("segments") or [])
+                            if isinstance(u, str) and u and u != info["url"] and
+                            urllib.parse.urlparse(u).scheme in ("http", "https")]
+                    safe_hdrs = {k: v for k, v in (info.get("headers") or {}).items()
+                                 if k in ("Referer", "User-Agent", "Origin") and isinstance(v, str)}
+                    safe_hdrs.setdefault("User-Agent", UA)
+                    backups = [u for u in (info.get("backup_urls") or [])
+                               if isinstance(u, str) and urllib.parse.urlparse(u).scheme in ("http", "https")]
+                    return self._send(200, {
+                        "direct": True,
+                        "url": info["url"],
+                        "segments": segs,
+                        "backup_urls": backups,
+                        "headers": safe_hdrs,
+                    })
+            except Exception as e:
+                return self._send(502, {"ok": False, "error": str(e)})
+            return self._send(400, {"ok": False, "error": "不支持的元数据"})
+        if path == "/proxy" and g("watch_session") and g("watch_key"):
+            code, info = _watch_proxy(g, {})
+            if code != 200:
+                return self._send(code, info)
+            return self._proxy(g, resolved=info)
+        return self._send(403, {"error": "forbidden"})
+
+    def _watch_lan_post(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path not in ("/api/watch/join", "/api/watch/chat", "/api/watch/leave", "/api/watch/command"):
+            return self._send(403, {"error": "forbidden"})
+        body = self._json_body()
+        if body is None:
+            return self._send(400, {"error": "请求体无效或过大"})
+        if parsed.path == "/api/watch/chat":
+            out = WATCH.chat(_watch_private_id(str(body.get("session") or "")), body.get("text"), body.get("image"))
+            return self._send(200 if out.get("ok") else 403, out)
+        if parsed.path == "/api/watch/command":
+            out = WATCH.command(_watch_private_id(str(body.get("session") or "")), body)
+            return self._send(200 if out.get("ok") else 403, out)
+        if parsed.path == "/api/watch/leave":
+            sid = _watch_private_id(str(body.get("session") or ""))
+            with WATCH.cond:
+                if sid == WATCH.host_id:
+                    return self._send(403, {"error": "只能从本机关闭房间"})
+                out = WATCH.leave(sid)
+            return self._send(200, out)
+        out = WATCH.join(body)
+        sid = out.get("sessionId")
+        if sid:
+            out["sessionId"] = _watch_public_id(sid, create=True)
+        return self._send(200, out)
+
     def do_OPTIONS(self):
+        if (self.server.server_address[0] not in ("127.0.0.1", "localhost", "::1") and
+                urllib.parse.urlparse(self.path).path in
+                ("/api/watch/join", "/api/watch/chat", "/api/watch/leave", "/api/watch/command", "/api/watch/session", "/api/watch/events",
+                 "/api/watch/media-grant", "/api/watch/search", "/api/watch/metadata", "/proxy")):
+            headers = self._watch_cors_headers()
+            if not headers:
+                return self._send(403, {"error": "forbidden"})
+            if (self.headers.get("Access-Control-Request-Private-Network") or "").strip().lower() == "true":
+                headers["Access-Control-Allow-Private-Network"] = "true"
+            headers.update({"Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                            "Access-Control-Allow-Headers": "Content-Type"})
+            return self._send(204, b"", ctype=None, extra=headers)
         # 不允许跨域预检: 前端与服务同源, 不需要 CORS
         self.send_response(403)
         self.send_header("Content-Length", "0")
@@ -2355,6 +4523,72 @@ class Handler(BaseHTTPRequestHandler):
 
     def _static(self, rel):
         return self._static_from(WEB_DIR, rel)
+
+    _HOT_SEARCH_LOCK = threading.Lock()
+    _HOT_SEARCH_CACHE = {}  # source -> (exp, items, discover)
+
+    def _hot_search(self, g):
+        """各音源搜索热点推荐与 B站搜索发现(缓存, force=1 强制刷新)."""
+        source = (g("source") or "bilibili").strip().lower()
+        # 咪咕音乐不展示热点推荐
+        if source == "migu":
+            return self._send(200, {"items": [], "discover": []})
+        force = g("force") in ("1", "true")
+        now = time.monotonic()
+        if not force:
+            with self._HOT_SEARCH_LOCK:
+                rec = self._HOT_SEARCH_CACHE.get(source)
+            if rec and now < rec[0] and (rec[1] or rec[2]):
+                return self._send(200, {"items": rec[1], "discover": rec[2]})
+        items, discover = [], []
+        try:
+            if source == "bilibili":
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f_hot = pool.submit(bilibili.hot_search, 20, force)
+                    f_disc = pool.submit(bilibili.search_discover, 12, force)
+                    try:
+                        items = (f_hot.result(timeout=8) or {}).get("items") or []
+                    except Exception:
+                        items = []
+                    try:
+                        discover = (f_disc.result(timeout=8) or {}).get("items") or []
+                    except Exception:
+                        discover = []
+            elif source == "netease":
+                j = common.http_get(
+                    "https://music.163.com/api/search/hot",
+                    headers={"Referer": "https://music.163.com/"}, timeout=6, attempts=1)
+                for h in ((j.get("result") or {}).get("hots") or []):
+                    kw = str(h.get("first") or "").strip()
+                    if kw:
+                        items.append({"keyword": kw, "show_name": kw,
+                                      "tag": "热" if h.get("iconType") == 1 else ""})
+            elif source == "qq":
+                j = common.http_get(
+                    "https://c.y.qq.com/splcloud/fcgi-bin/gethotkey.fcg?format=json",
+                    headers={"Referer": "https://y.qq.com/"}, timeout=6, attempts=1)
+                for h in ((j.get("data") or {}).get("hotkey") or [])[:20]:
+                    kw = str(h.get("k") or "").strip()
+                    if kw:
+                        items.append({"keyword": kw, "show_name": kw, "tag": ""})
+            if not items and source != "bilibili":
+                # 兜底: 从该音源热门歌曲提取标题作为热搜词
+                src_mod = SRC.get(source)
+                if src_mod and hasattr(src_mod, "recommend"):
+                    r = src_mod.recommend(limit=16)
+                    seen = set()
+                    for s in (r.get("songs") or []):
+                        kw = str(s.get("title") or "").strip()
+                        if kw and kw not in seen:
+                            seen.add(kw)
+                            items.append({"keyword": kw, "show_name": kw, "tag": ""})
+        except Exception:
+            items, discover = [], []
+        if items or discover:
+            ttl = 180.0 if source == "bilibili" else 300.0
+            with self._HOT_SEARCH_LOCK:
+                self._HOT_SEARCH_CACHE[source] = (now + ttl, items[:20], discover[:12])
+        return self._send(200, {"items": items[:20], "discover": discover[:12]})
 
     def _search(self, g):
         src = SRC.get(g("source"))
@@ -2538,6 +4772,7 @@ class Handler(BaseHTTPRequestHandler):
         if unsatisfiable or start > end or start >= size:
             self.send_response(416)
             self.send_header("Content-Range", "bytes */%d" % size)
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
         ext = os.path.splitext(fname)[1].lower()
@@ -2595,6 +4830,7 @@ class Handler(BaseHTTPRequestHandler):
                         break
                     got += len(chunk)
                     f.write(chunk)
+            self._body_consumed = (got == n)
             if got != n:
                 try:
                     os.remove(tmp)
@@ -2642,6 +4878,7 @@ class Handler(BaseHTTPRequestHandler):
         if unsatisfiable or start > end or start >= size:
             self.send_response(416)
             self.send_header("Content-Range", "bytes */%d" % size)
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
         self.send_response(code)
@@ -2699,6 +4936,59 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self._send(200, {"error": str(e)})
 
+    def _proxy_douyu_flv(self, token):
+        """流式转发斗鱼 HTTP-FLV 直播流(补齐 Referer/UA 与兼容 TLS 套件, 供前端 mpegts.js 低延迟播放)."""
+        url, hdrs, err = douyu.live_resolve_flv(token)
+        if not url:
+            return self._send(404 if err == "stream expired" else 400, {"error": err or "无效直播流令牌"})
+        if not _is_safe_public_url(url):
+            return self._send(403, {"error": "不允许的上游地址"})
+        req = urllib.request.Request(url, headers=hdrs or {"User-Agent": UA, "Referer": "https://www.douyu.com/"})
+
+        def _open_flv():
+            ctx = ssl.create_default_context()
+            try:
+                ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+            except Exception:
+                pass
+            try:
+                return urllib.request.urlopen(req, timeout=15, context=ctx)
+            except Exception:
+                # 兜底兼容部分省级斗鱼 CDN 证书/套件异常
+                ctx2 = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx2.check_hostname = False
+                ctx2.verify_mode = ssl.CERT_NONE
+                try:
+                    ctx2.set_ciphers("DEFAULT:@SECLEVEL=0")
+                except Exception:
+                    pass
+                return urllib.request.urlopen(req, timeout=15, context=ctx2)
+
+        try:
+            with _open_flv() as resp:
+                _set_stream_timeout(resp, 90)
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Content-Type", resp.headers.get("Content-Type") or "video/x-flv")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                read_fn = getattr(resp, "read1", None) or resp.read
+                while True:
+                    chunk = read_fn(16384)
+                    if not chunk:
+                        break
+                    try:
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        break
+        except Exception as e:
+            try:
+                self._send(502, {"error": "拉取斗鱼直播流失败: %s" % e})
+            except Exception:
+                pass
+
     def _imgproxy(self, g):
         """图片代理: 带 Referer 拉取防盗链图片(如B站封面)并转发."""
         url = g("url") or ""
@@ -2718,6 +5008,8 @@ class Handler(BaseHTTPRequestHandler):
             referer = "https://y.migu.cn/"
         elif any(x in host for x in ("bytecdn", "byteimg", "douyin", "iesdouyin", "ixigua", "pstatp", "snssdk")):
             referer = "https://www.douyin.com/"
+        elif host.endswith(".douyucdn.cn") or host == "douyucdn.cn" or host.endswith(".douyu.com") or host == "douyu.com":
+            referer = "https://www.douyu.com/"
         headers = {"User-Agent": UA, "Referer": referer}
         try:
             req = urllib.request.Request(url, headers=headers)
@@ -2740,17 +5032,47 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
-    def _proxy(self, g):
-        """音频统一代理: 后端带 Referer/Cookie 请求真实源, 流式转发, 支持 Range."""
-        src = SRC.get(g("source"))
+    def _proxy(self, g, resolved=None):
+        """音频/视频统一代理: 后端带 Referer/Cookie 请求真实源, 优先本地分块磁盘缓存, 支持 Range."""
+        source_name = g("source")
+        src = SRC.get(source_name)
         if not src:
             return self._send(400, "unknown source", "text/plain")
+        kind = g("kind") or "audio"
+        qn_val = g("qn") or None
+        song_id = g("id")
         try:
-            s = {"id": g("id"), "extra": json.loads(g("extra", "{}") or "{}")}
-            if g("kind") == "video" and hasattr(src, "get_video"):
-                info = src.get_video(s, qn=g("qn") or None)
-            else:
-                info = src.get_stream(s)
+            extra_obj = json.loads(g("extra", "{}") or "{}")
+            if not isinstance(extra_obj, dict):
+                extra_obj = {}
+        except Exception:
+            extra_obj = {}
+        if g("cid") and not extra_obj.get("cid"):
+            extra_obj["cid"] = int(g("cid")) if g("cid").isdigit() else g("cid")
+        if g("ep_id") and not extra_obj.get("ep_id"):
+            extra_obj["ep_id"] = int(g("ep_id")) if g("ep_id").isdigit() else g("ep_id")
+        cid_key = str(g("cid") or extra_obj.get("cid") or extra_obj.get("ep_id") or "")
+        kook_sid = g("watch_room_session")
+
+        def _resolve_fresh(invalidate=False):
+            with _use_kook_cookies(kook_sid):
+                if invalidate and hasattr(src, "invalidate_stream_cache"):
+                    try:
+                        src.invalidate_stream_cache(song_id)
+                    except Exception:
+                        pass
+                if resolved is not None and not invalidate:
+                    return resolved
+                if resolved is not None and g("watch_session"):
+                    code, fresh = _watch_proxy(g, {})
+                    return fresh if code == 200 else {"error": fresh.get("error", "刷新流地址失败")}
+                s = {"id": song_id, "extra": dict(extra_obj)}
+                if kind == "video" and hasattr(src, "get_video"):
+                    return src.get_video(s, qn=qn_val)
+                return src.get_stream(s)
+
+        try:
+            info = _resolve_fresh(False)
         except Exception as e:
             return self._send(502, {"error": str(e)})
         if "error" in info or not info.get("url"):
@@ -2763,17 +5085,60 @@ class Handler(BaseHTTPRequestHandler):
         segs = [u for u in (info.get("segments") or []) if u and u != info["url"]]
         m = re.match(r"bytes=(\d+)-", rng or "")
         multi = bool(segs) and (not rng or (m and int(m.group(1)) == 0))
+
+        # 单文件媒体统一走本地磁盘分块缓存(涵盖音视频全音源):
+        # 房主播放与成员拉流共享同一份磁盘块, 首尾索引块常驻磁盘,
+        # 既消除 WebView2 内存回收后的重拉/seek 卡死, 又彻底避免长连接背压超时。
+        if not multi and source_name in ("bilibili", "douyin", "netease", "qq", "migu"):
+            state_box = {"info": info, "headers": headers}
+            cache_key = ("local", source_name, str(song_id), cid_key, kind,
+                         str(qn_val or (127 if resolved is not None and kind == "video" else "")))
+
+            def _fetch_local_chunk(start, end):
+                cur = state_box["info"]
+                cur_headers = state_box["headers"]
+                urls = [cur["url"]] + [u for u in (cur.get("backup_urls") or []) if u and u != cur["url"]]
+                code, hdrs, data = _http_fetch_range(urls, cur_headers, start, end, timeout=20)
+                if code in (403, 410):
+                    # 签名链接过期: 失效缓存重新取流再试一次
+                    try:
+                        fresh = _resolve_fresh(True)
+                    except Exception:
+                        fresh = None
+                    if isinstance(fresh, dict) and fresh.get("url") and "error" not in fresh:
+                        fresh_headers = dict(fresh.get("headers") or {})
+                        fresh_headers.setdefault("User-Agent", UA)
+                        state_box["info"] = fresh
+                        state_box["headers"] = fresh_headers
+                        urls2 = [fresh["url"]] + [u for u in (fresh.get("backup_urls") or [])
+                                                  if u and u != fresh["url"]]
+                        code, hdrs, data = _http_fetch_range(urls2, fresh_headers, start, end, timeout=20)
+                return code, hdrs, data
+
+            if MEDIA_CACHE.serve(self, cache_key, rng, _fetch_local_chunk,
+                                 cache_control="private, max-age=3600", prefetch=True):
+                return
+
         if rng and not multi:
             headers["Range"] = rng
-        try:
-            req = urllib.request.Request(info["url"], headers=headers)
-            resp = urllib.request.urlopen(req, timeout=20)
-        except Exception as e:
-            return self._send(502, {"error": "上游取流失败: %s" % e})
+        urls_try = [info["url"]] + [u for u in (info.get("backup_urls") or []) if u and u != info["url"]]
+        resp = None
+        last_exc = None
+        for u_cand in urls_try:
+            try:
+                req = urllib.request.Request(u_cand, headers=headers)
+                resp = urllib.request.urlopen(req, timeout=20)
+                break
+            except Exception as e:
+                last_exc = e
+        if resp is None:
+            return self._send(502, {"error": "上游取流失败: %s" % last_exc})
+        _set_stream_timeout(resp, 180)
         code = resp.getcode()
         self.send_response(code if not multi else 200)
         if not multi:
             self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "private, max-age=3600")
             for h in ("Content-Type", "Content-Length", "Content-Range"):
                 v = resp.headers.get(h)
                 if v:
@@ -2783,6 +5148,8 @@ class Handler(BaseHTTPRequestHandler):
             if ctype:
                 self.send_header("Content-Type", ctype)
             self.send_header("Accept-Ranges", "none")
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.end_headers()
 
         def _pump(r):
@@ -2793,6 +5160,7 @@ class Handler(BaseHTTPRequestHandler):
                         return True
                     self.wfile.write(chunk)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                self.close_connection = True
                 return False
             finally:
                 try:
@@ -2809,10 +5177,19 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     r2 = urllib.request.urlopen(
                         urllib.request.Request(u, headers=seg_headers), timeout=20)
+                    _set_stream_timeout(r2, 180)
                 except Exception:
                     break
                 if not _pump(r2):
                     break
+
+
+class _WatchRelayIngress(Handler):
+    def do_GET(self):
+        self._watch_lan_get()
+
+    def do_POST(self):
+        self._watch_lan_post()
 
 
 class _ExclusiveServer(ThreadingHTTPServer):
@@ -2847,7 +5224,7 @@ def serve_auto(preferred=8787):
     common.configure_proxy(_load_settings().get("proxy"))
     _dl_restore()
     try:
-        _room_start_beacon()
+        discovery.start()
     except Exception:
         pass
     last = None
@@ -2866,10 +5243,9 @@ def serve(port):
     os.makedirs(DATA_DIR, exist_ok=True)
     common.configure_proxy(_load_settings().get("proxy"))
     _dl_restore()
-    # 启动即开始组播监听; 若上次房间没解散则自动恢复并继续广播
+    # 启动即开始局域网发现监听(供一起看房间列表使用)
     try:
-        _room_start_beacon()
-        _room_restore_on_boot()
+        discovery.start()
     except Exception:
         pass
     httpd = _ExclusiveServer(("127.0.0.1", port), Handler)

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """网易云音乐音源: 移植自 dashboard.py(扫码登录+手动Cookie+歌单+播放地址), 新增搜索."""
+import contextlib
 import json
 import os
 import threading
@@ -41,8 +42,37 @@ def _reset_uid_cache():
         _uid_cache["uid"] = None
 
 
-def _cookie_str():
+_cookie_override = threading.local()
+
+
+@contextlib.contextmanager
+def use_cookie(ck):
+    prev = getattr(_cookie_override, "value", None)
+    _cookie_override.value = dict(ck) if isinstance(ck, dict) else {}
+    try:
+        yield
+    finally:
+        if prev is None:
+            try:
+                delattr(_cookie_override, "value")
+            except AttributeError:
+                pass
+        else:
+            _cookie_override.value = prev
+
+
+def export_cookie():
     ck = secure_store.load_json(COOKIE_FILE)
+    if not isinstance(ck, dict) or not ck.get("MUSIC_U"):
+        return {}
+    return {k: str(ck[k]) for k in ("MUSIC_U", "NMTID") if ck.get(k)}
+
+
+def _cookie_str():
+    if hasattr(_cookie_override, "value"):
+        ck = _cookie_override.value
+    else:
+        ck = secure_store.load_json(COOKIE_FILE)
     if not isinstance(ck, dict):
         return None
     parts = ["%s=%s" % (k, v) for k, v in ck.items() if v]

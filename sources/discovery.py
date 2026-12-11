@@ -30,6 +30,7 @@ _sock = None
 _seq = 0
 _events = []          # 需要交给前端处理的信令(join/offer/answer)
 _rooms = {}           # room_id -> {info, ts}
+_watch_rooms = {}
 _parts = {}           # 分片重组缓冲
 _started = False
 _error = ""
@@ -81,9 +82,22 @@ def _send_raw(obj):
         return False
 
 
-def _handle(msg):
+def _handle(msg, address=""):
     global _seq
     kind = msg.get("t")
+    if kind == "watch-beacon":
+        room_id, port = msg.get("roomId"), msg.get("port")
+        if (isinstance(room_id, str) and 8 <= len(room_id) <= 32 and
+                isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535 and address):
+            with _lock:
+                room_key = (address, port, room_id)
+                if len(_watch_rooms) < 100 or room_key in _watch_rooms:
+                    _watch_rooms[room_key] = {
+                        "roomId": room_id, "name": str(msg.get("name") or "房主")[:32],
+                        "title": str(msg.get("title") or "")[:100], "base": "http://%s:%d" % (address, port),
+                        "seen": time.monotonic(),
+                    }
+        return
     if kind == "beacon":
         room = msg.get("room")
         if isinstance(room, dict) and room.get("room_id"):
@@ -124,7 +138,7 @@ def _reassemble(msg):
 def _loop():
     while True:
         try:
-            data, _ = _sock.recvfrom(65535)
+            data, sender = _sock.recvfrom(65535)
         except socket.timeout:
             continue
         except OSError:
@@ -140,7 +154,7 @@ def _loop():
             if not msg:
                 continue
         try:
-            _handle(msg)
+            _handle(msg, sender[0])
         except Exception:
             continue
 
@@ -170,6 +184,26 @@ def beacon(room):
     if not _started:
         start()
     return _send_raw({"t": "beacon", "room": room})
+
+
+def watch_rooms():
+    if not _started:
+        start()
+    now = time.monotonic()
+    with _lock:
+        for room_id, room in list(_watch_rooms.items()):
+            if now - room["seen"] > ROOM_TTL:
+                _watch_rooms.pop(room_id, None)
+        return [{key: value for key, value in room.items() if key != "seen"}
+                for room in _watch_rooms.values()]
+
+
+def watch_beacon(room, interface):
+    payload = json.dumps(dict(room, t="watch-beacon"), ensure_ascii=False).encode("utf-8")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        sender.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(interface))
+        sender.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+        sender.sendto(payload, (GROUP, PORT))
 
 
 def events(since):

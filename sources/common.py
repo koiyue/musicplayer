@@ -157,13 +157,29 @@ def _fail_result(err, n_attempts):
     return {"error": msg, "_http_error": kind, "_attempts": n_attempts}
 
 
+_PROXY_CFG = {"mode": "system"}
+
+
+def use_direct_pool(scheme="https"):
+    """当前代理配置允许直接走 HTTP/1.1 Keep-Alive 连接池时返回 True."""
+    mode = (_PROXY_CFG.get("mode") or "system")
+    if mode == "none":
+        return True
+    if mode == "custom":
+        return False
+    proxies = urllib.request.getproxies() or {}
+    return not (proxies.get(scheme) or proxies.get("all"))
+
+
 def configure_proxy(cfg):
     """按设置安装全局 urllib opener, 影响所有音源搜索/取流/下载请求.
 
     mode=system 跟随系统/环境变量, none 强制直连, custom 使用自定义 HTTP 代理。
     本机回环请求(main.py 的 _loopback_opener)自建 opener, 不经此全局设置。
     """
+    global _PROXY_CFG
     cfg = cfg if isinstance(cfg, dict) else {}
+    _PROXY_CFG = dict(cfg)
     mode = cfg.get("mode")
     if mode == "custom":
         http = str(cfg.get("http") or "").strip()

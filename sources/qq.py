@@ -2,6 +2,7 @@
 """QQ音乐音源: 免登录搜索/歌单; 播放地址用 vkey.GetVkeyServer.CgiGetVkey(返回 purl).
 VIP/付费曲 purl 为空 -> 前端灰显.
 登录: 官方扫码接口(ptlogin2)已风控 403, 采用手动粘贴 Cookie(uin+qm36+music_key/skey)."""
+import contextlib
 import contextvars
 import gzip
 import hashlib
@@ -33,7 +34,35 @@ _CK_KEYS = ("uin", "euin", "qm_keyst", "qqmusic_key", "music_key", "qm36", "skey
 _KEY_KEYS = ("qqmusic_key", "qm_keyst", "music_key", "skey", "qm36")
 
 
+_cookie_override = threading.local()
+
+
+@contextlib.contextmanager
+def use_cookie(ck):
+    prev = getattr(_cookie_override, "value", None)
+    _cookie_override.value = dict(ck) if isinstance(ck, dict) else {}
+    try:
+        yield
+    finally:
+        if prev is None:
+            try:
+                delattr(_cookie_override, "value")
+            except AttributeError:
+                pass
+        else:
+            _cookie_override.value = prev
+
+
+def export_cookie():
+    ck = secure_store.load_json(COOKIE_FILE)
+    if not isinstance(ck, dict) or not ck.get("uin"):
+        return {}
+    return {k: str(v) for k, v in ck.items() if k in _CK_KEYS and v}
+
+
 def _load_cookie():
+    if hasattr(_cookie_override, "value"):
+        return dict(_cookie_override.value)
     ck = secure_store.load_json(COOKIE_FILE)
     return ck if isinstance(ck, dict) else {}
 

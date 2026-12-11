@@ -37,13 +37,14 @@
         android:id="@+id/previous"
         style="@style/NotificationTransportButton"
         android:contentDescription="上一首"
-        android:src="@android:drawable/ic_media_previous" />
+        android:src="@drawable/ic_notif_prev" />
     <ImageButton
         android:id="@+id/play_pause"
-        style="@style/NotificationTransportButton" />
+        style="@style/NotificationTransportButton"
+        android:src="@drawable/ic_notif_play" />
     <ImageButton
         android:id="@+id/next_track"
         style="@style/NotificationTransportButton"
         android:contentDescription="下一首"
-        android:src="@android:drawable/ic_media_next" />
+        android:src="@drawable/ic_notif_next" />
 </LinearLayout>

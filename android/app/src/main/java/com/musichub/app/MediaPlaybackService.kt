@@ -12,11 +12,14 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.drawable.Icon
 import android.media.AudioManager
 import android.media.session.MediaController
 import android.media.session.MediaSession
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import android.widget.RemoteViews
 
@@ -28,11 +31,14 @@ class MediaPlaybackService : Service() {
         val playing: Boolean,
         val token: MediaSession.Token,
         val artwork: Bitmap?,
+        val watchActive: Boolean = false,
     )
 
     private val notifications by lazy { getSystemService(NotificationManager::class.java) }
     private var published: Payload? = null
     private var listIconColor: Int? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private val audioRouteReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action != AudioManager.ACTION_AUDIO_BECOMING_NOISY) return
@@ -78,11 +84,49 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        releaseKeepAlive()
         unregisterReceiver(audioRouteReceiver)
         notifications.cancel(LIST_ID)
         stopForeground(STOP_FOREGROUND_REMOVE)
         if (instance === this) instance = null
         super.onDestroy()
+    }
+
+    private fun updateKeepAlive(needAwake: Boolean) {
+        if (needAwake) {
+            try {
+                if (wakeLock == null) {
+                    val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MusicHub::PlaybackWakeLock")?.apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                wakeLock?.acquire(4L * 60L * 60L * 1000L)
+            } catch (_: Throwable) {}
+            try {
+                if (wifiLock == null) {
+                    val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    @Suppress("DEPRECATION")
+                    val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    wifiLock = wm?.createWifiLock(mode, "MusicHub::PlaybackWifiLock")?.apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                if (wifiLock?.isHeld == false) wifiLock?.acquire()
+            } catch (_: Throwable) {}
+        } else {
+            releaseKeepAlive()
+        }
+    }
+
+    private fun releaseKeepAlive() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Throwable) {}
+        try {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        } catch (_: Throwable) {}
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -95,16 +139,17 @@ class MediaPlaybackService : Service() {
     }
 
     private fun publish(p: Payload) {
+        updateKeepAlive(p.playing || p.watchActive || watchRoomActive)
         if (published == p) return
         try {
             ensureChannels()
             val media = builder(p, CHANNEL_ID)
                 .setLargeIcon(p.artwork)
                 .setCategory(Notification.CATEGORY_TRANSPORT)
-                .addAction(action(android.R.drawable.ic_media_previous, "上一首", ACT_PREV))
-                .addAction(if (p.playing) action(android.R.drawable.ic_media_pause, "暂停", ACT_PAUSE)
-                    else action(android.R.drawable.ic_media_play, "播放", ACT_PLAY))
-                .addAction(action(android.R.drawable.ic_media_next, "下一首", ACT_NEXT))
+                .addAction(action(R.drawable.ic_notif_prev, "上一首", ACT_PREV))
+                .addAction(if (p.playing) action(R.drawable.ic_notif_pause, "暂停", ACT_PAUSE)
+                    else action(R.drawable.ic_notif_play, "播放", ACT_PLAY))
+                .addAction(action(R.drawable.ic_notif_next, "下一首", ACT_NEXT))
                 .setStyle(Notification.MediaStyle().setMediaSession(p.token)
                     .setShowActionsInCompactView(0, 1, 2))
             if (Build.VERSION.SDK_INT >= 31) {
@@ -149,11 +194,11 @@ class MediaPlaybackService : Service() {
     private fun builder(p: Payload, channelId: String): Notification.Builder {
         val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, channelId)
         else Notification.Builder(this)
-        return b.setSmallIcon(android.R.drawable.ic_media_play)
+        return b.setSmallIcon(R.drawable.ic_notif_play)
             .setContentTitle(p.title)
             .setContentText(p.artist)
             .setContentIntent(MainActivity.openPlayerIntent(this))
-            .setOngoing(p.playing)
+            .setOngoing(p.playing || p.watchActive || watchRoomActive)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
@@ -167,8 +212,8 @@ class MediaPlaybackService : Service() {
             setTextViewText(R.id.track_artist, p.artist)
             if (p.artwork != null) setImageViewBitmap(R.id.cover, p.artwork)
             else setImageViewResource(R.id.cover, R.mipmap.ic_launcher)
-            setImageViewResource(R.id.play_pause, if (p.playing) android.R.drawable.ic_media_pause
-                else android.R.drawable.ic_media_play)
+            setImageViewResource(R.id.play_pause, if (p.playing) R.drawable.ic_notif_pause
+                else R.drawable.ic_notif_play)
             setContentDescription(R.id.play_pause, if (p.playing) "暂停" else "播放")
             for (button in intArrayOf(R.id.previous, R.id.play_pause, R.id.next_track)) {
                 setInt(button, "setColorFilter", iconColor)
@@ -186,7 +231,11 @@ class MediaPlaybackService : Service() {
 
     @Suppress("DEPRECATION")
     private fun action(icon: Int, label: String, command: String): Notification.Action =
-        Notification.Action.Builder(icon, label, transportIntent(command)).build()
+        if (Build.VERSION.SDK_INT >= 23) {
+            Notification.Action.Builder(Icon.createWithResource(this, icon), label, transportIntent(command)).build()
+        } else {
+            Notification.Action.Builder(icon, label, transportIntent(command)).build()
+        }
 
     private fun transportIntent(action: String): PendingIntent {
         val i = Intent(this, MediaPlaybackService::class.java).setAction(action)
@@ -224,15 +273,17 @@ class MediaPlaybackService : Service() {
         private var instance: MediaPlaybackService? = null
         private var pending: Payload? = null
         private var startRequested = false
+        @Volatile private var watchRoomActive = false
 
         // Activity 和 Service 生命周期回调以及 push 都在主线程上。
         fun push(ctx: Context, p: Payload) {
+            val effective = if (p.watchActive == watchRoomActive) p else p.copy(watchActive = watchRoomActive)
             val previous = pending
-            if (previous == null && !p.playing) return
-            pending = p
+            if (previous == null && !effective.playing && !effective.watchActive) return
+            pending = effective
             val service = instance
             if (service != null) {
-                service.publish(p)
+                service.publish(effective)
             } else if (!startRequested) {
                 try {
                     val i = Intent(ctx, MediaPlaybackService::class.java)
@@ -247,12 +298,32 @@ class MediaPlaybackService : Service() {
             }
         }
 
+        fun setWatchRoomActive(ctx: Context, active: Boolean, token: MediaSession.Token?) {
+            watchRoomActive = active
+            val cur = pending
+            if (cur != null) {
+                push(ctx, cur.copy(watchActive = active))
+            } else if (active && token != null) {
+                push(ctx, Payload(
+                    title = "一起看房间已连接",
+                    artist = "MusicHub 后台保持同步",
+                    playing = false,
+                    token = token,
+                    artwork = null,
+                    watchActive = true,
+                ))
+            } else if (!active) {
+                instance?.updateKeepAlive(false)
+            }
+        }
+
         fun refresh(ctx: Context) {
             instance?.published = null
             pending?.let { push(ctx, it) }
         }
 
         fun stop(ctx: Context) {
+            watchRoomActive = false
             pending = null
             startRequested = false
             instance = null

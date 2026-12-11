@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """MusicHub 入口: 起本地服务 + pywebview(Edge WebView2) 窗口.
 
-窗口约定: 无边框(frameless) + 前端自绘米哈游风格标题栏; 铺满工作区, 不可调整大小.
+窗口约定: 无边框(frameless) + 前端自绘米哈游风格标题栏; 居中窗口化启动, 支持拖动、缩放与最大化/还原.
 WebView2 原生继承 Edge 的 Windows 触控支持(惯性滚动、Pointer Events).
 """
 import base64
@@ -53,7 +53,7 @@ import ctypes.wintypes as wt
 
 import webview
 
-from sources import server, smtc
+from sources import desktop_glass, server, smtc
 
 try:
     # 系统媒体卡片显示 MusicHub 而非"未知应用"; 必须在窗口创建前设置。
@@ -70,7 +70,8 @@ except Exception as _desktop_lyrics_import_error:
     DesktopLyrics = None
 
 PORT = server.free_port(8787)
-URL = "http://127.0.0.1:%d/" % PORT
+URL = server.entry_url(PORT)
+URL_SAFE_LOG = "http://127.0.0.1:%d/app/<random>/" % PORT
 TITLE = "MusicHub"
 
 _user32 = ctypes.windll.user32
@@ -162,10 +163,100 @@ def _find_hwnd():
     return _hwnd_cache.get("h")
 
 
+_WIN_STATE = {"maximized": False, "restore_rect": None}
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("rcMonitor", wt.RECT),
+        ("rcWork", wt.RECT),
+        ("dwFlags", wt.DWORD),
+    ]
+
+
 def _work_area():
     rect = wt.RECT()
     _user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)  # SPI_GETWORKAREA
     return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+
+
+def _window_work_area(hwnd):
+    """获取窗口所在显示器的可用工作区(避开任务栏, 支持多显示器)."""
+    try:
+        _user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+        _user32.MonitorFromWindow.restype = wt.HANDLE
+        _user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.POINTER(_MONITORINFO)]
+        _user32.GetMonitorInfoW.restype = wt.BOOL
+        mon = _user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+        if mon:
+            mi = _MONITORINFO()
+            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+            if _user32.GetMonitorInfoW(mon, ctypes.byref(mi)):
+                r = mi.rcWork
+                return r.left, r.top, r.right - r.left, r.bottom - r.top
+    except Exception:
+        pass
+    return _work_area()
+
+
+def _default_window_rect(hwnd=None):
+    """计算居中窗口化默认尺寸(物理像素, 按当前 DPI 适配, 不铺满全屏)."""
+    wx, wy, ww, wh = _window_work_area(hwnd) if hwnd else _work_area()
+    scale = 1.0
+    if hwnd:
+        try:
+            dpi = _user32.GetDpiForWindow(hwnd)
+            if dpi:
+                scale = dpi / 96.0
+        except Exception:
+            pass
+    min_w = min(int(860 * scale), max(400, ww - 40))
+    min_h = min(int(580 * scale), max(320, wh - 40))
+    target_w = min(int(1280 * scale), int(ww * 0.82))
+    target_h = min(int(820 * scale), int(wh * 0.84))
+    w = max(min_w, target_w)
+    h = max(min_h, target_h)
+    x = wx + max(0, (ww - w) // 2)
+    y = wy + max(0, (wh - h) // 2)
+    return x, y, w, h
+
+
+def _apply_window_corner(hwnd, rounded=True):
+    """Win11 下给无边框窗口开启原生圆角与阴影; 最大化时切回直角."""
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        pref = ctypes.c_int(2 if rounded else 1)  # DWMWCP_ROUND=2, DWMWCP_DONOTROUND=1
+        dwmapi.DwmSetWindowAttribute(wt.HWND(hwnd), 33, ctypes.byref(pref), ctypes.sizeof(pref))
+    except Exception:
+        pass
+
+
+def _find_main_form():
+    """获取主窗口 WinForms Form 对象, 供 UI 线程调度 Win32 拖拽/缩放消息."""
+    try:
+        from webview.platforms.winforms import BrowserView
+        w = _main_window.get("win")
+        uid = getattr(w, "uid", None)
+        form = BrowserView.instances.get(uid) if uid is not None else None
+        if form is None and BrowserView.instances:
+            form = next(iter(BrowserView.instances.values()))
+        return form
+    except Exception:
+        return None
+
+
+def _ui_begin_invoke(fn):
+    """在 WinForms UI 线程异步执行 Win32 窗口操作; 失败时回退当前线程."""
+    form = _find_main_form()
+    if form is not None:
+        try:
+            from System import Action
+            form.BeginInvoke(Action(fn))
+            return
+        except Exception:
+            pass
+    fn()
 
 
 # ---------------- 任务托盘 ----------------
@@ -544,6 +635,13 @@ _INAPP_LOGIN = {
         "ready": lambda f: bool(f.get("sessionid") or f.get("sid_tt")),
         "cookie": lambda f: "; ".join("%s=%s" % (k, v) for k, v in f.items() if v),
         "api": "/api/douyin/manual",
+    },
+    "douyu": {
+        "title": "斗鱼登录",
+        "url": "https://passport.douyu.com/index/login",
+        "ready": lambda f: bool(f.get("acf_uid") and (f.get("acf_auth") or f.get("acf_ltkid") or f.get("acf_stk"))),
+        "cookie": lambda f: "; ".join("%s=%s" % (k, v) for k, v in f.items() if v),
+        "api": "/api/douyu/manual",
     },
 }
 _inapp_busy = {name: threading.Event() for name in _INAPP_LOGIN}
@@ -942,6 +1040,14 @@ class Api:
         if h:
             _user32.ShowWindow(h, SW_MINIMIZE)
 
+    def set_window_glass(self, enabled, dark=True):
+        try:
+            active = desktop_glass.set_window_glass(_main_window.get("win"), enabled, dark)
+        except Exception as e:
+            _log("窗口磨砂材质切换失败: %s" % e)
+            active = False
+        return {"active": active}
+
     def close(self):
         """点 X: 缩到任务托盘后台运行, 彻底退出走托盘菜单.
 
@@ -957,21 +1063,103 @@ class Api:
             _user32.ShowWindow(h, SW_MINIMIZE)
 
     def start_drag(self):
-        """触发 Windows 原生标题栏拖拽循环(零延迟跟手), 由系统接管直到松开."""
+        """触发 Windows 原生标题栏拖拽循环(UI 线程接管, 零延迟跟手, 支持从最大化拖出还原)."""
         h = _find_hwnd()
         if not h:
             return
-        _user32.ReleaseCapture()
-        _user32.SendMessageW(h, 0x00A1, 2, 0)  # WM_NCLBUTTONDOWN, HTCAPTION
+        pt = wt.POINT()
+        _user32.GetCursorPos(ctypes.byref(pt))
+        if _WIN_STATE.get("maximized"):
+            # 从最大化状态开始拖拽: 先还原到正常尺寸并按光标横向比例挂在鼠标下方
+            r = wt.RECT()
+            _user32.GetWindowRect(h, ctypes.byref(r))
+            cur_w = max(1, r.right - r.left)
+            ratio = max(0.15, min(0.85, (pt.x - r.left) / float(cur_w)))
+            saved = _WIN_STATE.get("restore_rect")
+            if saved and len(saved) == 4:
+                _, _, nw, nh = saved
+            else:
+                _, _, nw, nh = _default_window_rect(h)
+            nx = int(pt.x - nw * ratio)
+            ny = max(0, int(pt.y - 18))
+            _WIN_STATE["maximized"] = False
+            _user32.SetWindowPos(h, 0, nx, ny, nw, nh, 0x0004)  # NOZORDER
+            _apply_window_corner(h, True)
 
-    def reclaim_memory(self, force=False):
-        """前端主动请求回收; force=True 时执行与 60 秒定时完全相同的完整清理."""
+        lparam = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+
+        def _do():
+            try:
+                _user32.ReleaseCapture()
+                _user32.SendMessageW(h, 0x00A1, 2, lparam)  # WM_NCLBUTTONDOWN, HTCAPTION
+            except Exception:
+                pass
+
+        _ui_begin_invoke(_do)
+        return {"maximized": False}
+
+    def start_resize(self, hit):
+        """触发无边框窗口边缘/四角原生缩放(HTLEFT=10..HTBOTTOMRIGHT=17)."""
+        h = _find_hwnd()
+        if not h or _WIN_STATE.get("maximized"):
+            return
+        try:
+            hit_code = int(hit)
+        except (TypeError, ValueError):
+            return
+        if hit_code not in (10, 11, 12, 13, 14, 15, 16, 17):
+            return
+        pt = wt.POINT()
+        _user32.GetCursorPos(ctypes.byref(pt))
+        lparam = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+
+        def _do():
+            try:
+                _user32.ReleaseCapture()
+                _user32.SendMessageW(h, 0x00A1, hit_code, lparam)  # WM_NCLBUTTONDOWN
+            except Exception:
+                pass
+
+        _ui_begin_invoke(_do)
+
+    def toggle_maximize(self):
+        """切换窗口最大化(铺满当前显示器工作区, 避开任务栏)与还原."""
+        h = _find_hwnd()
+        if not h:
+            return {"maximized": False}
+        if not _WIN_STATE.get("maximized"):
+            r = wt.RECT()
+            if _user32.GetWindowRect(h, ctypes.byref(r)):
+                _WIN_STATE["restore_rect"] = (r.left, r.top, r.right - r.left, r.bottom - r.top)
+            wx, wy, ww, wh = _window_work_area(h)
+            _user32.SetWindowPos(h, 0, wx, wy, ww, wh, 0x0004)  # NOZORDER
+            _apply_window_corner(h, False)
+            _WIN_STATE["maximized"] = True
+        else:
+            saved = _WIN_STATE.get("restore_rect")
+            if saved and len(saved) == 4:
+                nx, ny, nw, nh = saved
+            else:
+                nx, ny, nw, nh = _default_window_rect(h)
+            _user32.SetWindowPos(h, 0, nx, ny, nw, nh, 0x0004)  # NOZORDER
+            _apply_window_corner(h, True)
+            _WIN_STATE["maximized"] = False
+        return {"maximized": bool(_WIN_STATE["maximized"])}
+
+    def reclaim_memory(self, force=False, gentle=False):
+        """前端主动请求回收; force=True 时执行与 60 秒定时相同的完整清理(gentle=True 避免清掉正在播放的媒体管线)."""
         if not force:
             return _reclaim_memory(False)
-        # WebView2 释放要等 3 秒, 放后台线程, 避免阻塞前端调用
-        threading.Thread(target=_reclaim_full, kwargs={"force": True},
+        # WebView2 释放要等 3 秒(强模式), 放后台线程, 避免阻塞前端调用
+        threading.Thread(target=_reclaim_full,
+                         kwargs={"force": True, "gentle": bool(gentle)},
                          daemon=True).start()
         return {"ok": True, "async": True}
+
+    def set_video_active(self, active):
+        """前端同步当前是否正在前台播放视频/一起看, 供后台 60s 内存回收分级决策."""
+        _MEM["video_active"] = bool(active)
+        return {"ok": True}
 
     def memory_stats(self):
         """返回内存占用: 主进程 + 整棵进程树(含 WebView2 子进程)合计."""
@@ -1181,6 +1369,10 @@ class Api:
     def qq_login(self):
         """在应用内打开 QQ 音乐官方页面，登录完成后自动回收 uin+取流密钥。"""
         return self._start_inapp_login("qq")
+
+    def douyu_login(self):
+        """在应用内打开斗鱼官方登录页面，登录完成后自动回收 acf_uid/acf_auth 等 Cookie。"""
+        return self._start_inapp_login("douyu")
 
     def douyin_login(self):
         """在应用内打开抖音官方页面，登录完成后自动回收 sessionid 等 Cookie。"""
@@ -1671,7 +1863,7 @@ def _log(message):
 
 
 # ---------------- 主动内存回收 ----------------
-_MEM = {"private_mb": 0.0, "last_reclaim": 0.0, "count": 0}
+_MEM = {"private_mb": 0.0, "last_reclaim": 0.0, "count": 0, "video_active": False}
 
 
 class _PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
@@ -1861,16 +2053,20 @@ def _process_tree_memory_mb():
     return total_private, total_ws, total_private_ws, len(pids)
 
 
-def _reclaim_memory(force=False):
-    """主动内存回收: GC + 释放工作集.
+def _reclaim_memory(force=False, aggressive=False):
+    """主动内存回收: 清理后端过期缓存 + 落盘一起看状态 + GC + 按需释放工作集.
 
-    只回收 Python 侧(循环引用/临时大对象); WebView2 的 V8 堆由前端
+    只回收 Python 侧(过期缓存/循环引用/临时大对象); WebView2 的 V8 堆由前端
     window.gc() 配合 --js-flags=--expose-gc 回收。
     force=True 时才 EmptyWorkingSet(会短暂把页面换出, 恢复时略卡),
-    温和回收只做 gc, 避免频繁抖动。
+    温和回收只做缓存清理与 gc, 避免频繁抖动。
     """
     import gc
     before_private, before_ws = _process_memory_mb()
+    try:
+        server.reclaim_backend_caches(aggressive=bool(aggressive))
+    except Exception:
+        pass
     try:
         gc.collect()
     except Exception:
@@ -1897,14 +2093,58 @@ def _reclaim_memory(force=False):
             "released_mb": round(max(0.0, before_ws - after_ws), 1)}
 
 
-def _reclaim_webview_memory():
-    """释放 WebView2 渲染/GPU 进程内存.
+def _is_window_visible():
+    """主窗口是否在前台可见(未最小化/未收进托盘)."""
+    try:
+        h = _find_hwnd()
+        if not h:
+            return False
+        if not _user32.IsWindowVisible(h):
+            return False
+        if _user32.IsIconic(h):
+            return False
+        return True
+    except Exception:
+        return True
 
-    WebView2 没有公开的"清缓存"接口, 但提供两条官方通道:
-      1) MemoryUsageTargetLevel=Low: 让 Chromium 切到低内存模式;
-      2) CDP Memory.simulatePressureNotification / HeapProfiler.collectGarbage:
-         主动触发内存压力回收与 JS 堆回收。
-    3 秒后恢复 Normal, 避免长期低内存模式影响视频解码与滚动流畅度。
+
+def _should_gentle_reclaim():
+    """正在播放视频或一起看房间活跃时采用温和回收(仅 JS/Python GC, 不发 Chromium 内存压力通知).
+
+    注意: 一起看房主即使把窗口切到后台/托盘, 房间音视频时钟仍在驱动全房同步,
+    因此优先保护活跃的一起看会话, 不再因最小化而误发 critical/Lv.Low 破坏 seek 索引。
+    """
+    if _MEM.get("video_active"):
+        return True
+    try:
+        room = getattr(server.WATCH, "room", None)
+        if isinstance(room, dict):
+            st = room.get("state") or {}
+            if st.get("song") and (st.get("isPlaying") or getattr(server.WATCH, "host_id", "")):
+                return True
+    except Exception:
+        pass
+    if not _is_window_visible():
+        return False
+    return False
+
+
+_GENTLE_HIGH_WATER_MB = 520.0   # 一起看/视频活跃期间进程树内存超过 520MB 时触发安全降压(Level 2)
+
+
+def _reclaim_webview_memory(gentle=False, soft_trim=False):
+    """释放 WebView2 渲染/GPU 进程内存 (三级分层策略).
+
+    Level 3 (gentle=False, 空闲/暂停且无活跃一起看):
+      1) MemoryUsageTargetLevel=Low (3s 后恢复 Normal)
+      2) CDP HeapProfiler.collectGarbage + Memory.simulatePressureNotification("critical")
+    Level 2 (gentle=True, soft_trim=True, 一起看/视频活跃但内存超 520MB 高水位):
+      1) 提前通知一起看同步层授予 6s 缓冲宽限期
+      2) 短暂切换 MemoryUsageTargetLevel=Low (1.5s 后恢复 Normal) + HeapProfiler.collectGarbage
+      3) 绝不发送 Memory.simulatePressureNotification("critical"), 配合本地磁盘分块缓存
+         保护首尾 moov/sidx 索引, 压低 GPU/DOM 内存而不破坏 seek 与一起看同步。
+    Level 1 (gentle=True, soft_trim=False, 常规一起看/视频播放):
+      仅执行 HeapProfiler.collectGarbage (V8 JS 堆回收)。
     """
     wins = list(getattr(webview, "windows", []) or [])
     if not wins:
@@ -1926,6 +2166,22 @@ def _reclaim_webview_memory():
         _MEM["wv2_last"] = "no-webview"
         return False
 
+    # 回收前通知一起看同步层续一段宽限期, 吸收 GC / Low 切换微抖动
+    try:
+        grace_ms = 6000 if soft_trim else 4000
+        wins[0].evaluate_js(
+            "window.WatchRoom && window.WatchRoom.grantBufferGrace && window.WatchRoom.grantBufferGrace(%d)"
+            % grace_ms
+        )
+    except Exception:
+        pass
+
+    use_low = (not gentle) or soft_trim
+    cdp_calls = (("HeapProfiler.collectGarbage", "{}"),) if gentle else (
+        ("HeapProfiler.collectGarbage", "{}"),
+        ("Memory.simulatePressureNotification", '{"level":"critical"}'),
+    )
+
     # CoreWebView2 只能在 UI 线程访问: 所有读写都放进 Invoke 的闭包里
     def _low():
         notes = []
@@ -1937,16 +2193,16 @@ def _reclaim_webview_memory():
         if core is None:
             _MEM["wv2_last"] = "core-null"
             return
-        try:
-            from Microsoft.Web.WebView2.Core import CoreWebView2MemoryUsageTargetLevel as Lv
-            core.MemoryUsageTargetLevel = Lv.Low
-            notes.append("level=low")
-        except Exception as e:
-            notes.append("level-fail:%s" % e)
-        for method, params in (
-            ("HeapProfiler.collectGarbage", "{}"),
-            ("Memory.simulatePressureNotification", '{"level":"critical"}'),
-        ):
+        if use_low:
+            try:
+                from Microsoft.Web.WebView2.Core import CoreWebView2MemoryUsageTargetLevel as Lv
+                core.MemoryUsageTargetLevel = Lv.Low
+                notes.append("level=soft-low" if soft_trim else "level=low")
+            except Exception as e:
+                notes.append("level-fail:%s" % e)
+        else:
+            notes.append("level=gentle-gc-only")
+        for method, params in cdp_calls:
             try:
                 core.CallDevToolsProtocolMethodAsync(method, params)
                 notes.append(method.split(".")[-1] + "=sent")
@@ -1968,8 +2224,9 @@ def _reclaim_webview_memory():
         from System import Action
         # CoreWebView2 必须在其 UI 线程访问, 通过 WinForms 控件 Invoke 切过去
         ctrl.Invoke(Action(_low))
-        time.sleep(3)
-        ctrl.Invoke(Action(_normal))
+        if use_low:
+            time.sleep(1.5 if soft_trim else 3.0)
+            ctrl.Invoke(Action(_normal))
         return True
     except Exception as e:
         _MEM["wv2_last"] = "invoke-fail:%s" % e
@@ -1979,8 +2236,8 @@ def _reclaim_webview_memory():
 _RECLAIM_LOCK = threading.Lock()
 
 
-def _reclaim_full(force=True):
-    """完整清理: 主进程 gc + 释放工作集 + WebView2 子进程释放.
+def _reclaim_full(force=True, gentle=False):
+    """完整清理: 主进程过期缓存+gc + 分层释放工作集 + WebView2 子进程释放.
 
     切换/打开播放器触发的前端回收与 60 秒定时回收走同一套逻辑, 保证效果一致。
     非阻塞: 上一次还没结束直接跳过, 避免连续切歌时堆积。
@@ -1988,8 +2245,19 @@ def _reclaim_full(force=True):
     if not _RECLAIM_LOCK.acquire(blocking=False):
         return {"ok": False, "busy": True}
     try:
-        result = _reclaim_memory(bool(force))
-        result["webview_ok"] = _reclaim_webview_memory()
+        soft_trim = False
+        if gentle:
+            try:
+                _, _, tree_pws, _ = _process_tree_memory_mb()
+                soft_trim = tree_pws >= _GENTLE_HIGH_WATER_MB
+            except Exception:
+                soft_trim = False
+        # Level 1 仅做后端缓存清理与 Python gc; Level 2 (高水位) 与 Level 3 释放工作集
+        do_empty_ws = (bool(force) and not bool(gentle)) or soft_trim
+        result = _reclaim_memory(force=do_empty_ws, aggressive=not bool(gentle))
+        result["webview_ok"] = _reclaim_webview_memory(gentle=bool(gentle), soft_trim=soft_trim)
+        result["gentle"] = bool(gentle)
+        result["soft_trim"] = bool(soft_trim)
         return result
     finally:
         _RECLAIM_LOCK.release()
@@ -2002,7 +2270,7 @@ def _start_memory_reclaimer(interval=60):
         while True:
             try:
                 time.sleep(interval)
-                result = _reclaim_full()
+                result = _reclaim_full(force=True, gentle=_should_gentle_reclaim())
                 # 首次执行后记录一次结果(成功/失败), 便于确认链路是否通
                 if first:
                     first = False
@@ -2061,7 +2329,7 @@ def _check_local_page():
         sample = response.read(512).decode("utf-8", "replace")
         if response.status != 200 or "<html" not in sample.lower():
             raise RuntimeError("首页探测返回异常 (HTTP %s)" % response.status)
-        _log("Local page self-check: HTTP %s, %s" % (response.status, URL))
+        _log("Local page self-check: HTTP %s, %s" % (response.status, URL_SAFE_LOG))
 
 
 _LOAD_HINT = (
@@ -2132,7 +2400,7 @@ def main():
 
     headless = "--headless" in sys.argv or "--no-window" in sys.argv
     server.serve(PORT)
-    _log("MusicHub server on " + URL)
+    _log("MusicHub server on " + URL_SAFE_LOG)
     _start_memory_reclaimer()
 
     if headless:
@@ -2159,7 +2427,7 @@ def main():
     try:
         _check_local_page()
     except Exception as e:
-        _log("本地页面自检失败(%s)，打开系统浏览器: %s" % (e, URL))
+        _log("本地页面自检失败(%s)，打开系统浏览器: %s" % (e, URL_SAFE_LOG))
         _shutdown_desktop_lyrics()
         try:
             webbrowser.open(URL)
@@ -2173,11 +2441,17 @@ def main():
 
     try:
         _log("WebView2 媒体会话参数: " + smtc.configure_browser_flags())
+        ix, iy, iw, ih = _default_window_rect()
         window = webview.create_window(
             TITLE,
             URL,
+            width=iw,
+            height=ih,
+            x=ix,
+            y=iy,
+            min_size=(860, 580),
             frameless=True,
-            resizable=False,
+            resizable=True,
             easy_drag=False,
             hidden=False,
             background_color="#12121a",
@@ -2189,18 +2463,24 @@ def main():
 
         def _on_loaded():
             page_loaded.set()
-            _log("WebView 页面加载完成: " + URL)
+            _log("WebView 页面加载完成: " + URL_SAFE_LOG)
 
-            # frameless 下用 Win32 铺满工作区(避开任务栏), 不依赖 maximized
-            def _fit():
+            # 窗口就绪后按当前显示器 DPI 居中定位(非全屏), 并初始化 SMTC 与图标
+            def _init_window():
                 import time
+                positioned = False
                 for _ in range(20):
-                    time.sleep(0.3)
+                    time.sleep(0.25)
                     h = _find_hwnd()
                     if not h:
                         continue
-                    x, y, w, hh = _work_area()
-                    _user32.SetWindowPos(h, 0, x, y, w, hh, 0x0004)  # NOZORDER
+                    if not positioned:
+                        x, y, w, hh = _default_window_rect(h)
+                        _WIN_STATE["maximized"] = False
+                        _WIN_STATE["restore_rect"] = (x, y, w, hh)
+                        _user32.SetWindowPos(h, 0, x, y, w, hh, 0x0004)  # NOZORDER
+                        _apply_window_corner(h, True)
+                        positioned = True
                     if not smtc.status().get("started"):
                         ok = smtc.init_window(h, window)
                         _log("原生 SMTC 初始化: %s %s" % (ok, smtc.status()))
@@ -2208,12 +2488,10 @@ def main():
                         smtc.set_window_icon(h, _load_app_icon())
                     except Exception:
                         pass
-                    r = wt.RECT()
-                    _user32.GetWindowRect(h, ctypes.byref(r))
-                    if (r.right - r.left) >= w - 4:
+                    if positioned and smtc.status().get("started"):
                         break
 
-            threading.Thread(target=_fit, daemon=True).start()
+            threading.Thread(target=_init_window, daemon=True).start()
 
         window.events.loaded += _on_loaded
         _setup_tray()
@@ -2223,7 +2501,7 @@ def main():
             # WebView2 冷启动(首次创建用户数据目录)可能要 4-8 秒, 阈值放宽到 20 秒,
             # 避免把"启动慢"误判成"加载失败"而多弹一个浏览器窗口.
             if not page_loaded.wait(20):
-                _log("WebView 页面 20 秒内未触发 loaded，改用系统浏览器: " + URL)
+                _log("WebView 页面 20 秒内未触发 loaded，改用系统浏览器: " + URL_SAFE_LOG)
                 _log(_LOAD_HINT)
                 try:
                     webbrowser.open(URL)

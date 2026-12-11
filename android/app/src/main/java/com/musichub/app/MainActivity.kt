@@ -5,24 +5,34 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
@@ -38,6 +48,8 @@ import android.widget.TextView
 import android.widget.Toast
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
+import java.net.Inet4Address
+import kotlin.concurrent.thread
 
 /**
  * MusicHub Android 外壳: 在本地启动 Python 后端(127.0.0.1), 再用 WebView 加载前端页面.
@@ -51,6 +63,9 @@ class MainActivity : Activity() {
     private lateinit var webView: WebView
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    private var systemUiBeforeFullscreen: Int? = null
+    private var watchMulticastLock: WifiManager.MulticastLock? = null
+    private var watchDiscoveryRequested = false
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     // 前端能否返回(有浮层/非首页); 由 JS 通过 MHNative 桥更新
     @Volatile
@@ -64,6 +79,7 @@ class MainActivity : Activity() {
     )
     private var mediaTrack: MediaTrack? = null
     private var mediaPlaying = false
+    private var watchRoomActive = false
     private var notifyAsked = false
 
     // 网页登录浮层(账号密码), 复用系统 WebView 的 CookieManager
@@ -79,6 +95,103 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun setBackAvailable(available: Boolean) {
             backAvailable = available
+        }
+
+        @JavascriptInterface
+        fun setVideoImmersive(enabled: Boolean) {
+            runOnUiThread { setVideoSystemBarsHidden(enabled) }
+        }
+
+        @JavascriptInterface
+        fun setVideoLandscape(landscape: Boolean) {
+            runOnUiThread {
+                requestedOrientation = if (landscape) {
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                } else {
+                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+            }
+        }
+
+        /** 读取当前窗口亮度(0..1); 未覆盖时读取系统亮度并归一化. */
+        @JavascriptInterface
+        fun getScreenBrightness(): Float {
+            val cur = window.attributes.screenBrightness
+            if (cur >= 0f) return cur.coerceIn(0.02f, 1.0f)
+            return try {
+                val sys = Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+                (sys / 255f).coerceIn(0.02f, 1.0f)
+            } catch (_: Throwable) {
+                0.5f
+            }
+        }
+
+        /** 设置当前窗口亮度(0.02..1.0; 传 < 0 恢复系统默认). */
+        @JavascriptInterface
+        fun setScreenBrightness(value: Float) {
+            runOnUiThread {
+                val lp = window.attributes
+                lp.screenBrightness = if (value < 0f) {
+                    WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                } else {
+                    value.coerceIn(0.02f, 1.0f)
+                }
+                window.attributes = lp
+            }
+        }
+
+        /** 读取系统媒体音量比例(0..1). */
+        @JavascriptInterface
+        fun getMediaVolume(): Float {
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return 0.5f
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            if (max <= 0) return 0.5f
+            return (am.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / max.toFloat()).coerceIn(0f, 1f)
+        }
+
+        /** 设置系统媒体音量比例(0..1, 不弹出系统音量条由页面 HUD 展示). */
+        @JavascriptInterface
+        fun setMediaVolume(value: Float) {
+            runOnUiThread {
+                val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return@runOnUiThread
+                val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                if (max <= 0) return@runOnUiThread
+                val target = Math.round(value.coerceIn(0f, 1f) * max).coerceIn(0, max)
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+            }
+        }
+
+        @JavascriptInterface
+        fun setWatchDiscovery(enabled: Boolean) {
+            runOnUiThread {
+                watchDiscoveryRequested = enabled
+                setWatchMulticastLock(enabled)
+            }
+        }
+
+        @JavascriptInterface
+        fun setWatchRoomActive(active: Boolean) {
+            runOnUiThread {
+                watchRoomActive = active
+                MediaPlaybackService.setWatchRoomActive(this@MainActivity, active, mediaSession?.sessionToken)
+            }
+        }
+
+        @JavascriptInterface
+        fun watchLanAddresses(): String {
+            val connectivity = getSystemService(ConnectivityManager::class.java) ?: return ""
+            val networks = listOfNotNull(connectivity.activeNetwork) + connectivity.allNetworks.toList()
+            return networks.distinct().flatMap { network ->
+                val capabilities = connectivity.getNetworkCapabilities(network)
+                if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) != true &&
+                    capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) != true) {
+                    emptyList()
+                } else {
+                    connectivity.getLinkProperties(network)?.linkAddresses.orEmpty()
+                }
+            }.mapNotNull { link ->
+                (link.address as? Inet4Address)?.takeIf { it.isSiteLocalAddress }?.hostAddress
+            }.distinct().joinToString(",")
         }
 
         @JavascriptInterface
@@ -148,6 +261,58 @@ class MainActivity : Activity() {
                 .put("mediaPosted", MediaPlaybackService.NOTIFY_ID in active)
                 .put("listPosted", MediaPlaybackService.LIST_ID in active)
                 .put("error", MediaPlaybackService.lastError).toString()
+        }
+
+        /** 调用系统分享面板分享视频标题与链接 */
+        @JavascriptInterface
+        fun shareText(title: String, text: String) {
+            runOnUiThread {
+                try {
+                    val send = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, title)
+                        putExtra(Intent.EXTRA_TEXT, text)
+                    }
+                    startActivity(Intent.createChooser(send, "分享视频"))
+                } catch (_: Throwable) {}
+            }
+        }
+
+        /** 保存视频截图 PNG 到系统相册 Pictures/MusicHub (Android 10+ 零权限) */
+        @JavascriptInterface
+        fun saveScreenshot(base64Data: String, fileName: String): String {
+            return try {
+                val pure = base64Data.substringAfter(",", base64Data)
+                val bytes = Base64.decode(pure, Base64.DEFAULT)
+                if (bytes.isEmpty()) return "err:empty"
+                val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                    .ifBlank { "MusicHub_${System.currentTimeMillis()}.png" }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Images.Media.DISPLAY_NAME, safeName)
+                        put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                        put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/MusicHub")
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
+                    }
+                    val resolver = contentResolver
+                    val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                        ?: return "err:insert"
+                    resolver.openOutputStream(uri)?.use { it.write(bytes) }
+                        ?: return "err:stream"
+                    values.clear()
+                    values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                    "ok:Pictures/MusicHub/$safeName"
+                } else {
+                    val dir = java.io.File(getExternalFilesDir(Environment.DIRECTORY_PICTURES), "MusicHub")
+                    dir.mkdirs()
+                    val out = java.io.File(dir, safeName)
+                    out.writeBytes(bytes)
+                    "ok:${out.name}"
+                }
+            } catch (e: Throwable) {
+                "err:${e.message ?: "save"}"
+            }
         }
 
         /** 跳到系统里本应用的通知设置页 */
@@ -249,6 +414,7 @@ class MainActivity : Activity() {
                     )
                 )
                 webView.visibility = View.GONE
+                setVideoSystemBarsHidden(true)
             }
 
             override fun onHideCustomView() {
@@ -256,8 +422,10 @@ class MainActivity : Activity() {
                 root.removeView(v)
                 customView = null
                 webView.visibility = View.VISIBLE
-                customViewCallback?.onCustomViewHidden()
+                val callback = customViewCallback
                 customViewCallback = null
+                setVideoSystemBarsHidden(false)
+                callback?.onCustomViewHidden()
             }
         }
 
@@ -269,10 +437,13 @@ class MainActivity : Activity() {
         // 后端起在后台线程: 首次启动要解压 Python 运行时, 不能阻塞主线程
         Thread {
             try {
-                val port = Python.getInstance()
-                    .getModule("android_entry")
-                    .callAttr("start", "$filesDir/musichub")
-                    .toInt()
+                val mod = Python.getInstance().getModule("android_entry")
+                val port = mod.callAttr("start", "$filesDir/musichub").toInt()
+                val baseUrl = try {
+                    mod.callAttr("entry_url").toString().ifBlank { "http://127.0.0.1:$port/" }
+                } catch (_: Throwable) {
+                    "http://127.0.0.1:$port/"
+                }
                 // 把安装包版本带给前端, 用于核对当前运行的是哪一版
                 val version = try {
                     packageManager.getPackageInfo(packageName, 0).versionName ?: ""
@@ -280,7 +451,7 @@ class MainActivity : Activity() {
                     ""
                 }
                 runOnUiThread {
-                    webView.loadUrl("http://127.0.0.1:$port/?v=" + Uri.encode(version))
+                    webView.loadUrl(baseUrl + "?v=" + Uri.encode(version))
                 }
             } catch (e: Throwable) {
                 runOnUiThread {
@@ -288,6 +459,36 @@ class MainActivity : Activity() {
                 }
             }
         }.start()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun setVideoSystemBarsHidden(hidden: Boolean) {
+        val decor = window.decorView
+        if (hidden) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            if (systemUiBeforeFullscreen == null) {
+                systemUiBeforeFullscreen = decor.systemUiVisibility
+                decor.systemUiVisibility = decor.systemUiVisibility or View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            }
+        } else {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            val previous = systemUiBeforeFullscreen ?: return
+            systemUiBeforeFullscreen = null
+            decor.systemUiVisibility = previous
+        }
+    }
+
+    private fun setWatchMulticastLock(enabled: Boolean) {
+        if (!enabled) {
+            watchMulticastLock?.takeIf { it.isHeld }?.release()
+            watchMulticastLock = null
+        } else if (watchMulticastLock == null) {
+            val wifi = applicationContext.getSystemService(WifiManager::class.java) ?: return
+            watchMulticastLock = runCatching {
+                wifi.createMulticastLock("MusicHub watch rooms").apply { acquire() }
+            }.getOrNull()
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -460,6 +661,7 @@ class MainActivity : Activity() {
             "qq" -> has("uin") && listOf("qqmusic_key", "qm_keyst", "music_key",
                 "skey", "qm36").any { has(it) }
             "douyin" -> has("sessionid") || has("sid_tt")
+            "douyu" -> has("acf_uid") && (has("acf_auth") || has("acf_ltkid") || has("acf_stk"))
             else -> false
         }
     }
@@ -516,12 +718,44 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        setWatchMulticastLock(watchDiscoveryRequested)
+        js("window.mhSetAppVisible && window.mhSetAppVisible(true)")
         MediaPlaybackService.refresh(this)
         if (Build.VERSION.SDK_INT >= 33 && !notifyAsked &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             notifyAsked = true
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFY)
         }
+    }
+
+    override fun onStop() {
+        setWatchMulticastLock(false)
+        js("window.mhSetAppVisible && window.mhSetAppVisible(false)")
+        super.onStop()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_UI_HIDDEN || level >= TRIM_MEMORY_RUNNING_LOW) {
+            val aggressive = level >= TRIM_MEMORY_RUNNING_LOW
+            js("window.mhTrimMemory && window.mhTrimMemory(${if (aggressive) "true" else "false"})")
+            if (aggressive && !mediaPlaying && !watchRoomActive) {
+                try { webView.clearCache(false) } catch (_: Throwable) {}
+            }
+            thread(name = "mh-trim-mem") {
+                try {
+                    if (Python.isStarted()) {
+                        Python.getInstance().getModule("android_entry")
+                            .callAttr("reclaim_memory", aggressive)
+                    }
+                } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        onTrimMemory(TRIM_MEMORY_RUNNING_CRITICAL)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>,
@@ -551,7 +785,7 @@ class MainActivity : Activity() {
         mediaPlaying = playing
         MediaPlaybackService.push(this, MediaPlaybackService.Payload(
             title = track.title, artist = track.artist, playing = playing,
-            token = s.sessionToken, artwork = track.artwork))
+            token = s.sessionToken, artwork = track.artwork, watchActive = watchRoomActive))
     }
 
     private fun publishPlaybackState(playing: Boolean, positionMs: Long) {
@@ -643,6 +877,12 @@ class MainActivity : Activity() {
                 "抖音登录",
                 "https://www.douyin.com/",
                 listOf("https://www.douyin.com/")
+            ),
+            "douyu" to WebLoginCfg(
+                "斗鱼登录",
+                "https://passport.douyu.com/index/login",
+                listOf("https://www.douyu.com/", "https://passport.douyu.com/"),
+                desktopUa = true
             )
         )
     }
