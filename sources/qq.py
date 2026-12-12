@@ -27,9 +27,12 @@ COOKIE_FILE = os.path.join(DATA_DIR, "qq_cookie.json")
 
 QQ_HEADERS = {"Referer": "https://y.qq.com/", "Origin": "https://y.qq.com"}
 # 登录后可携带的 cookie 键(y.qq.com 实际字段: uin + qm_keyst/qqmusic_key 为取流凭证)
-_CK_KEYS = ("uin", "euin", "qm_keyst", "qqmusic_key", "music_key", "qm36", "skey",
+_CK_KEYS = ("uin", "p_uin", "luin", "wxuin", "euin", "qm_keyst", "qqmusic_key",
+            "music_key", "qm36", "skey", "psrf_musickey_createtime",
             "RKD", "RK", "music_ignore_pskey", "psrf_qqaccess_token", "ptcz",
             "login_type", "tmeLoginType")
+# 微信登录只写 wxuin/p_uin/luin, 需要回退成 uin
+_UIN_ALIASES = ("p_uin", "luin", "wxuin")
 # 取流必需的密钥键(任一即可)
 _KEY_KEYS = ("qqmusic_key", "qm_keyst", "music_key", "skey", "qm36")
 
@@ -80,10 +83,31 @@ def _headers(cookie=None):
 
 
 def _uin():
-    """登录 uin(数字, 去掉前导 u/0); 未登录返回 '0'."""
-    u = str(_load_cookie().get("uin") or "")
-    u = u.lstrip("u").lstrip("0")
+    """登录 uin(去掉 uin 前缀 u/o 与补位 0); 未登录返回 '0'.
+
+    微信登录的 uin 若缺失, 依次回退 p_uin/luin/wxuin。
+    """
+    ck = _load_cookie()
+    u = str(ck.get("uin") or "")
+    if not u:
+        for k in _UIN_ALIASES:
+            if ck.get(k):
+                u = str(ck[k])
+                break
+    m = re.match(r"^[ouOU]0*(\d+)$", u.strip())
+    u = m.group(1) if m else u.strip()
     return u or "0"
+
+
+def _with_uin(ck):
+    """补齐 uin: 微信登录态可能只有 wxuin/p_uin/luin."""
+    ck = dict(ck or {})
+    if not ck.get("uin"):
+        for k in _UIN_ALIASES:
+            if ck.get(k):
+                ck["uin"] = ck[k]
+                break
+    return ck
 
 
 def _gtk_from(skey):
@@ -118,6 +142,7 @@ def _parse_cookie(raw):
 
 
 def _save_cookie(ck):
+    ck = _with_uin(ck)
     if not (ck.get("uin") and any(ck.get(k) for k in _KEY_KEYS)):
         return False
     secure_store.save_json(COOKIE_FILE, ck)
@@ -134,9 +159,9 @@ def manual_cookie(raw):
     raw = (raw or "").strip()
     if not raw:
         return {"error": "cookie 为空"}
-    ck = _parse_cookie(raw)
+    ck = _with_uin(_parse_cookie(raw))
     if not ck.get("uin"):
-        return {"error": "未解析到 uin, 请粘贴完整 Cookie(含 uin= 与 qqmusic_key=/qm_keyst=)"}
+        return {"error": "未解析到 uin/wxuin, 请粘贴完整 Cookie(含 uin= 与 qqmusic_key=/qm_keyst=)"}
     if not any(ck.get(k) for k in _KEY_KEYS):
         return {"error": "未解析到 qqmusic_key/qm_keyst 等取流密钥, 登录信息不完整"}
     return {"ok": _save_cookie(ck), "logged_in": bool(_cookie_str())}

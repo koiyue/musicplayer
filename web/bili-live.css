@@ -451,6 +451,13 @@
   will-change: transform;
   pointer-events: none;
 }
+.blive-dm-item.self {
+  padding: 0 9px;
+  border-radius: 999px;
+  background: rgba(251, 114, 153, 0.92);
+  text-shadow: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+}
 .blive-status-tip {
   position: absolute;
   inset: 0;
@@ -660,6 +667,10 @@
   color: var(--fg, var(--text, #e8e8f0));
 }
 .blive-chat-state {
+  min-width: 0;
+  max-width: 74%;
+  overflow-wrap: anywhere;
+  text-align: right;
   font-size: 12px;
   font-weight: 500;
   color: var(--fg-dim, var(--sub, #9a9ab0));
@@ -689,6 +700,25 @@
 .blive-chat-text {
   color: var(--fg, var(--text, #e8e8f0));
 }
+.blive-chat-row.self {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 8px;
+  text-align: right;
+  padding: 4px 10px;
+  border-radius: 10px;
+  background: rgba(251, 114, 153, 0.12);
+  border: 1px solid rgba(251, 114, 153, 0.32);
+}
+.blive-chat-row.self .blive-chat-user {
+  margin-right: 0;
+  flex: 0 0 auto;
+}
+.blive-chat-row.self .blive-chat-text {
+  text-align: right;
+  word-break: break-word;
+}
 .blive-chat-sc {
   padding: 8px 10px;
   border-radius: 10px;
@@ -703,6 +733,14 @@
   font-weight: 700;
   color: var(--accent, var(--acc, #fb7299));
   margin-bottom: 3px;
+}
+.blive-chat-notice:not(:empty) {
+  padding: 8px 14px;
+  background: rgba(255, 159, 67, 0.14);
+  color: var(--fg, var(--text, #e8e8f0));
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 .blive-chat-form {
   flex: 0 0 auto;

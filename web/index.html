@@ -1,18 +1,18 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-<title>MusicHub</title>
-<link rel="stylesheet" href="/web/style.css">
+<title>Galaxveil</title>
+<link rel="stylesheet" href="/web/style.css?v=1.0.2.25">
 <link rel="stylesheet" href="/web/ui-controls.css?v=1.0.2.20">
-<link rel="stylesheet" href="/web/bili-live.css?v=1.0.2.20">
+<link rel="stylesheet" href="/web/bili-live.css?v=1.0.2.25">
 </head>
 <body>
 <!-- 自定义标题栏(米哈游启动器风格) -->
 <div id="titlebar">
   <div class="tb-left">
-    <span class="tb-name">MusicHub</span>
+    <span class="tb-name">Galaxveil</span>
   </div>
   <div class="tb-drag"></div>
   <div class="tb-btns">
@@ -41,9 +41,9 @@
       <div class="src-row"><button class="src-btn active" data-source="netease"><span class="dot" style="background:#ec4141"></span>网易云音乐</button><button class="src-pl" data-source="netease" title="网易云歌单"><img class="src-ic" src="/web/img/netease.png" alt=""></button></div>
       <div class="src-row"><button class="src-btn" data-source="qq"><span class="dot" style="background:#31c27c"></span>QQ音乐</button><button class="src-pl" data-source="qq" title="QQ歌单"><img class="src-ic" src="/web/img/qq.png" alt=""></button></div>
       <div class="src-row"><button class="src-btn" data-source="migu"><span class="dot" style="background:#ff5b77"></span>咪咕音乐</button><button class="src-pl" data-source="migu" title="咪咕歌单"><img class="src-ic" src="/web/img/migu.png" alt=""></button></div>
-      <div class="src-row"><button class="src-btn" data-source="bilibili"><span class="dot" style="background:#fb7299"></span>哔哩哔哩</button><button class="src-pl" data-source="bilibili" title="B站歌单"><img class="src-ic" src="/web/img/bilibili.png" alt=""></button></div>
+      <div class="src-row"><button class="src-btn" data-source="bilibili"><span class="dot" style="background:#fb7299"></span>哔哩哔哩</button><button type="button" class="src-pl" id="btn-bili-history" data-source="bilibili" title="哔哩哔哩历史记录" aria-label="哔哩哔哩历史记录"><img class="src-ic" src="/web/img/bilibili.png" alt=""></button></div>
       <div class="src-row"><button class="src-btn" data-source="douyin"><span class="dot" style="background:#000"></span>抖音</button><button class="src-pl" data-source="douyin" title="抖音歌单"><img class="src-ic" src="/web/img/douyin.png" alt="抖音"></button></div>
-      <div class="src-row"><button class="src-btn" data-source="douyu"><span class="dot" style="background:#ff5d23"></span>斗鱼直播</button><button class="src-pl" data-source="douyu" title="斗鱼关注直播"><img class="src-ic" src="/web/img/douyu.png" alt="斗鱼"></button></div>
+      <div class="src-row"><button class="src-btn" data-source="douyu"><span class="dot" style="background:#ff5d23"></span>斗鱼直播</button><button type="button" class="src-pl" id="btn-douyu-history" data-source="douyu" title="斗鱼历史记录" aria-label="斗鱼历史记录"><img class="src-ic" src="/web/img/douyu.png" alt=""></button></div>
     </nav>
     <nav class="mine">
       <div class="nav-title">我的</div>
@@ -82,7 +82,6 @@
         <button class="bili-tab" type="button" role="tab" data-bili-mode="short">短视频</button>
         <button class="bili-tab" type="button" role="tab" data-bili-mode="bangumi">番剧</button>
         <button class="bili-tab" type="button" role="tab" data-bili-mode="live">直播</button>
-        <button class="bili-tab" type="button" role="tab" data-bili-mode="history">历史记录</button>
       </div>
       <button type="button" class="crumb-refresh" id="bili-tab-refresh">↻ 换一批</button>
     </div>
@@ -214,14 +213,32 @@
     <h3>网易云音乐登录</h3>
     <div class="login-tabs">
       <button class="lt active" data-tab="qr">扫码登录</button>
+      <button class="lt" data-tab="phone">手机号登录</button>
       <button class="lt" data-tab="cookie">粘贴 Cookie</button>
     </div>
     <div class="login-pane" id="pane-qr">
       <div class="qr-wrap"><img id="qr-img" alt="二维码"><div class="qr-mask" id="qr-mask"></div></div>
       <p class="qr-tip" id="qr-tip">用网易云音乐 App 扫码</p>
       <button class="wide-btn" id="qr-refresh">刷新二维码</button>
-      <button class="wide-btn ghost" id="qr-native">扫码被风控？在应用内登录</button>
+      <button class="wide-btn ghost" id="qr-native">二维码不显示？打开官方登录窗口</button>
       <p class="qr-tip err" id="qr-native-msg"></p>
+    </div>
+    <div class="login-pane hidden" id="pane-phone">
+      <p class="qr-tip">输入手机号和短信验证码即可，验证码由官方登录组件在后台发送，不会弹出网页窗口</p>
+      <input class="login-input" id="ne-phone" type="tel" maxlength="11" inputmode="numeric" autocomplete="tel" placeholder="手机号">
+      <div class="ne-code-row">
+        <input class="login-input" id="ne-code" type="text" maxlength="6" inputmode="numeric" autocomplete="one-time-code" placeholder="短信验证码">
+        <button class="wide-btn ghost ne-code-btn" id="ne-send-code">获取验证码</button>
+      </div>
+      <button class="wide-btn" id="ne-phone-login">登录</button>
+      <p class="qr-tip err" id="ne-phone-msg"></p>
+      <div class="ne-captcha hidden" id="ne-captcha">
+        <p class="qr-tip">请完成下方安全验证，验证通过后会自动继续</p>
+        <img id="ne-captcha-img" alt="安全验证">
+        <button class="wide-btn ghost" id="ne-captcha-close">取消验证</button>
+      </div>
+      <button class="wide-btn ghost" id="ne-official">登录组件异常？打开官方登录窗口</button>
+      <p class="qr-tip err" id="ne-official-msg"></p>
     </div>
     <div class="login-pane hidden" id="pane-cookie">
       <p class="qr-tip">在电脑浏览器登录 music.163.com 后，复制请求头 Cookie 粘贴到下方（或仅 MUSIC_U 值）</p>
@@ -361,7 +378,7 @@
         <input type="range" id="set-lyrics-size" min="16" max="72" step="1" value="28">
         <span class="set-val" id="set-lyrics-size-val">28</span>
       </div>
-      <div class="set-preview" id="set-preview">MusicHub 字体预览 · 音乐让生活更美好</div>
+      <div class="set-preview" id="set-preview">Galaxveil 字体预览 · 音乐让生活更美好</div>
     </div>
 
     <div class="set-group">
@@ -409,7 +426,7 @@
       <button class="go-btn ghost" id="settings-reset">恢复默认</button>
       <button class="go-btn" id="settings-save">保存</button>
     </div>
-    <p class="set-hint set-version">MusicHub <span id="set-version">—</span></p>
+    <p class="set-hint set-version">Galaxveil <span id="set-version">—</span></p>
   </div>
 </div>
 
@@ -817,8 +834,8 @@
 <script src="/web/ui-controls.js"></script>
 <script src="/web/bangumi.js"></script>
 <script src="/web/mpegts.min.js"></script>
-<script src="/web/bili-live.js?v=1.0.2.20"></script>
-<script src="/web/app.js"></script>
-<script src="/web/watch-room.js?v=1.0.2.20"></script>
+<script src="/web/bili-live.js?v=1.0.2.25"></script>
+<script src="/web/app.js?v=1.0.2.25"></script>
+<script src="/web/watch-room.js?v=1.0.2.25"></script>
 </body>
 </html>

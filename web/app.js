@@ -457,6 +457,15 @@ window.MusicHubPlayer = {
   renderLists: () => { renderQueue(); markPlayingRows(); },
   // 离开一起听后把日常列表立刻落盘(此时已不在房间, saveQueue 会写日常队列)
   saveQueueNow: () => saveQueue(),
+  async recordDouyuHistory({room_id, title, uname, cover, area_name}) {
+    try {
+      const result = await postJSON("/api/douyu/live/history", {room_id, title, uname, cover, area_name});
+      if (!result.ok) throw new Error();
+      if (state.view?.type === "douyu_history") showDouyuHistory();
+    } catch {
+      toast("无法保存斗鱼观看历史");
+    }
+  },
   // 直播流使用独立"直播列表"(不覆盖日常音乐播放列表, 也不覆盖当前视频列表)
   enterLiveFeed: (liveSong, liveList) => {
     if (!liveSong) return;
@@ -1211,7 +1220,7 @@ function songRow(s, i, opts) {
     addToQueue(s);
   });
   row.addEventListener("click", () => {
-    if (s.source === "douyin") {
+    if (s.source === "douyin" && !window.WatchRoom?.active) {
       // 点击抖音视频: 用该视频所在的列表刷新视频播放列表(固定集合, 不自动追加推荐)
       playFeed(s, (opts.songs && opts.songs.length) ? opts.songs : [s], true);
       dyPlOpen(s);
@@ -1325,8 +1334,11 @@ function removeSearchHistory(kw, src) {
 }
 function returnFromSearch() {
   $("search-input").value = "";
+  if (state.source === "bilibili" && $("btn-bili-history").classList.contains("active")) return showBiliHistory();
+  if (state.source === "douyu" && $("btn-douyu-history").classList.contains("active")) return showDouyuHistory();
   setCrumb("");
   if (state.source === "bilibili") showBiliRecommend(biliRecMode);
+  else if (state.source === "douyu") showDouyuLive();
   else if (state.source === "douyin") showDouyinFeed();
   else if (state.source === "netease" || state.source === "qq") showMusicHome(state.source);
   else showEmpty(srcEmptyHtml());
@@ -1547,7 +1559,7 @@ function openBangumiSearch(keyword) {
     coverUrl: (cover) => coverSrc({ source: "bilibili", cover }),
     onPlay(episodes, index) {
       const episode = episodes[index];
-      if (window.WatchRoom?.beforePlay(episode, episodes)) return;
+      if (window.WatchRoom?.beforePlay(episode, episodes, true)) return;
       playFeed(episode, episodes, true);
       if (!lyricOpen) openLyric();
     },
@@ -1815,13 +1827,18 @@ function dySongCard(s) {
     '<div class="vg-title">' + esc(s.title) + "</div>" +
     '<div class="vg-sub">' + esc(s.artist ? "@" + s.artist : "抖音") + "</div>";
   card.addEventListener("click", () => {
+    if (window.WatchRoom?.beforePlay(s, dyFeed.songs, true)) return;
     playFeed(s, dyFeed.songs);
     dyPlOpen(s);
   });
   bindLongPress(card, () => openCtxMenu(s, {
     songs: dyFeed.songs,
     // 抖音走独立播放列表: 菜单里的"立即播放"不能落到主播放列表
-    onPlay: (x) => { playFeed(x, dyFeed.songs); dyPlOpen(x); },
+    onPlay: (x) => {
+      if (window.WatchRoom?.beforePlay(x, dyFeed.songs, true)) return;
+      playFeed(x, dyFeed.songs);
+      dyPlOpen(x);
+    },
   }));
   return card;
 }
@@ -3129,7 +3146,7 @@ function addToQueue(s) {
 }
 
 function playNow(s, fromList, biliCtx) {
-  if (window.WatchRoom && WatchRoom.beforePlay && WatchRoom.beforePlay(s, fromList || [s])) {
+  if (window.WatchRoom?.beforePlay(s, fromList || [s], true)) {
     return;
   }
   roomIntent("play_song", { song: JSON.parse(JSON.stringify(s)),
@@ -3750,7 +3767,7 @@ function openCtxMenu(s, opts) {
   const items = [
     { t: "▶ 立即播放", fn: () => {
         if (opts.onPlay) { opts.onPlay(s); return; }
-        if (s.source === "douyin") {
+        if (s.source === "douyin" && !window.WatchRoom?.active) {
           playFeed(s, (opts.songs && opts.songs.length) ? opts.songs : [s], true);
           dyPlOpen(s);
           return;
@@ -4095,9 +4112,9 @@ function clearSrcPlActive() {
 function srcEmptyHtml() {
   return '<div class="empty-ic src-logo-lg">' + (SRC_LOGO[state.source] || "🎵") + "</div>";
 }
-// B站顶部二级菜单: 个性推荐(feed) / 热门(hot) / 短视频(short) / 番剧(bangumi) / 直播(live) / 历史记录(history)
-const BILI_MODES = ["feed", "hot", "short", "bangumi", "live", "history"];
-const BILI_MODE_LABEL = { feed: "个性推荐", hot: "热门", short: "短视频", bangumi: "番剧", live: "直播", history: "历史记录" };
+// 历史记录从侧栏图标独立进入，保留上次浏览的 B 站栏目。
+const BILI_MODE_LABEL = { feed: "个性推荐", hot: "热门", short: "短视频", bangumi: "番剧", live: "直播" };
+const BILI_MODES = Object.keys(BILI_MODE_LABEL);
 let biliRecMode = "feed";
 let recPage = 0, recEnd = false, recLoading = false, recSongs = [];
 let biliHistCursor = { max: 0, view_at: 0, business: "" };
@@ -4115,7 +4132,7 @@ function syncBiliSubmenu(show) {
     if (on) btn.scrollIntoView({ inline: "nearest", block: "nearest", behavior: "smooth" });
   });
   const ref = $("bili-tab-refresh");
-  if (ref) ref.textContent = (biliRecMode === "history" || biliRecMode === "bangumi" || biliRecMode === "live") ? "↻ 刷新" : "↻ 换一批";
+  if (ref) ref.textContent = (biliRecMode === "bangumi" || biliRecMode === "live") ? "↻ 刷新" : "↻ 换一批";
 }
 function recCardEl(s) {
   const card = document.createElement("div");
@@ -4152,8 +4169,8 @@ function recCardEl(s) {
       ? { mode: state.view.mode || biliRecMode || "feed", page: recPage || 1, ended: !!recEnd }
       : null;
     playNow(s, recSongs, ctx);
-    // 一起看模式下 playNow -> WatchRoom.beforePlay 已打开视频页, 避免重复调用 openLyric 二次重载
-    if (!watching || !lyricOpen) openLyric();
+    // 一起看需要等选片确认后再打开，避免先弹出上一条视频。
+    if (!watching) openLyric();
   });
   bindLongPress(card, () => openCtxMenu(s, { songs: recSongs }));
   bindCardHover(card, s);
@@ -4249,9 +4266,9 @@ async function loadMoreBiliHistory() {
 }
 
 async function showBiliHistory() {
-  biliRecMode = "history";
-  setCrumb("");
-  syncBiliSubmenu(true);
+  saveCurrentBiliFeedScroll();
+  setCrumb('哔哩哔哩 · 历史记录<button type="button" class="crumb-refresh" id="bili-history-refresh">↻ 刷新</button>');
+  $("bili-history-refresh").addEventListener("click", showBiliHistory);
   const view = state.view = { type: "bili_history" };
   showEmpty('<div class="loading">历史记录加载中…</div>');
   $("content").scrollTop = 0;
@@ -4276,7 +4293,7 @@ async function showBiliHistory() {
     for (const s of songs) grid.appendChild(recCardEl(s));
     list.appendChild(grid);
   } catch (e) {
-    showEmpty(srcEmptyHtml() + "<p>历史记录加载失败</p>");
+    if (state.view === view) showEmpty(srcEmptyHtml() + "<p>历史记录加载失败</p>");
   }
 }
 
@@ -4332,7 +4349,7 @@ async function openBiliBangumiEpisodes(season, parentView, opts) {
       btn.className = "bangumi-button";
       btn.textContent = ep.title;
       btn.onclick = () => {
-        if (window.WatchRoom?.beforePlay(ep, episodes)) return;
+        if (window.WatchRoom?.beforePlay(ep, episodes, true)) return;
         playFeed(ep, episodes, true);
         if (!lyricOpen) openLyric();
       };
@@ -4424,6 +4441,45 @@ async function showBiliLive() {
   }
 }
 
+async function showDouyuHistory() {
+  const view = state.view = { type: "douyu_history" };
+  setCrumb('斗鱼直播 · 历史记录<button type="button" class="crumb-refresh hidden" id="douyu-history-clear">清空本机记录</button>');
+  $("content").scrollTop = 0;
+  showEmpty('<div class="loading">历史记录加载中…</div>');
+  try {
+    const {rooms, local_count, warning, error} = await api("/api/douyu/live/history");
+    if (state.view !== view) return;
+    if (error || !Array.isArray(rooms)) throw new Error();
+    if (!rooms.length) {
+      showEmpty(srcEmptyHtml() + "<p>" + esc(warning || "暂无斗鱼观看记录") + "</p>");
+      return;
+    }
+    if (warning) toast(warning);
+    const clear = $("douyu-history-clear");
+    clear.classList.toggle("hidden", !local_count);
+    clear.onclick = async () => {
+      if (!await showConfirm("确定清空本机的斗鱼观看历史？", "清空") || state.view !== view) return;
+      try {
+        const result = await postJSON("/api/douyu/live/history", {clear: true});
+        if (!result.ok) throw new Error();
+        if (state.view === view) showDouyuHistory();
+      } catch { toast("清空斗鱼观看历史失败"); }
+    };
+    const grid = document.createElement("div");
+    grid.className = "blive-grid";
+    for (const room of rooms) {
+      const label = room.watched_at ? new Date(room.watched_at * 1000).toLocaleString("zh-CN", {
+        month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
+      }) : "账号历史";
+      grid.appendChild(BiliLive.createCard(room, () => BiliLive.openRoom(room, {roomList: rooms}), label));
+    }
+    $("empty").classList.add("hidden");
+    $("list").replaceChildren(grid);
+  } catch {
+    if (state.view === view) showEmpty(srcEmptyHtml() + "<p>斗鱼历史记录加载失败</p>");
+  }
+}
+
 async function showDouyuLive(areaId) {
   setCrumb("");
   syncBiliSubmenu(false);
@@ -4447,7 +4503,6 @@ async function showBiliRecommend(mode, forceRefresh) {
   saveCurrentBiliFeedScroll();
   if (mode && BILI_MODE_LABEL[mode]) biliRecMode = mode;
   const activeMode = biliRecMode;
-  if (activeMode === "history") return showBiliHistory();
   if (activeMode === "bangumi") return showBiliBangumi();
   if (activeMode === "live") return showBiliLive();
   const label = BILI_MODE_LABEL[activeMode] || "个性推荐";
@@ -4971,12 +5026,13 @@ document.querySelectorAll(".src-pl").forEach((b) => {
     clearSrcPlActive();
     b.classList.add("active");
     syncBiliSubmenu(false);
-    if (b.dataset.source === "douyin") showDouyinFavorites();
-    else if (b.dataset.source === "douyu") {
-      state.source = "douyu";
+    if (b.dataset.source === "bilibili" || b.dataset.source === "douyu") {
+      state.source = b.dataset.source;
       setSearchEnabled(true);
-      showDouyuLive(-1);
-    }
+      $("search-input").value = "";
+      if (state.source === "bilibili") showBiliHistory();
+      else showDouyuHistory();
+    } else if (b.dataset.source === "douyin") showDouyinFavorites();
     else openSourceLists(b.dataset.source);
   });
 });
@@ -5043,6 +5099,7 @@ $("btn-login").addEventListener("click", () => {
   $("ne-logout").classList.toggle("hidden", !state.loggedIn);
   if (state.loggedIn) { $("qr-mask").innerHTML = "已登录 ✓"; }
   else refreshQR();
+  preloadNeteaseLogin();   // 后台预加载官方登录卡片, 点页签即可秒开
 });
 $("ne-logout").addEventListener("click", async () => {
   try {
@@ -5056,23 +5113,94 @@ $("ne-logout").addEventListener("click", async () => {
 $("login-close").addEventListener("click", () => {
   $("login-modal").classList.add("hidden");
   stopPoll();
+  stopQrBridge();
 });
 document.querySelectorAll(".lt").forEach((t) => {
   t.addEventListener("click", () => {
     document.querySelectorAll(".lt").forEach((x) => x.classList.remove("active"));
     t.classList.add("active");
     $("pane-qr").classList.toggle("hidden", t.dataset.tab !== "qr");
+    $("pane-phone").classList.toggle("hidden", t.dataset.tab !== "phone");
     $("pane-cookie").classList.toggle("hidden", t.dataset.tab !== "cookie");
-    if (t.dataset.tab === "qr") stopPoll(), refreshQR(); else stopPoll();
+    stopPoll();
+    // 扫码: 从后台隐藏窗口里取官方二维码, 不弹任何窗口; 手机号: 直接在本弹窗填写
+    if (t.dataset.tab === "qr") refreshQR();
   });
 });
-async function refreshQR() {
+// 桌面客户端: 从后台隐藏窗口提取官方二维码图片, 直接显示在本弹窗里
+let qrBridgeTimer = null;
+let qrAutoTimer = null;
+function stopQrBridge() {
+  if (qrBridgeTimer) { clearInterval(qrBridgeTimer); qrBridgeTimer = null; }
+  if (qrAutoTimer) { clearInterval(qrAutoTimer); qrAutoTimer = null; }
+}
+// 官方二维码有效期约 2 分钟: 登录弹窗开着且停在扫码页时, 每 60 秒换一张新码
+function startQrAutoRefresh(bridge) {
+  if (!bridge || !bridge.netease_qr_refresh) return;
+  if (qrAutoTimer) clearInterval(qrAutoTimer);
+  qrAutoTimer = setInterval(async () => {
+    if ($("login-modal").classList.contains("hidden")) { stopQrBridge(); return; }
+    if ($("pane-qr").classList.contains("hidden")) return;
+    if (state.loggedIn) return;
+    try {
+      const r = await bridge.netease_qr_refresh();
+      if (r && r.data) $("qr-img").src = r.data;
+    } catch (e) {}
+  }, 60000);
+}
+function startQrBridgePoll() {
+  const bridge = window.pywebview && window.pywebview.api;
+  if (!bridge || !bridge.netease_qr_image) return false;
+  stopQrBridge();
+  stopPoll();
+  const tick = async () => {
+    try {
+      const r = await bridge.netease_qr_image();
+      const img = $("qr-img");
+      if (r && r.data) {
+        if (img.getAttribute("src") !== r.data) img.src = r.data;
+        $("qr-mask").innerHTML = "";
+        $("qr-tip").textContent = "用网易云音乐 App 扫码";
+      } else if (!img.getAttribute("src")) {
+        $("qr-mask").innerHTML = "正在加载官方二维码…";
+      }
+      const s = await api("/api/netease/status");
+      if (s.logged_in) {
+        stopQrBridge();
+        $("qr-mask").innerHTML = "登录成功 ✓";
+        refreshLoginState();
+        setTimeout(() => $("login-modal").classList.add("hidden"), 900);
+      }
+    } catch (e) {}
+  };
+  tick();
+  qrBridgeTimer = setInterval(tick, 1200);
+  startQrAutoRefresh(bridge);
+  return true;
+}
+async function refreshQR(force) {
+  const img = $("qr-img");
+  const bridge = window.pywebview && window.pywebview.api;
+  // 点「刷新」按钮时后台还没出图: 等它出来就行, 不要清掉已有提示
+  if (force && bridge && bridge.netease_qr_refresh) {
+    $("qr-mask").innerHTML = "正在刷新二维码…";
+    $("qr-tip").textContent = "用网易云音乐 App 扫码";
+    try {
+      const r = await bridge.netease_qr_refresh();
+      if (r && r.data) img.src = r.data;
+      if (r && r.refreshed === false) $("qr-tip").textContent = "二维码未能刷新，请稍后重试";
+    } catch (e) {}
+    $("qr-mask").innerHTML = "";
+    startQrBridgePoll();
+    return;
+  }
   $("qr-mask").innerHTML = "";
   $("qr-tip").textContent = "用网易云音乐 App 扫码";
+  if (startQrBridgePoll()) return;   // 桌面端走后台取图, 不弹窗
   $("qr-img").src = withTok("/api/netease/qr?ts=" + Date.now());
   startPoll();
 }
-$("qr-refresh").addEventListener("click", refreshQR);
+$("qr-refresh").addEventListener("click", () => refreshQR(true));
 let pollTimer = null;
 function startPoll() {
   stopPoll();
@@ -5103,22 +5231,24 @@ function startPoll() {
 }
 function stopPoll() { clearInterval(pollTimer); pollTimer = null; }
 
-// 在应用内打开网易云官方登录页：官方页面自带风控/验证码处理，绕开 8821
-$("qr-native").addEventListener("click", async () => {
-  const msg = $("qr-native-msg");
+// 在应用内显示网易云官方登录卡片: 窗口已在后台预加载, 点开即用
+async function openNeteaseInApp(msg, mode) {
   const bridge = window.pywebview && window.pywebview.api;
   if (!bridge || !bridge.netease_login) {
     msg.textContent = "当前是浏览器模式，请在桌面客户端内使用";
     return;
   }
-  msg.textContent = "已打开登录窗口，登录完成后会自动写入…";
+  msg.textContent = "正在打开官方登录…";
   stopPoll();
   try {
-    const r = await bridge.netease_login();
+    const r = await bridge.netease_login(mode);
     if (r && r.started === false) {
       msg.textContent = r.message || "登录窗口已经打开了";
       return;
     }
+    msg.textContent = (r && r.shown)
+      ? "登录窗口已打开"
+      : "官方登录卡片就绪后会自动弹出…";
   } catch (e) {
     msg.textContent = "打开登录窗口失败：" + e;
     return;
@@ -5135,6 +5265,229 @@ $("qr-native").addEventListener("click", async () => {
     } catch (e) {}
   }, 1500);
   setTimeout(() => clearInterval(timer), 300000);
+}
+function preloadNeteaseLogin() {
+  const bridge = window.pywebview && window.pywebview.api;
+  if (bridge && bridge.netease_preload) {
+    try { bridge.netease_preload(); } catch (e) {}
+  }
+}
+$("qr-native").addEventListener("click", () => openNeteaseInApp($("qr-native-msg"), "qr"));
+$("ne-official").addEventListener("click", () => openNeteaseInApp($("ne-official-msg"), "phone"));
+// 手机号 + 短信验证码登录
+let neCodeTimer = null;
+function startNeCountdown(seconds) {
+  const btn = $("ne-send-code");
+  let left = seconds;
+  clearInterval(neCodeTimer);
+  btn.disabled = true;
+  btn.textContent = left + "s 后重发";
+  neCodeTimer = setInterval(() => {
+    left -= 1;
+    if (left <= 0) {
+      clearInterval(neCodeTimer);
+      neCodeTimer = null;
+      btn.disabled = false;
+      btn.textContent = "获取验证码";
+    } else {
+      btn.textContent = left + "s 后重发";
+    }
+  }, 1000);
+}
+// 桌面客户端: 由后台隐藏的官方登录组件代发验证码/登录, 不显示任何窗口
+function neBridgeApi() {
+  const b = window.pywebview && window.pywebview.api;
+  return (b && b.netease_sms_send) ? b : null;
+}
+// 官方组件冷启动要 15~20 秒, 这里按时间预算等待(而不是固定次数), 并说明当前阶段
+const NE_BRIDGE_WAIT_MS = 75000;
+async function neBridgeWait(fn, msg, pendingText) {
+  const deadline = Date.now() + NE_BRIDGE_WAIT_MS;
+  while (Date.now() < deadline) {
+    let r = null;
+    try { r = await fn(); } catch (e) { r = null; }
+    if (r && (r.ok || r.error || r.captcha)) return r;
+    if (msg) {
+      const loading = !r || r.stage === "window" || r.stage === "page";
+      msg.textContent = loading ? "正在加载官方登录组件，请稍候…" : pendingText;
+    }
+    await new Promise((res) => setTimeout(res, 700));
+  }
+  return { error: "官方登录组件加载超时，请稍后重试" };
+}
+function neBridgeSend(phone, msg) {
+  const b = neBridgeApi();
+  return neBridgeWait(() => b.netease_sms_send(phone), msg, "发送中…");
+}
+function neBridgeLogin(phone, code, msg) {
+  const b = neBridgeApi();
+  return neBridgeWait(() => b.netease_sms_login(phone, code), msg, "登录中…");
+}
+// ---------------- 官方安全验证(滑块/点选)内嵌 ----------------
+// 后台把官方登录窗口挪到屏幕外渲染, 这里定时取它的画面显示; 用户在图上拖动时
+// 把指针坐标换算回页面 CSS 像素, 原样转发给官方页面, 验证通过后自动继续。
+let neCapTimer = null;
+let neCapSize = { w: 620, h: 540 };
+let neCapResume = "";
+let neCapSeen = false;
+let neCapPressing = false;
+function stopNeCaptcha() {
+  if (neCapTimer) { clearInterval(neCapTimer); neCapTimer = null; }
+}
+function neCapPagePoint(ev) {
+  const img = $("ne-captcha-img");
+  const r = img.getBoundingClientRect();
+  if (!r.width || !r.height) return null;
+  return {
+    x: (ev.clientX - r.left) / r.width * neCapSize.w,
+    y: (ev.clientY - r.top) / r.height * neCapSize.h,
+  };
+}
+function neCapForward(kind, ev) {
+  const bridge = window.pywebview && window.pywebview.api;
+  if (!bridge || !bridge.netease_captcha_input) return;
+  const p = neCapPagePoint(ev);
+  if (!p) return;
+  try { bridge.netease_captcha_input(kind, p.x, p.y); } catch (e) {}
+}
+async function neCapTick() {
+  const bridge = window.pywebview && window.pywebview.api;
+  if (!bridge || !bridge.netease_captcha_frame) return;
+  let r = null;
+  try { r = await bridge.netease_captcha_frame(); } catch (e) { return; }
+  if (!r || !r.ready) return;
+  neCapSize = { w: r.w || 620, h: r.h || 540 };
+  if (r.data) {
+    const img = $("ne-captcha-img");
+    const old = img.getAttribute("src") || "";
+    if (old !== r.data) img.src = r.data;
+  }
+  if (r.captcha) { neCapSeen = true; return; }
+  // 只有先看到过验证框、之后它消失, 才算验证通过(避免刚开始误判)
+  if (!neCapSeen) return;
+  neCapSeen = false;
+  stopNeCaptcha();
+  $("ne-captcha").classList.add("hidden");
+  if (r.error) { $("ne-phone-msg").textContent = r.error; return; }
+  if (neCapResume === "login") {
+    $("ne-phone-msg").textContent = "验证通过，正在确认登录结果…";
+    if (await neWaitLoggedIn(20)) {
+      $("ne-phone-msg").textContent = "登录成功 ✓";
+      refreshLoginState();
+      setTimeout(() => $("login-modal").classList.add("hidden"), 800);
+    } else {
+      $("ne-phone-msg").textContent = "登录未完成，请重试";
+    }
+  } else {
+    $("ne-phone-msg").textContent = "验证通过，验证码已发送，请查收短信";
+    startNeCountdown(60);
+  }
+}
+function openNeCaptcha(resume) {
+  neCapResume = resume || "";
+  neCapSeen = false;
+  $("ne-captcha").classList.remove("hidden");
+  $("ne-phone-msg").textContent = "官方要求安全验证，请在下方完成";
+  stopNeCaptcha();
+  neCapTick();
+  neCapTimer = setInterval(neCapTick, 900);
+}
+(function bindNeCaptcha() {
+  const img = $("ne-captcha-img");
+  if (!img) return;
+  img.addEventListener("pointerdown", (ev) => {
+    ev.preventDefault();
+    neCapPressing = true;
+    try { img.setPointerCapture(ev.pointerId); } catch (e) {}
+    neCapForward("down", ev);
+  });
+  img.addEventListener("pointermove", (ev) => {
+    if (!neCapPressing) return;
+    ev.preventDefault();
+    neCapForward("move", ev);
+  });
+  const up = (ev) => {
+    if (!neCapPressing) return;
+    neCapPressing = false;
+    neCapForward("up", ev);
+  };
+  img.addEventListener("pointerup", up);
+  img.addEventListener("pointercancel", up);
+  $("ne-captcha-close").addEventListener("click", () => {
+    stopNeCaptcha();
+    $("ne-captcha").classList.add("hidden");
+    $("ne-phone-msg").textContent = "";
+  });
+})();
+function neWaitLoggedIn(seconds) {
+  return new Promise(async (resolve) => {
+    for (let i = 0; i < seconds * 2; i++) {
+      await new Promise((res) => setTimeout(res, 500));
+      try {
+        const s = await api("/api/netease/status");
+        if (s.logged_in) { resolve(true); return; }
+      } catch (e) {}
+    }
+    resolve(false);
+  });
+}
+$("ne-send-code").addEventListener("click", async () => {
+  const phone = ($("ne-phone").value || "").trim();
+  const msg = $("ne-phone-msg");
+  if (!/^1\d{10}$/.test(phone)) { msg.textContent = "请输入 11 位手机号"; return; }
+  msg.textContent = "发送中…";
+  try {
+    if (neBridgeApi()) {
+      const r = await neBridgeSend(phone, msg);
+      if (r.ok) { msg.textContent = "验证码已发送，请查收短信"; startNeCountdown(60); }
+      else if (r.captcha) { openNeCaptcha("send"); }
+      else { msg.textContent = r.error || "发送失败，请稍后重试"; }
+      return;
+    }
+    const r = await fetch("/api/netease/sms/send", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone }),
+    });
+    const j = await r.json();
+    if (j.ok) { msg.textContent = "验证码已发送，请查收短信"; startNeCountdown(60); }
+    else { msg.textContent = j.error || "发送失败，请稍后重试"; }
+  } catch (e) { msg.textContent = "请求失败: " + e; }
+});
+$("ne-phone-login").addEventListener("click", async () => {
+  const phone = ($("ne-phone").value || "").trim();
+  const code = ($("ne-code").value || "").trim();
+  const msg = $("ne-phone-msg");
+  if (!/^1\d{10}$/.test(phone)) { msg.textContent = "请输入 11 位手机号"; return; }
+  if (!/^\d{4,6}$/.test(code)) { msg.textContent = "请输入短信验证码"; return; }
+  msg.textContent = "登录中…";
+  try {
+    if (neBridgeApi()) {
+      const r = await neBridgeLogin(phone, code, msg);
+      if (r.captcha) { openNeCaptcha("login"); return; }
+      if (!r.ok) { msg.textContent = r.error || "登录失败，请检查验证码"; return; }
+      msg.textContent = "登录中，正在确认登录结果…";
+      if (await neWaitLoggedIn(20)) {
+        msg.textContent = "登录成功 ✓";
+        refreshLoginState();
+        setTimeout(() => $("login-modal").classList.add("hidden"), 800);
+      } else {
+        msg.textContent = "登录未完成，请检查验证码后重试";
+      }
+      return;
+    }
+    const r = await fetch("/api/netease/sms/login", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone, captcha: code }),
+    });
+    const j = await r.json();
+    if (j.ok || j.logged_in) {
+      msg.textContent = "登录成功 ✓";
+      refreshLoginState();
+      setTimeout(() => $("login-modal").classList.add("hidden"), 800);
+    } else {
+      msg.textContent = j.error || "登录失败，请检查验证码";
+    }
+  } catch (e) { msg.textContent = "请求失败: " + e; }
 });
 $("cookie-save").addEventListener("click", async () => {
   const raw = $("cookie-input").value.trim();
@@ -6275,7 +6628,7 @@ function mediaUpdateMetadata(s) {
   if (!s) return;
   mediaInfo.title = s.title || "未知歌曲";
   mediaInfo.artist = s.artist || "—";
-  mediaInfo.album = s.album || SRC_NAME[s.source] || s.source || "MusicHub";
+  mediaInfo.album = s.album || SRC_NAME[s.source] || s.source || "Galaxveil";
   mediaInfo.artwork = mediaArtwork(s).map((a) => a.src)[0] || "";
   mediaPush(true);
   if (!mediaSession || !window.MediaMetadata) return;
@@ -6318,7 +6671,7 @@ function mediaUpdatePosition() {
 function mediaReset() {
   mediaInfo.title = "未在播放";
   mediaInfo.artist = "—";
-  mediaInfo.album = "MusicHub";
+  mediaInfo.album = "Galaxveil";
   mediaInfo.artwork = "";
   mediaState = "stopped";
   MediaPosition.duration = 0;
@@ -6391,7 +6744,7 @@ function mediaSetLive(info, playing) {
   const artUrl = info.artwork ? new URL(info.artwork, location.href).href : "";
   mediaInfo.title = info.title || "直播间";
   mediaInfo.artist = info.artist || "—";
-  mediaInfo.album = info.album || "MusicHub 直播";
+  mediaInfo.album = info.album || "Galaxveil 直播";
   mediaInfo.artwork = artUrl;
   mediaState = playing ? "playing" : "paused";
   MediaPosition.duration = 0;
@@ -8143,6 +8496,7 @@ function playFromDeskUpSpace(idx) {
   const target = deskUpSpace.songs[i];
   const list = deskUpSpace.songs.slice();
   closeUpSpace();
+  if (window.WatchRoom?.beforePlay(target, list, true)) return;
   playFeed(target, list, true);
   if (!lyricOpen) openLyric();
 }
@@ -8503,6 +8857,9 @@ async function boot() {
   renderQueue();
   loadVersion();
   refreshLoginState();
+  // 未登录时后台预加载网易云官方登录卡片, 打开弹窗时即可秒开
+  // 扫码卡片是默认页签, 越早开始加载越好(首屏内容加载完即启动)
+  setTimeout(() => { if (!state.loggedIn) preloadNeteaseLogin(); }, 600);
   showMusicHome(state.source);
   try {
     const q = await api("/api/queue");

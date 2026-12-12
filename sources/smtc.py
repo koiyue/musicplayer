@@ -156,7 +156,7 @@ def _set_app_icon(display):
 
 
 def _app_icon_png():
-    return os.path.join(os.environ.get("LOCALAPPDATA", ""), "MusicHub", "app.png")
+    return os.path.join(os.environ.get("LOCALAPPDATA", ""), "Galaxveil", "app.png")
 
 
 def _apply_controls(controls, display, info, state, position):
@@ -177,9 +177,9 @@ def _apply_controls(controls, display, info, state, position):
         props = display.MusicProperties
         props.Title = str(info.get("title") or "未在播放")[:128]
         props.Artist = str(info.get("artist") or "—")[:128]
-        props.AlbumTitle = str(info.get("album") or "MusicHub")[:128]
+        props.AlbumTitle = str(info.get("album") or "Galaxveil")[:128]
         try:
-            props.AlbumArtist = "MusicHub"
+            props.AlbumArtist = "Galaxveil"
         except Exception:
             pass
         # 有封面用封面, 没有才退回应用图标; 两者都只在元数据变化时设置
@@ -276,7 +276,7 @@ def _set_window_app_id(hwnd):
     vals = {
         2: '"%s" "%s"' % (sys.executable.replace("python.exe", "pythonw.exe"), main_py),
         3: (ico + ",0") if os.path.exists(ico) else "",
-        4: "MusicHub",
+        4: "Galaxveil",
         5: AUMID,
     }
     keep = []
@@ -491,7 +491,7 @@ def _write_shortcut(lnk, use_load):
     set_path(link, pythonw)
     set_args(link, '"%s"' % main_py)
     set_workdir(link, base)
-    set_desc(link, "MusicHub")
+    set_desc(link, "Galaxveil")
     if os.path.exists(ico):
         set_icon(link, ico, 0)
     store = ctypes.c_void_p()
@@ -504,7 +504,7 @@ def _write_shortcut(lnk, use_load):
     vals = {
         2: '"%s" "%s"' % (pythonw, main_py),
         3: (ico + ",0") if os.path.exists(ico) else "",
-        4: "MusicHub",
+        4: "Galaxveil",
         5: AUMID,
     }
     keep = []
@@ -589,7 +589,7 @@ def _register_activator(winreg):
          "CustomActivator", ACTIVATOR_CLSID)
     # 2) CLSID 描述 + LocalServer32 (COM 本地服务器)
     setv(r"Software\Classes\CLSID\%s" % clsid,
-         "", "MusicHub Media Activator")
+         "", "Galaxveil Media Activator")
     setv(r"Software\Classes\CLSID\%s\LocalServer32" % clsid,
          "", local_server)
     # 3) AppID DllSurrogate 为空(允许非 DLL 本地服务器) — 对 LocalServer32 非必需, 但兼容激活查询
@@ -599,7 +599,7 @@ def _register_activator(winreg):
     #    只认 AppsFolder 里以可执行文件路径为 AppID 的桌面应用)
     if os.path.exists(activator):
         setv(r"Software\Classes\AppUserModelId\%s" % activator,
-             "DisplayName", "MusicHub", winreg.REG_EXPAND_SZ)
+             "DisplayName", "Galaxveil", winreg.REG_EXPAND_SZ)
         setv(r"Software\Classes\AppUserModelId\%s" % activator,
              "IconUri", os.path.join(base, "assets", "app.ico") + ",0",
              winreg.REG_EXPAND_SZ)
@@ -615,7 +615,7 @@ def register_app_identity():
         import winreg
         base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         ico = os.path.join(base, "assets", "app.ico")
-        icon_dir = os.path.join(os.environ.get("LOCALAPPDATA", base), "MusicHub")
+        icon_dir = os.path.join(os.environ.get("LOCALAPPDATA", base), "Galaxveil")
         os.makedirs(icon_dir, exist_ok=True)
         png = os.path.join(icon_dir, "app.png")
         if os.path.exists(ico) and (not os.path.exists(png) or
@@ -626,7 +626,7 @@ def register_app_identity():
         key_path = r"Software\Classes\AppUserModelId\%s" % AUMID
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_path, 0,
                                 winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_EXPAND_SZ, "MusicHub")
+            winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_EXPAND_SZ, "Galaxveil")
             winreg.SetValueEx(key, "IconUri", 0, winreg.REG_EXPAND_SZ, png)
             winreg.SetValueEx(key, "IconBackgroundColor", 0, winreg.REG_SZ, "#12121A")
         _register_activator(winreg)

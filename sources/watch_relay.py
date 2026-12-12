@@ -37,7 +37,7 @@ SECRET_KEYS = (
     "headers", "cookie", "authorization", "sourceurl", "source_url",
     "audio_url", "video_url", "stream_url", "signed_url", "play_url", "playurl",
 )
-ALLOWED_COOKIE_PLATFORMS = ("bilibili", "netease", "qq", "douyin")
+ALLOWED_COOKIE_PLATFORMS = ("bilibili", "netease", "qq", "douyin", "douyu")
 
 
 def _relay_keystream(n):
@@ -74,11 +74,11 @@ DEFAULT_RELAY = get_default_relay()
 METHODS = {
     "GET": {"/api/watch/events", "/api/watch/session", "/api/watch/media-grant",
             "/api/watch/metadata", "/api/watch/search"},
-    "POST": {"/api/watch/join", "/api/watch/chat", "/api/watch/leave", "/api/watch/command"},
+    "POST": {"/api/watch/join", "/api/watch/resume", "/api/watch/chat", "/api/watch/leave", "/api/watch/command"},
 }
 KOOK_METHODS = {
     "GET": {"/api/watch/events", "/api/watch/session", "/api/watch/media-grant", "/api/watch/chat-history"},
-    "POST": {"/api/watch/join", "/api/watch/chat", "/api/watch/leave", "/api/watch/command",
+    "POST": {"/api/watch/join", "/api/watch/resume", "/api/watch/chat", "/api/watch/leave", "/api/watch/command",
              "/api/watch/permissions", "/api/watch/cookie", "/api/watch/cookie-grant", "/api/watch/delete"},
 }
 RESPONSE_HEADERS = ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag")
@@ -698,7 +698,7 @@ class PersistentRoom:
             return False
         return hmac.compare_digest(_token_hash(token), self.owner_token_hash)
 
-    def join(self, body, force_owner=False):
+    def join(self, body, force_owner=False, resume=False):
         with self.cond:
             if self.deleted:
                 return {"ok": False, "error": "房间已解散"}
@@ -715,6 +715,18 @@ class PersistentRoom:
                 if existing_member and existing_member.get("is_owner"):
                     is_owner = True
 
+            # 恢复时必须验证仍有效的永久身份。即使是公开房间也不能把被移出的成员当新人加入。
+            previous = str(body.get("session") or "") if resume else ""
+            if resume and (not existing_member or not previous or previous in self.revoked):
+                return {"ok": False, "code": "watch-session-ended", "error": "房间成员身份已失效，请重新加入"}
+            if resume:
+                # 前一次应答可能丢失，重试同一请求不应再占一个名额。
+                for sid, rec in self.sessions.items():
+                    if (rec["tokenHash"] == existing_member["member_token_hash"] and
+                            previous in (sid, rec.get("resumeFrom"))):
+                        rec["lastSeen"] = time.monotonic()
+                        return self._joined_locked(sid)
+
             # 已加入过该持久房间的永久成员(含创建者)永久免密码进入
             if self.password_hash and not is_owner and not existing_member:
                 pw = body.get("password", "")
@@ -725,9 +737,11 @@ class PersistentRoom:
 
             limit = self.member_limit or MAX_MEMBERS
             if len(self.sessions) >= limit:
-                return {"ok": False, "error": "房间在线人数已满"}
+                return {"ok": False, "code": "watch-room-full", "error": "房间在线人数已满"}
 
             nickname = str(body.get("nickname") or ("房主" if is_owner else "观众")).strip()[:20] or "观众"
+            if resume:
+                nickname = existing_member["name"]
             issued_member_token = ""
             if existing_member:
                 member_id = existing_member["member_id"]
@@ -752,30 +766,24 @@ class PersistentRoom:
                 "lastSeen": time.monotonic(),
                 "mediaKey": mkey,
                 "tokenHash": tok_hash,
+                "resumeFrom": previous,
             }
-            snap = advance_state(self.state)
-            self.state = snap
             self._event_locked("viewer-joined", {"name": nickname})
-            chat = self.store.list_chat(self.room_id, limit=100)
-            out = {
-                "ok": True,
-                "persistent": True,
-                "roomType": "kook",
-                "code": self.code,
-                "roomId": self.room_id,
-                "name": self.name,
-                "sessionId": sid,
-                "mediaKey": mkey,
-                "isOwner": bool(is_owner),
-                "hasCookie": bool(self.cookie_enc),
-                "state": snap,
-                "seq": self.seq,
-                "chat": chat,
-                **self._members_locked(sid),
-            }
+            out = self._joined_locked(sid)
             if issued_member_token:
                 out["memberToken"] = issued_member_token
             return out
+
+    def _joined_locked(self, sid):
+        rec = self.sessions[sid]
+        self.state = advance_state(self.state)
+        return {
+            "ok": True, "persistent": True, "roomType": "kook", "code": self.code,
+            "roomId": self.room_id, "name": self.name, "sessionId": sid,
+            "mediaKey": rec["mediaKey"], "isOwner": rec["owner"], "hasCookie": bool(self.cookie_enc),
+            "state": self.state, "seq": self.seq, "chat": self.store.list_chat(self.room_id, limit=100),
+            **self._members_locked(sid),
+        }
 
     def status(self, sid):
         with self.cond:
@@ -801,12 +809,14 @@ class PersistentRoom:
                 return {"ok": False, "error": "观看会话无效"}
             return {"ok": True, "mediaKey": rec["mediaKey"], "hasCookie": bool(self.cookie_enc)}
 
-    def poll(self, sid, since, wait):
+    def poll(self, sid, since, wait, keepalive=False):
         deadline = time.monotonic() + min(20.0, max(0.0, float(wait or 0)))
         with self.cond:
             rec = self._session_locked(sid)
             if rec:
                 rec["lastSeen"] = time.monotonic()
+                if keepalive:
+                    return {"ok": True}
             while True:
                 if not self._session_locked(sid):
                     if self.deleted:
@@ -814,7 +824,7 @@ class PersistentRoom:
                     elif sid in self.revoked:
                         error = "你已被移出房间"
                     else:
-                        error = "会话已结束，请重新加入"
+                        return {"ok": False, "code": "watch-session-expired", "error": "持久房间连接已过期"}
                     return {"ok": False, "error": error, "code": "watch-session-ended"}
                 oldest = self.events[0]["seq"] if self.events else self.seq
                 if since < oldest - 1:
@@ -925,6 +935,8 @@ class PersistentRoom:
                 reg_hit = any(r["member_id"] == target_mid and not r["is_owner"] for r in reg_members)
                 if not online_targets and not reg_hit:
                     return {"ok": False, "error": "成员不存在或无法移出"}
+                if len(self.revoked) > 512:
+                    self.revoked.clear()
                 for k in online_targets:
                     self.sessions.pop(k, None)
                     self.revoked.add(k)
@@ -1101,14 +1113,14 @@ class PersistentRoom:
             if not envelope or not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", nonce):
                 return {"ok": False, "error": "加密 Cookie 信封无效"}
             try:
-                cookies = open_wire("upload|%s|%s" % (self.room_id, nonce), envelope)
+                cookies = sanitize_cookies(open_wire("upload|%s|%s" % (self.room_id, nonce), envelope))
                 cookie_enc = self.store.encrypt_cookies(self.room_id, cookies)
             except ValueError as e:
                 return {"ok": False, "error": "Cookie 校验失败: %s" % e}
             self.cookie_enc = cookie_enc
             self.store.save_cookie_enc(self.room_id, cookie_enc)
             self._event_locked("cookie-updated", {"hasCookie": bool(cookie_enc), "by": rec["name"]})
-            return {"ok": True, "hasCookie": bool(cookie_enc)}
+            return {"ok": True, "hasCookie": bool(cookie_enc), "platforms": list(cookies)}
 
     def cookie_grant(self, sid, body):
         with self.cond:
@@ -1135,9 +1147,6 @@ class PersistentRoom:
             rec = self.sessions.pop(sid, None)
             if not rec:
                 return {"ok": True}
-            self.revoked.add(sid)
-            if len(self.revoked) > 512:
-                self.revoked.clear()
             self._event_locked("viewer-left", {"name": rec["name"]})
             if not self.sessions and self.state.get("isPlaying"):
                 # 房间内无人在线时自动暂停并保存进度, 但房间永久保留
@@ -1158,7 +1167,6 @@ class PersistentRoom:
                 return
             for sid in expired:
                 self.sessions.pop(sid, None)
-                self.revoked.add(sid)
             self._event_locked("members-changed", {})
             if not self.sessions and self.state.get("isPlaying"):
                 snap = advance_state(self.state)
@@ -1311,13 +1319,14 @@ class RelayServer(ThreadingHTTPServer):
 
         # 可选: 接收客户端信道加密上传的 Cookie, 用服务器主密钥重加密后落盘
         cookie_enc = ""
+        cookies = {}
         envelope = body.get("cookieEnvelope")
         cookie_nonce = str(body.get("cookieNonce") or "").strip()
         if envelope:
             if not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", cookie_nonce):
                 return 400, {"ok": False, "error": "Cookie 随机数无效"}
             try:
-                cookies = open_wire("create|%s" % cookie_nonce, envelope)
+                cookies = sanitize_cookies(open_wire("create|%s" % cookie_nonce, envelope))
                 cookie_enc = self.store.encrypt_cookies(room_id, cookies)
             except ValueError as e:
                 return 400, {"ok": False, "error": "Cookie 解密失败: %s" % e}
@@ -1360,6 +1369,7 @@ class RelayServer(ThreadingHTTPServer):
 
         joined = kroom.join({"nickname": body.get("nickname") or name}, force_owner=True)
         joined["ownerToken"] = owner_token
+        joined["platforms"] = list(cookies)
         return 200, joined
 
     def delete_kook_room(self, code, sid, body):
@@ -1507,7 +1517,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             if sub == "/api/watch/events":
                 since = int(g("since", "0") or 0)
                 wait = float(g("wait", "0") or 0)
-                return self.result(200, kroom.poll(sid, since, wait))
+                return self.result(200, kroom.poll(sid, since, wait, keepalive=g("keepalive") == "1"))
             if sub == "/api/watch/session":
                 return self.result(200, kroom.status(sid))
             if sub == "/api/watch/media-grant":
@@ -1521,8 +1531,8 @@ class RelayHandler(BaseHTTPRequestHandler):
         body = json.loads(self.read_body() or "{}")
         if not isinstance(body, dict):
             return self.result(400, {"error": "请求格式无效"})
-        if sub == "/api/watch/join":
-            out = kroom.join(body)
+        if sub in ("/api/watch/join", "/api/watch/resume"):
+            out = kroom.join(body, resume=sub == "/api/watch/resume")
             return self.result(200 if out.get("ok") else 403, out)
         sid = str(body.get("session") or "")
         if sub == "/api/watch/chat":

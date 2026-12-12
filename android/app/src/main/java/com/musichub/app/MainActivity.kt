@@ -1,4 +1,4 @@
-package com.musichub.app
+﻿﻿package com.musichub.app
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -48,8 +48,13 @@ import android.widget.TextView
 import android.widget.Toast
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
+import org.json.JSONObject
+import java.net.HttpURLConnection
 import java.net.Inet4Address
+import java.net.URL
+import java.util.Timer
 import kotlin.concurrent.thread
+import kotlin.concurrent.timer
 
 /**
  * MusicHub Android 外壳: 在本地启动 Python 后端(127.0.0.1), 再用 WebView 加载前端页面.
@@ -80,6 +85,10 @@ class MainActivity : Activity() {
     private var mediaTrack: MediaTrack? = null
     private var mediaPlaying = false
     private var watchRoomActive = false
+    private var backendPort = 0
+    private var appStopped = false
+    private var watchPollPath = ""
+    private var watchHeartbeat: Timer? = null
     private var notifyAsked = false
 
     // 网页登录浮层(账号密码), 复用系统 WebView 的 CookieManager
@@ -170,9 +179,11 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
-        fun setWatchRoomActive(active: Boolean) {
+        fun setWatchRoomActive(active: Boolean, pollPath: String?) {
             runOnUiThread {
                 watchRoomActive = active
+                watchPollPath = if (active) pollPath.orEmpty() else ""
+                updateWatchHeartbeat()
                 MediaPlaybackService.setWatchRoomActive(this@MainActivity, active, mediaSession?.sessionToken)
             }
         }
@@ -451,6 +462,7 @@ class MainActivity : Activity() {
                     ""
                 }
                 runOnUiThread {
+                    backendPort = port
                     webView.loadUrl(baseUrl + "?v=" + Uri.encode(version))
                 }
             } catch (e: Throwable) {
@@ -564,6 +576,9 @@ class MainActivity : Activity() {
 
         wv.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String?) {
+                // 只显示官方登录窗口, 不显示整站页面
+                if (loginSource == "netease") hideNeteasePageChrome(view)
+                else if (loginSource == "qq") hideQqPageChrome(view)
                 maybeSaveWebLogin()
             }
         }
@@ -637,6 +652,149 @@ class MainActivity : Activity() {
         return true
     }
 
+    /** 网易云首页自动打开官方手机号登录表单, 并只保留登录卡片(隐藏整站内容). */
+    private fun hideNeteasePageChrome(view: WebView) {
+        val js = """
+            (function () {
+              if (window.__MH_NE_DRIVE__) return;
+              window.__MH_NE_DRIVE__ = true;
+              var step = 0, tries = 0, at = 0, startedAt = Date.now();
+              try {
+                if (document.body && !document.getElementById('__mh_ne_cover__')) {
+                  var cv = document.createElement('div');
+                  cv.id = '__mh_ne_cover__';
+                  cv.textContent = '正在打开官方手机号登录…';
+                  cv.style.cssText = 'position:fixed;inset:0;background:#fff;color:#8a8a8a;'
+                    + 'display:flex;align-items:center;justify-content:center;'
+                    + 'font:14px/1.6 sans-serif;z-index:2147483647';
+                  document.body.appendChild(cv);
+                }
+              } catch (e) {}
+              function clickText(txt) {
+                var els = document.querySelectorAll('a,span,div,button,p,li');
+                for (var i = 0; i < els.length; i++) {
+                  if (((els[i].textContent) || '').trim() === txt && els[i].children.length === 0) {
+                    els[i].click();
+                    return true;
+                  }
+                }
+                return false;
+              }
+              function consent() {
+                var scope = document.querySelector('[class*=mrc-modal-container]') || document;
+                var cb = scope.querySelector('input[type=checkbox]');
+                if (!cb) return false;
+                if (!cb.checked) cb.click();
+                return true;
+              }
+              // 只保留目标节点这一条祖先链, 其它顶层节点全部隐藏
+              function cropTo(node) {
+                if (!node) return false;
+                var keep = [], el = node;
+                while (el) { keep.push(el); el = el.parentElement; }
+                var kids = document.body.children;
+                for (var j = 0; j < kids.length; j++) {
+                  if (keep.indexOf(kids[j]) === -1) kids[j].style.display = 'none';
+                }
+                if (!document.getElementById('__mh_ne_style__')) {
+                  var st = document.createElement('style');
+                  st.id = '__mh_ne_style__';
+                  st.textContent = 'html,body{background:#fff!important;overflow:hidden!important;height:100vh!important}';
+                  (document.head || document.documentElement).appendChild(st);
+                }
+                var cover = document.getElementById('__mh_ne_cover__');
+                if (cover) cover.remove();
+                return true;
+              }
+              function crop() {
+                try {
+                  var box = document.getElementById('captcha-login-box');
+                  var urs = document.querySelector('iframe[id^=x-URS-iframe]');
+                  if (box && urs) { cropTo(box); return; }
+                  // 兜底: 表单迟迟不出现时, 至少只显示官方登录卡片, 不显示整站
+                  if (Date.now() - startedAt > 15000) {
+                    var modal = document.querySelector('[class*=mrc-modal-container]');
+                    if (modal) { cropTo(modal); return; }
+                  }
+                  var t = Date.now();
+                  if (step === 0) {
+                    if (clickText('登录')) { step = 1; at = t; }
+                  } else if (step === 1 && t - at > 600) {
+                    if (clickText('选择其他登录模式')) { step = 2; at = t; }
+                  } else if (step === 2 && t - at > 500) {
+                    if (consent()) { step = 3; at = t; }
+                  } else if (step === 3 && t - at > 500) {
+                    if (clickText('手机号登录/注册') || clickText('手机号登录')) {
+                      step = 4; at = t; tries = 0;
+                    }
+                  } else if (step === 4) {
+                    if (!box && t - at > 12000) {
+                      tries++;
+                      at = t;
+                      if (tries > 4) { step = 0; tries = 0; }
+                      else { clickText('手机号登录/注册') || clickText('手机号登录'); }
+                    }
+                  }
+                } catch (e) {}
+              }
+              setInterval(crop, 400);
+            })()
+        """.trimIndent()
+        view.evaluateJavascript(js, null)
+    }
+
+    /** QQ音乐桌面版: 自动点开登录弹窗, 并只保留这个弹窗(隐藏整站内容). */
+    private fun hideQqPageChrome(view: WebView) {
+        val js = """
+            (function () {
+              if (window.__MH_QQ_CROP__) return;
+              window.__MH_QQ_CROP__ = true;
+              var at = 0;
+              function clickText(txt) {
+                var els = document.querySelectorAll('a,span,div,button,p,li');
+                for (var i = 0; i < els.length; i++) {
+                  if (((els[i].textContent) || '').trim() === txt && els[i].children.length === 0) {
+                    els[i].click();
+                    return true;
+                  }
+                }
+                return false;
+              }
+              function cropTo(node) {
+                if (!node) return false;
+                var keep = [], el = node;
+                while (el) { keep.push(el); el = el.parentElement; }
+                var kids = document.body.children;
+                for (var j = 0; j < kids.length; j++) {
+                  if (keep.indexOf(kids[j]) === -1) kids[j].style.display = 'none';
+                }
+                if (!document.getElementById('__mh_qq_style__')) {
+                  var st = document.createElement('style');
+                  st.id = '__mh_qq_style__';
+                  st.textContent = 'html,body{background:#fff!important;overflow:hidden!important;height:100vh!important}';
+                  (document.head || document.documentElement).appendChild(st);
+                }
+                return true;
+              }
+              function crop() {
+                try {
+                  var box = document.querySelector('.yqq-dialog .login-box') ||
+                            document.querySelector('.login-box') ||
+                            document.querySelector('.yqq-dialog');
+                  if (!box) {
+                    var t = Date.now();
+                    if (t - at > 800) { at = t; clickText('登录'); }
+                    return;
+                  }
+                  cropTo(box);
+                } catch (e) {}
+              }
+              setInterval(crop, 400);
+            })()
+        """.trimIndent()
+        view.evaluateJavascript(js, null)
+    }
+
     private fun collectCookies(): String {
         val cfg = WEB_LOGIN[loginSource] ?: return ""
         val cm = CookieManager.getInstance()
@@ -658,8 +816,8 @@ class MainActivity : Activity() {
         return when (loginSource) {
             "netease" -> has("MUSIC_U")
             "bilibili" -> has("SESSDATA") && has("bili_jct")
-            "qq" -> has("uin") && listOf("qqmusic_key", "qm_keyst", "music_key",
-                "skey", "qm36").any { has(it) }
+            "qq" -> (has("uin") || has("p_uin") || has("luin") || has("wxuin")) &&
+                listOf("qqmusic_key", "qm_keyst", "music_key", "skey", "qm36").any { has(it) }
             "douyin" -> has("sessionid") || has("sid_tt")
             "douyu" -> has("acf_uid") && (has("acf_auth") || has("acf_ltkid") || has("acf_stk"))
             else -> false
@@ -716,8 +874,41 @@ class MainActivity : Activity() {
         mediaSession = s
     }
 
+    // WebView 在后台可能冻结 JS 定时器。只访问本机事件代理，沿用其鉴权和房间地址校验。
+    private fun updateWatchHeartbeat() {
+        watchHeartbeat?.cancel()
+        watchHeartbeat = null
+        val host = watchPollPath.startsWith("/api/watch/events?")
+        if (!appStopped || isDestroyed || backendPort == 0 ||
+            (!host && !watchPollPath.startsWith("/api/watch/peer/events?"))) return
+        val url = URL("http://127.0.0.1:$backendPort$watchPollPath")
+        // 房主 20 秒未同步就会被标为重连中，成员 60 秒无轮询才离线。
+        val interval = if (host) 10000L else 20000L
+        watchHeartbeat = timer("mh-watch-heartbeat", daemon = true, initialDelay = 1000L, period = interval) {
+            try {
+                val connection = url.openConnection() as HttpURLConnection
+                try {
+                    connection.instanceFollowRedirects = false
+                    connection.connectTimeout = 3000
+                    connection.readTimeout = 10000
+                    connection.useCaches = false
+                    val body = connection.inputStream.bufferedReader().use { it.readText() }
+                    when (JSONObject(body).optString("code")) {
+                        "watch-session-ended", "watch-session-expired" -> cancel()
+                    }
+                } finally {
+                    connection.disconnect()
+                }
+            } catch (_: Exception) {
+                // 网络切换时等待下一轮，交由前台轮询处理房间状态。
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        appStopped = false
+        updateWatchHeartbeat()
         setWatchMulticastLock(watchDiscoveryRequested)
         js("window.mhSetAppVisible && window.mhSetAppVisible(true)")
         MediaPlaybackService.refresh(this)
@@ -729,6 +920,8 @@ class MainActivity : Activity() {
     }
 
     override fun onStop() {
+        appStopped = true
+        updateWatchHeartbeat()
         setWatchMulticastLock(false)
         js("window.mhSetAppVisible && window.mhSetAppVisible(false)")
         super.onStop()
@@ -820,6 +1013,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        watchHeartbeat?.cancel()
+        watchHeartbeat = null
         closeWebLogin()
         MediaPlaybackService.stop(this)
         mediaSession?.release()
@@ -859,7 +1054,8 @@ class MainActivity : Activity() {
         private val WEB_LOGIN = mapOf(
             "netease" to WebLoginCfg(
                 "网易云登录",
-                "https://music.163.com/#/login",
+                // 首页登录入口: 注入脚本自动打开手机号登录表单并隐藏整站内容
+                "https://music.163.com/",
                 listOf("https://music.163.com/"),
                 desktopUa = true
             ),
@@ -871,7 +1067,10 @@ class MainActivity : Activity() {
             "qq" to WebLoginCfg(
                 "QQ音乐登录",
                 "https://y.qq.com/",
-                listOf("https://y.qq.com/", "https://music.qq.com/")
+                // 微信登录会跳到 open.weixin.qq.com, 该域上的 wxuin 也一起收
+                listOf("https://y.qq.com/", "https://music.qq.com/", "https://open.weixin.qq.com/"),
+                // 指定桌面版页面: 移动页没有电脑端扫码/微信登录入口
+                desktopUa = true
             ),
             "douyin" to WebLoginCfg(
                 "抖音登录",

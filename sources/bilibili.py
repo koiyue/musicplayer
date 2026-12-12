@@ -2682,6 +2682,11 @@ class _LiveDanmakuRoom:
         self.live_ended = False
         self.stop_ev = threading.Event()
         self.sock = None
+        # 本机登录账号 uid: 用于给"自己发的弹幕"打标记
+        try:
+            self.uid = int((_load_cookie() or {}).get("DedeUserID") or 0)
+        except (TypeError, ValueError):
+            self.uid = 0
         self.thread = threading.Thread(target=self._run, name="bili-live-dm-%d" % self.room_id, daemon=True)
         self.thread.start()
 
@@ -2792,7 +2797,14 @@ class _LiveDanmakuRoom:
                 except (TypeError, ValueError):
                     color_int = 16777215
             color_hex = "#%06x" % (color_int & 0xFFFFFF)
-            self._push({"type": "dm", "text": text, "user": user, "color": color_hex, "ts": time.time()})
+            uid = 0
+            if len(info) > 2 and isinstance(info[2], list) and info[2]:
+                try:
+                    uid = int(info[2][0] or 0)
+                except (TypeError, ValueError):
+                    uid = 0
+            self._push({"type": "dm", "text": text, "user": user, "color": color_hex,
+                        "ts": time.time(), "self": bool(self.uid and uid == self.uid)})
             return
         if cmd == "SUPER_CHAT_MESSAGE":
             d = m.get("data") or {}

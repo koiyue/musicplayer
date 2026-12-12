@@ -45,7 +45,7 @@ def wake_musichub():
     if tray:
         user32.PostMessageW(tray, WM_SHOW_APP, 0, 0)
         return "tray"
-    h = user32.FindWindowW(None, "MusicHub")
+    h = user32.FindWindowW(None, "Galaxveil")
     if h:
         user32.ShowWindow(h, 9)  # SW_RESTORE
         user32.ShowWindow(h, 5)  # SW_SHOW

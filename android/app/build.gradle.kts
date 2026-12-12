@@ -13,8 +13,8 @@ android {
         minSdk = 24
         targetSdk = 34
         // versionCode 保持单调递增以便覆盖安装(与展示用的 versionName 分开)
-        versionCode = 101
-        versionName = "1.0.2.20"
+        versionCode = 106
+        versionName = "1.0.2.25"
         // Chaquopy 需要为每个 ABI 打包 libpython; 只保留常见架构以减小体积
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -40,13 +40,13 @@ android {
         jvmTarget = "17"
     }
 
-    // 产物命名带版本号: MusicHub-<版本>-<variant>.apk, 便于区分每次更新
+    // 产物命名带版本号: Galaxveil-<版本>-<variant>.apk, 便于区分每次更新
     applicationVariants.all {
         val variantName = name
         val version = defaultConfig.versionName ?: "dev"
         outputs.all {
             (this as com.android.build.gradle.internal.api.BaseVariantOutputImpl)
-                .outputFileName = "MusicHub-$version-$variantName.apk"
+                .outputFileName = "Galaxveil-$version-$variantName.apk"
         }
     }
 }

@@ -22,11 +22,20 @@ from .common import http_get, http_post, UA, data_dir
 
 DATA_DIR = data_dir()
 COOKIE_FILE = os.path.join(DATA_DIR, "douyu_cookie.json")
+HISTORY_FILE = os.path.join(DATA_DIR, "douyu_history.json")
+_HISTORY_LOCK = threading.Lock()
+_HISTORY_LIMIT = 100
 DEFAULT_DID = "10000000000000000000000000001501"
 
 _COOKIE_KEYS = (
-    "acf_uid", "acf_auth", "acf_ltkid", "acf_biz", "acf_stk",
-    "acf_did", "acf_username", "acf_nickname", "dy_did",
+    # 账号与鉴权: 取流接口会校验设备标识(acf_did)与 JWT, 缺任一项都会 403
+    "acf_uid", "acf_auth", "acf_ltkid", "acf_biz", "acf_stk", "acf_did",
+    "acf_username", "acf_nickname", "acf_avatar", "acf_ccn", "acf_ct",
+    "acf_dmjwt_token", "acf_groupid", "acf_jwt_token", "acf_phonestatus",
+    "acf_ssid", "acf_web_id",
+    # 设备与主站 token
+    "dy_did", "dy_auth", "dy_csrf_token", "dy_accounts_main",
+    "PHPSESSID", "LTP0", "last_login_way",
 )
 _ROOM_URL_RE = re.compile(r"douyu\.com/(?:topic/[^?\s/]+\?rid=|beta/)?(\d{1,12})", re.I)
 
@@ -272,6 +281,57 @@ def _norm_room(it, kind="mix"):
     }
 
 
+def live_history():
+    rooms = secure_store.load_json(HISTORY_FILE)
+    return rooms if isinstance(rooms, list) else []
+
+
+def watch_history():
+    """本机最近播放在前，补充登录账号的观看历史。历史与弹幕均不借用一起看房间的账号。"""
+    rooms = live_history()
+    out = {"rooms": rooms, "local_count": len(rooms)}
+    ck = export_cookie()
+    if not ck:
+        return out
+    seen = {r["room_id"] for r in rooms}
+    try:
+        with use_cookie(ck):
+            res = http_get("https://www.douyu.com/japi/watchHistory/apinc/getHistoryList?filterLive=0&view=0",
+                           headers=_headers(), timeout=5, attempts=1)
+        if str(res.get("error")) != "0" or not isinstance(res.get("data"), list):
+            out["warning"] = res.get("msg") or "暂时无法读取斗鱼账号历史"
+            return out
+        for raw in res["data"]:
+            try:
+                item = json.loads(raw) if isinstance(raw, str) else raw
+                room = _norm_room(item, "search")
+            except (ValueError, TypeError):
+                continue
+            if room and room["room_id"] not in seen:
+                seen.add(room["room_id"])
+                rooms.append(room)
+    except (OSError, ValueError, TypeError):
+        out["warning"] = "暂时无法读取斗鱼账号历史"
+    return out
+
+
+def update_live_history(body):
+    """只保留本机实际播放过的房间及展示信息，不保存鉴权、流地址或过时的开播状态。"""
+    with _HISTORY_LOCK:
+        if body.get("clear") is True:
+            rooms = []
+        else:
+            rid = _extract_room_id(body.get("room_id"))
+            if rid <= 0:
+                return {"ok": False, "error": "斗鱼直播间号无效"}
+            item = {"platform": "douyu", "room_id": rid, "watched_at": int(time.time())}
+            for key in ("title", "uname", "area_name", "cover"):
+                item[key] = str(body.get(key) or "")[:1024 if key == "cover" else 128]
+            rooms = [item] + [r for r in live_history() if r.get("room_id") != rid]
+        secure_store.save_json(HISTORY_FILE, rooms[:_HISTORY_LIMIT])
+    return {"ok": True}
+
+
 def live_areas():
     global _AREAS_CACHE
     now = time.monotonic()
@@ -437,27 +497,29 @@ def search(keyword, limit=30, page=1):
     }
 
 
-def _get_encryption(did, force=False):
+def _get_encryption(did, headers, force=False):
     now = time.time()
+    # 取流参数与请求身份绑定，同设备切换房间账号后不能复用旧参数。
+    cache_key = (did, hashlib.sha256(headers.get("Cookie", "").encode()).digest())
     if not force:
         with _LOCK:
-            rec = _ENC_CACHE.get(did)
+            rec = _ENC_CACHE.get(cache_key)
             if rec and now < rec[0] - 30:
                 return copy.deepcopy(rec[1])
-    # 斗鱼 getEncryption + getH5PlayV1 带登录 Cookie 会触发 403 鉴权失败(需网页 JS 态签名),
-    # 匿名调用使用 DEFAULT_DID 即可稳定拿到蓝光4M/超清/高清 FLV 流
     j = http_get(
         "https://www.douyu.com/wgapi/livenc/liveweb/websec/getEncryption?did=" + urllib.parse.quote(did),
-        headers=_headers(with_cookie=False),
+        headers=headers,
         timeout=8,
         attempts=1,
     )
-    if j.get("error") != 0 or not isinstance(j.get("data"), dict):
-        raise ValueError(j.get("msg") or "获取斗鱼加密参数失败")
+    if str(j.get("error")) != "0" or not isinstance(j.get("data"), dict):
+        raise ValueError("%s（%s）" % (j.get("msg") or "获取斗鱼取流参数失败", j.get("error")))
     d = j["data"]
     exp = float(d.get("expire_at") or (now + 300))
     with _LOCK:
-        _ENC_CACHE[did] = (exp, copy.deepcopy(d))
+        if len(_ENC_CACHE) >= 32:
+            _ENC_CACHE.pop(next(iter(_ENC_CACHE)))
+        _ENC_CACHE[cache_key] = (exp, copy.deepcopy(d))
     return d
 
 
@@ -490,15 +552,23 @@ def live_stream_info(room_id, rate=0, cdn=""):
     rid = _extract_room_id(room_id)
     if rid <= 0:
         return {"ok": False, "error": "斗鱼直播间号无效"}
-    did = DEFAULT_DID
-    rate_i = int(rate or 0)
+    ck = _load_cookie()
+    # 保持同一次取流使用同一份登录态。只发到斗鱼官方接口，绝不转发给 FLV CDN。
+    with use_cookie(ck):
+        headers = _headers()
+        did = _did()
+    source = "房间账号" if getattr(_cookie_override, "value", None) else "本机账号"
+    if not headers.get("Cookie"):
+        source = "游客"
+    requested = rate_i = int(rate or 0)
     cdn_s = str(cdn or "").strip()
+    notices = []
 
     last_err = None
     data = None
-    for attempt in range(2):
+    for attempt in range(3):
         try:
-            enc = _get_encryption(did, force=(attempt > 0))
+            enc = _get_encryption(did, headers, force=(attempt > 0))
             rand_str = str(enc.get("rand_str") or "")
             enc_time = int(enc.get("enc_time") or 1)
             key = str(enc.get("key") or "")
@@ -524,35 +594,46 @@ def live_stream_info(room_id, rate=0, cdn=""):
             j = http_post(
                 "https://www.douyu.com/lapi/live/getH5PlayV1/%d" % rid,
                 data=form,
-                headers=_headers(with_cookie=False),
+                headers=headers,
                 timeout=8,
+                attempts=1,
             )
-            if j.get("error") == 0 and isinstance(j.get("data"), dict):
-                data = j["data"]
+            result = j.get("data") or {}
+            err_code = str(j.get("error"))
+            if err_code == "0" and isinstance(result, dict) and result.get("rtmp_url") and result.get("rtmp_live"):
+                data = result
                 break
-            err_code = j.get("error")
-            msg = j.get("msg") or ("错误码 %s" % err_code)
-            if err_code in (-5, -9, -15) and attempt == 0:
-                last_err = msg
-                continue
-            return {"ok": False, "room_id": rid, "live_status": 0 if err_code == -5 else 1, "error": msg}
+            if err_code == "-5":
+                return {"ok": False, "room_id": rid, "live_status": 0, "error": j.get("msg") or "主播当前未开播"}
+            last_err = "未返回可播放的直播流" if err_code == "0" else str(j.get("msg") or err_code)
         except Exception as e:
+            err_code = ""
             last_err = str(e)
+        if headers.get("Cookie") and (err_code in ("401", "403", "-403") or
+                                      re.search(r"401|403|未登录|登录失效|登录已过期", last_err)):
+            notices.append(source + "斗鱼登录态已失效，已切换到游客画质，请重新登录斗鱼账号")
+            source, did, headers = "游客", DEFAULT_DID, _headers(with_cookie=False)
+        elif cdn_s:
+            # 某条线路不提供所选画质时，先保留画质，让平台重新分配线路。
+            cdn_s = ""
+            notices.append("所选线路不可用，已自动选线")
+        elif rate_i and err_code and (attempt or err_code not in ("-9", "-15")):
+            rate_i = 0
+        elif attempt:
+            break
     if not data:
         return {"ok": False, "room_id": rid, "error": "获取斗鱼直播流失败: %s" % (last_err or "未知错误")}
 
     rtmp_url = str(data.get("rtmp_url") or "").rstrip("/")
     rtmp_live = str(data.get("rtmp_live") or "").lstrip("/")
-    if not rtmp_url or not rtmp_live:
-        return {"ok": False, "room_id": rid, "live_status": 0, "error": "主播当前未开播或暂无直播流"}
     flv_url = rtmp_url + "/" + rtmp_live
     tok = _register_flv_token(flv_url, {"User-Agent": UA, "Referer": "https://www.douyu.com/"})
 
     qualities = []
     for m in data.get("multirates") or []:
-        if not isinstance(m, dict):
+        if not isinstance(m, dict) or not str(m.get("rate")).isdigit():
             continue
-        rval = int(m.get("rate") or 0)
+        rval = int(m["rate"])
         name = str(m.get("name") or ("画质%d" % rval))
         qualities.append({"qn": rval, "desc": name})
     cdns = []
@@ -561,6 +642,12 @@ def live_stream_info(room_id, rate=0, cdn=""):
             continue
         cdns.append({"cdn": str(c["cdn"]), "name": str(c.get("name") or c["cdn"])})
 
+    actual = int(data["rate"]) if str(data.get("rate")).isdigit() else None
+    labels = {q["qn"]: q["desc"] for q in qualities}
+    if actual is not None and actual != requested:
+        want = labels.get(requested, "原画" if requested == 0 else "所选画质")
+        got = labels.get(actual, "原画" if actual == 0 else "其他画质")
+        notices.append("斗鱼未提供%s，实际播放%s" % (want, got))
     return {
         "ok": True,
         "platform": "douyu",
@@ -568,7 +655,9 @@ def live_stream_info(room_id, rate=0, cdn=""):
         "live_status": 1,
         "format": "flv",
         "stream_token": tok,
-        "current_qn": int(data.get("rate") or 0),
+        "current_qn": actual,
+        "account_source": source,
+        "quality_notice": "。".join(notices),
         "qualities": qualities,
         "current_cdn": str(data.get("rtmp_cdn") or cdn_s),
         "cdns": cdns,
@@ -590,8 +679,11 @@ class _DouyuDanmakuRoom:
         self.last_poll = time.monotonic()
         self.seq = 0
         self.items = []
+        self.notice = ""
         self.connected = False
         self.ever_connected = False
+        self.live_uid = str(_load_cookie().get("acf_uid") or "").strip()
+        self.echo_seen = {}  # 本地已回显的弹幕文本 -> 时间, 用于丢弃服务端回传的同一条
         self.stop_ev = threading.Event()
         self.sock = None
         self.thread = threading.Thread(target=self._run, name="douyu-dm-%d" % self.room_id, daemon=True)
@@ -639,6 +731,12 @@ class _DouyuDanmakuRoom:
             if "type@=loginres/" in body:
                 self.connected = True
                 self.ever_connected = True
+                self.notice = ""
+                continue
+            if "type@=error/" in body or "type@=chatres/" in body:
+                reply = _danmaku_reply(body)
+                if reply and not reply["ok"]:
+                    self.notice = reply["error"]
                 continue
             if "type@=chatmsg/" in body:
                 m_txt = re.search(r"(?:^|/)txt@=([^/]+)", body)
@@ -651,7 +749,17 @@ class _DouyuDanmakuRoom:
                 m_col = re.search(r"(?:^|/)col@=([^/]+)", body)
                 user = _stt_unescape(m_nn.group(1)).strip() if m_nn else "斗鱼观众"
                 color = _DOUYU_COLORS.get(m_col.group(1), "#ffffff") if m_col else "#ffffff"
-                self._push({"type": "dm", "text": text, "user": user, "color": color, "ts": time.time()})
+                m_uid = re.search(r"(?:^|/)uid@=([^/]+)", body)
+                send_uid = (m_uid.group(1) or "").strip() if m_uid else ""
+                is_self = bool(self.live_uid and send_uid == self.live_uid)
+                if is_self:
+                    # 自己发的弹幕本地已经回显过, 服务端回传同一条时不再重复插入
+                    with self.lock:
+                        seen_at = self.echo_seen.pop(text, None)
+                    if seen_at and time.monotonic() - seen_at < 20.0:
+                        continue
+                self._push({"type": "dm", "text": text, "user": user, "color": color,
+                            "ts": time.time(), "self": is_self})
 
     def _connect_once(self, port):
         host = "danmuproxy.douyu.com"
@@ -774,6 +882,7 @@ class _DouyuDanmakuRoom:
                 "room_id": self.room_id,
                 "seq": self.seq,
                 "items": items[-80:],
+                "notice": self.notice,
                 "connected": self.connected,
                 "state": "connected" if self.connected else ("reconnecting" if self.ever_connected else "connecting"),
             }
@@ -790,6 +899,24 @@ class _DouyuDanmakuRoom:
 
 _DM_LOCK = threading.Lock()
 _DM_HUB = {}
+# 自己发出的弹幕在本地立即回显(弹幕不是必须等服务端回传)
+_DM_PENDING = {}
+_DM_PENDING_LOCK = threading.Lock()
+
+
+def queue_local_danmaku(room_id, text, user="我", color=0):
+    """把刚发出的弹幕排入本地回显队列, 下一次轮询就显示出来."""
+    rid = _extract_room_id(room_id)
+    text = str(text or "").strip()
+    if rid <= 0 or not text:
+        return False
+    item = {"type": "dm", "text": text, "user": str(user or "我"),
+            "color": int(color or 0), "ts": time.time(), "self": True}
+    with _DM_PENDING_LOCK:
+        _DM_PENDING.setdefault(rid, []).append(item)
+        if len(_DM_PENDING[rid]) > 20:
+            _DM_PENDING[rid] = _DM_PENDING[rid][-20:]
+    return True
 
 
 def live_danmaku_poll(room_id, since=0):
@@ -811,6 +938,13 @@ def live_danmaku_poll(room_id, since=0):
                     old_r.close()
             room = _DouyuDanmakuRoom(rid)
             _DM_HUB[rid] = room
+    # 每次轮询都补一次本地回显(自己刚发的弹幕), 已存在的连接同样要显示
+    with _DM_PENDING_LOCK:
+        pending = _DM_PENDING.pop(rid, [])
+    for it in pending:
+        room._push(it)
+        with room.lock:
+            room.echo_seen[str(it.get("text") or "")] = time.monotonic()
     return room.poll(since)
 
 
@@ -835,21 +969,61 @@ def live_danmaku_close(room_id):
 
 _DOUYU_VK_SALT = "r5*^5;}2#${XF[h+;'./.Q'1;,-]f'p["
 _DOUYU_SEND_ERR = {
+    2: "你已被该直播间禁言",
+    5: "斗鱼账号已被全站禁言",
+    6: "主播设置了仅粉丝可发言",
     51: "斗鱼登录状态已失效，请重新登录",
     56: "斗鱼账号需要绑定手机后才能发送弹幕",
     59: "弹幕内容不能为空或过长",
     63: "该房间已开启发言限制",
+    288: "账号在另一台设备登录了，弹幕小窗被挤掉——不是你的问题，我自动重连一下",
+    289: "请勿重复发送相同弹幕",
+    290: "发言过快，请稍后再试",
     310: "你已被该直播间禁言",
     311: "发言过于频繁，请稍后再试",
     313: "该直播间限制了粉丝牌或等级发言",
     353: "弹幕包含敏感内容，未能发送",
     354: "未满足该直播间发言条件",
     362: "请勿重复刷屏发言",
+    381: "斗鱼未接受这条弹幕，请在官方直播间查看发言提示",
+    391: "该直播间不允许当前账号发言（等级、信用分或粉丝牌限制），请到斗鱼网页端查看具体提示",
 }
+# 288 是会话被其它端挤掉, 不是用户操作失误: 语气放软, 但仍要说清这条没发出去
+_DOUYU_KICKED_TIP = "连着被挤掉两次了，这条弹幕暂时没送出去。先退出别处的斗鱼登录，再发一次就好，我在这儿等着"
+
+
+def _danmaku_reply(body):
+    """只解析服务端的弹幕回执和错误包，普通聊天内容不能触发限制提示。"""
+    fields = dict(part.split("@=", 1) for part in body.rstrip("\x00").split("/") if "@=" in part)
+    kind = fields.get("type")
+    if kind not in ("chatres", "error"):
+        return None
+    codes = [int(fields[k]) for k in ("res", "code", "errcode")
+             if re.fullmatch(r"-?\d{1,10}", fields.get(k, ""))]
+    code = next((n for n in codes if n), 0)
+    cooldown = fields.get("cd", "")
+    wait = int(cooldown) if re.fullmatch(r"\d{1,4}", cooldown) else 0
+    if kind == "chatres" and codes and code == 0:
+        return {"ok": True, "cooldown": wait}
+    message = next((_stt_unescape(fields[k]).strip() for k in ("msg", "errmsg", "reason", "message", "tips", "resmsg")
+                    if fields.get(k)), "")[:160]
+    if kind == "chatres" and not code and not message:
+        return None
+    reason = message or _DOUYU_SEND_ERR.get(code) or "斗鱼弹幕服务拒绝了请求"
+    # 288 是"被其它端挤掉", 自动重连就能恢复, 不按受限处理(前端不要加"受限"前缀)
+    restricted = code in (2, 5, 6, 56, 63, 289, 290, 310, 311, 313, 353, 354, 362, 391) or bool(
+        re.search(r"禁言|受限|限制|频繁|敏感|禁止发言|发言条件|刷屏", reason))
+    if code and code != 288:
+        reason += "（错误码 %d）" % code
+    return {"ok": False, "error": reason, "restricted": restricted, "code": code, "cooldown": wait}
 
 
 def _stt_escape(val):
     return str(val or "").replace("@", "@A").replace("/", "@S")
+
+
+class _DouyuKicked(Exception):
+    """弹幕会话被其它端抢占(288 / kickoff), 需要断开重连后重试."""
 
 
 class _DouyuDanmakuSender:
@@ -1001,6 +1175,9 @@ class _DouyuDanmakuSender:
                     if op not in (0x1, 0x2) or not payload:
                         continue
                     for body in self._iter_stt(payload):
+                        if "type@=kickoff" in body:
+                            self.close()
+                            return False, "账号在另一地点登录，弹幕连接已断开，请先退出其他设备后再试"
                         if "type@=loginres/" in body:
                             m_uid = re.search(r"(?:^|/)userid@=([^/]+)", body)
                             if m_uid and m_uid.group(1) not in ("", "0"):
@@ -1011,10 +1188,9 @@ class _DouyuDanmakuSender:
                             self.close()
                             return False, "斗鱼登录态无效或已过期，请重新登录斗鱼账号"
                         if "type@=error/" in body:
-                            m_code = re.search(r"(?:^|/)code@=(\d+)", body)
-                            code = int(m_code.group(1)) if m_code else 0
+                            reply = _danmaku_reply(body)
                             self.close()
-                            return False, _DOUYU_SEND_ERR.get(code, "斗鱼认证失败(%d)" % code)
+                            return False, reply["error"] if reply else "斗鱼认证失败"
                 self.close()
                 last_err = "斗鱼弹幕登录超时"
             except Exception as e:
@@ -1024,10 +1200,18 @@ class _DouyuDanmakuSender:
 
     def send(self, ck, text, color=0):
         with self.lock:
-            for attempt in range(2):
+            for attempt in range(3):
                 ok, err = self._ensure_connected(ck)
                 if not ok:
+                    # 登录阶段就被踢: 断开后重连再试(网页的"重新连接弹幕"等价行为)
+                    if ("另一地点" in (err or "") or "288" in (err or "")):
+                        if attempt < 2:
+                            time.sleep(0.8 + attempt * 0.6)
+                            continue
+                        return {"ok": False, "code": 288,
+                                "error": _DOUYU_KICKED_TIP}
                     return {"ok": False, "error": err}
+                sent = False
                 try:
                     # 先非阻塞排空旧缓冲帧, 避免误读历史 chatres
                     self.sock.settimeout(0.05)
@@ -1043,11 +1227,16 @@ class _DouyuDanmakuSender:
 
                     cst = int(time.time() * 1000)
                     col = int(color or 0)
+                    uid_s = str(ck.get("acf_uid") or "").strip()
+                    did_s = str(ck.get("dy_did") or ck.get("acf_did") or DEFAULT_DID).strip()
+                    # 字段名与官方网页逐字节一致: 接收方字段是 pe(不是 receiver),
+                    # 且必须带 sender(uid) 与 dy(设备id), 否则服务端按会话异常拒绝(res=288)
                     msg = (
-                        "type@=chatmessage/receiver@=0/content@=%s/scope@=/"
-                        "col@=%d/pid@=/p2p@=0/nc@=0/rev@=0/ifs@=0/cst@=%d/"
-                        % (_stt_escape(text), col, cst)
+                        "pe@=0/content@=%s/col@=%d/type@=chatmessage/dy@=%s/"
+                        "sender@=%s/ifs@=0/nc@=0/dat@=0/rev@=0/tts@=0/admzq@=0/cst@=%d/"
+                        % (_stt_escape(text), col, did_s, uid_s, cst)
                     )
+                    sent = True
                     _DouyuDanmakuRoom._ws_send(self.sock, 0x2, _DouyuDanmakuRoom._pack_stt(msg))
                     self.last_used = time.monotonic()
 
@@ -1062,21 +1251,35 @@ class _DouyuDanmakuSender:
                             continue
                         if op not in (0x1, 0x2) or not payload:
                             continue
+                        confirmed = None
                         for body in self._iter_stt(payload):
-                            if "type@=chatres/" in body:
-                                m_res = re.search(r"(?:^|/)res@=(-?\d+)", body)
-                                code = int(m_res.group(1)) if m_res else 0
-                                if code == 0:
-                                    return {"ok": True}
-                                return {"ok": False, "error": _DOUYU_SEND_ERR.get(code, "发送失败(错误码 %d)" % code)}
-                            if "type@=error/" in body:
-                                m_code = re.search(r"(?:^|/)code@=(\d+)", body)
-                                code = int(m_code.group(1)) if m_code else 0
-                                return {"ok": False, "error": _DOUYU_SEND_ERR.get(code, "发送失败(错误码 %d)" % code)}
-                    # 某些房间无显式 chatres 回包但实际已发出
-                    return {"ok": True}
+                            if "type@=kickoff" in body:
+                                raise _DouyuKicked()
+                            reply = _danmaku_reply(body)
+                            if reply is None:
+                                continue
+                            if not reply["ok"]:
+                                # 51/52/288: 会话失效或被其它端抢占, 断开重连后重发
+                                if reply.get("code") in (51, 52, 288):
+                                    raise _DouyuKicked()
+                                return reply
+                            confirmed = reply
+                        if confirmed:
+                            return confirmed
+                    raise TimeoutError("chatres")
+                except _DouyuKicked:
+                    self.close()
+                    # 288 表示这条弹幕没有发出, 重连后重发不会产生重复
+                    if attempt < 2:
+                        time.sleep(0.8 + attempt * 0.6)
+                        continue
+                    return {"ok": False, "code": 288, "cooldown": 0,
+                            "error": _DOUYU_KICKED_TIP}
                 except Exception as e:
                     self.close()
+                    # 写出后丢失回执时不能自动重发，否则会发送重复弹幕并触发限频。
+                    if sent:
+                        return {"ok": False, "unconfirmed": True, "error": "斗鱼未确认弹幕是否送达，请勿重复发送"}
                     if attempt == 0:
                         continue
                     return {"ok": False, "error": "发送斗鱼弹幕失败: %s" % e}
@@ -1094,9 +1297,11 @@ def live_send_danmaku(room_id, msg, color=0):
         return {"ok": False, "error": "斗鱼直播间号无效"}
     if not text:
         return {"ok": False, "error": "弹幕内容不能为空"}
-    ck = _load_cookie()
-    if not ck.get("acf_uid") or not (ck.get("acf_ltkid") and ck.get("acf_stk")):
+    ck = export_cookie()
+    if not ck.get("acf_uid"):
         return {"ok": False, "error": "请先登录斗鱼账号后再发送弹幕"}
+    if not ck.get("acf_ltkid") or not ck.get("acf_stk"):
+        return {"ok": False, "error": "本机斗鱼登录信息不完整，请重新登录斗鱼后再发弹幕"}
     ck_fp = hashlib.md5(("%s|%s|%s" % (ck.get("acf_uid"), ck.get("acf_ltkid"), ck.get("acf_stk"))).encode("utf-8")).hexdigest()[:12]
     with _SENDER_LOCK:
         now = time.monotonic()

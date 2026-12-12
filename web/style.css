@@ -173,6 +173,7 @@ body.skin-active .lyric-overlay .lo-bg { opacity: 0; }
 }
 .src-pl:hover { background: var(--hover); color: var(--fg); }
 .src-pl.active { color: var(--accent2); }
+#btn-bili-history.active, #btn-douyu-history.active { background: var(--bg3); box-shadow: inset -3px 0 var(--accent); }
 .src-pl svg { width: 18px; height: 18px; display: block; }
 .bili-tabs {
   display: flex; align-items: center; gap: 10px;
@@ -206,6 +207,7 @@ body.skin-active .lyric-overlay .lo-bg { opacity: 0; }
   transition: background .15s, color .15s;
 }
 .crumb-refresh:hover { background: var(--hover); color: var(--fg); }
+#bili-history-refresh, #douyu-history-clear { margin-left: auto; }
 .search-bangumi-sec { margin-bottom: 16px; }
 .search-sec-head {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
@@ -997,7 +999,7 @@ body:not(.show-queue) #playlist-panel { display: none; }
 .lt, .blt, .dlt { flex: 1; padding: 9px; border-radius: 8px; background: var(--bg3); border: 1px solid var(--line); color: var(--fg-dim); cursor: pointer; font-size: calc(14px * var(--font-scale)); min-height: 40px; }
 .lt.active, .blt.active, .dlt.active { color: var(--fg); border-color: var(--accent); }
 .qr-wrap { display: flex; justify-content: center; padding: 10px 0; position: relative; }
-#qr-img, #bili-qr-img, #douyin-qr-img { display: block; width: 220px; height: 220px; border-radius: 12px; background: #fff; overflow: hidden; }
+#qr-img, #bili-qr-img, #douyin-qr-img { display: block; width: 220px; height: 220px; border-radius: 12px; background: #fff; overflow: hidden; padding: 10px; box-sizing: border-box; }
 .qr-mask { position: absolute; inset: 10px; display: flex; align-items: center; justify-content: center; text-align: center; font-size: calc(14px * var(--font-scale)); padding: 20px; }
 .qr-tip { text-align: center; color: var(--fg-dim); font-size: calc(13px * var(--font-scale)); margin: 8px 0 14px; }
 .qr-tip.err { color: var(--accent); }
@@ -1007,6 +1009,13 @@ body:not(.show-queue) #playlist-panel { display: none; }
 .wide-btn.ghost { background: var(--accent); border-color: var(--accent); color: #fff; margin-top: 10px; }
 .wide-btn.ghost:hover { background: var(--accent2); border-color: var(--accent2); color: #fff; }
 .login-pane textarea { resize: vertical; margin-bottom: 12px; }
+.login-input { width: 100%; padding: 11px 12px; margin-bottom: 10px; border-radius: 8px; background: var(--bg3); color: var(--fg); border: 1px solid transparent; font-size: calc(15px * var(--font-scale)); outline: none; }
+.login-input:focus { border-color: var(--accent); }
+.ne-code-row { display: flex; align-items: flex-start; gap: 10px; }
+.ne-code-row .login-input { flex: 1 1 auto; min-width: 0; }
+.ne-code-row .ne-code-btn { flex: 0 0 auto; width: auto; margin: 0 0 10px; padding: 0 14px; }
+/* 官方安全验证: 直接把后台官方窗口的画面显示在这里, 拖动/点选会转发回官方页面 */
+.ne-captcha img { width: 100%; max-width: 420px; display: block; margin: 6px auto; border-radius: 10px; background: #fff; touch-action: none; -webkit-user-select: none; user-select: none; cursor: pointer; }
 
 /* ---------- 设置弹窗 ---------- */
 .settings-box { width: 460px; }

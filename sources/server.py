@@ -41,6 +41,7 @@ SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 WATCH_PROFILE_FILE = os.path.join(DATA_DIR, "watch_profile.json")
 WATCH_KOOK_OWNERS_FILE = os.path.join(DATA_DIR, "watch_kook_owners.json")
 WATCH_KOOK_MEMBERS_FILE = os.path.join(DATA_DIR, "watch_kook_members.json")
+WATCH_LAST_ROOM_FILE = os.path.join(DATA_DIR, "watch_last_room.json")
 PLAYLISTS_FILE = os.path.join(DATA_DIR, "playlists.json")
 SEARCH_HISTORY_DB = os.path.join(DATA_DIR, "search_history.db")
 SEARCH_HISTORY_LEGACY_JSON = os.path.join(DATA_DIR, "search_history.json")
@@ -625,6 +626,18 @@ def _kook_fetch_and_cache_cookies(code, sid, media_key, room_id=""):
     return bool(cookies)
 
 
+def _kook_confirmed_cookies(response, uploaded):
+    # 老版中继只返回 hasCookie，且会过滤斗鱼。不能把本机上传列表当作服务端保存结果。
+    platforms = response.get("platforms")
+    if not isinstance(platforms, list):
+        platforms = [k for k in uploaded if k != "douyu"] if response.get("hasCookie") else []
+    saved = {k: v for k, v in uploaded.items() if k in platforms}
+    response["platforms"] = list(saved)
+    if "douyu" in uploaded and "douyu" not in saved:
+        response["cookieWarning"] = "服务器未确认保存斗鱼登录信息，请更新房间服务器后重新同步"
+    return saved
+
+
 def _kook_sync_cookies_to_room(code, sid, room_id):
     """将当前客户端已登录的平台 Cookie 信道加密后上传至 KOOK 持久房间."""
     cookies = _collect_shareable_cookies()
@@ -642,13 +655,13 @@ def _kook_sync_cookies_to_room(code, sid, room_id):
     except (OSError, http.client.HTTPException, ValueError) as e:
         return 502, {"ok": False, "error": "上传 Cookie 失败: %s" % e}
     if status == 200 and data.get("ok"):
+        cookies = _kook_confirmed_cookies(data, cookies)
         with _watch_kook_lock:
             _watch_kook_cookies[str(sid)] = {
                 "code": str(code),
                 "roomId": str(room_id or ""),
                 "cookies": cookies,
             }
-        data["platforms"] = list(cookies.keys())
     return status, data
 
 
@@ -3004,6 +3017,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"nickname": _watch_client_nickname()}, extra={"Cache-Control": "no-store"})
             except OSError:
                 return self._send(500, {"error": "无法读取本地昵称"})
+        if path == "/api/watch/last-room":
+            saved = secure_store.load_json(WATCH_LAST_ROOM_FILE)
+            return self._send(200, {"room": saved or None}, extra={"Cache-Control": "no-store"})
         if path == "/api/watch/rooms":
             source = g("source")
             if source not in ("lan", "server"):
@@ -3019,7 +3035,7 @@ class Handler(BaseHTTPRequestHandler):
                 wait = float(g("wait", "0") or 0)
             except ValueError:
                 wait = 0.0
-            return self._send(200, WATCH.poll(_watch_private_id(sid), since, wait))
+            return self._send(200, WATCH.poll(_watch_private_id(sid), since, wait, keepalive=g("keepalive") == "1"))
         if path == "/api/watch/kook/metadata":
             ksid = g("session")
             with _watch_kook_lock:
@@ -3506,6 +3522,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": False, "error": str(e)})
         if path == "/api/douyu/status":
             return self._send(200, douyu.status())
+        if path == "/api/douyu/live/history":
+            return self._send(200, douyu.watch_history(), extra={"Cache-Control": "no-store"})
         if path == "/api/douyu/live/areas":
             try:
                 return self._send(200, douyu.live_areas())
@@ -3560,6 +3578,9 @@ class Handler(BaseHTTPRequestHandler):
                         g("room_id") or g("id") or "",
                         rate=int(g("qn", g("rate", "0")) or 0),
                         cdn=g("cdn") or "")
+                    if ksid and res.get("ok") and res.get("quality_notice"):
+                        res["quality_notice"] = ("未取到房间的斗鱼登录信息，当前使用%s。%s" %
+                                                 (res["account_source"], res["quality_notice"]))
                 return self._send(200, res, extra={"Cache-Control": "no-store"})
             except Exception as e:
                 return self._send(200, {"ok": False, "error": str(e)})
@@ -3567,6 +3588,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._proxy_douyu_flv(g("k") or g("token") or "")
         if path == "/api/douyu/live/danmaku":
             try:
+                # 打开直播间期间保活发送用页面(切房间会重建)
+                keep = globals().get("douyu_page_keep")
+                if keep:
+                    try:
+                        keep(g("room_id") or g("id") or "")
+                    except Exception:
+                        pass
                 return self._send(200, douyu.live_danmaku_poll(
                     g("room_id") or g("id") or "",
                     since=int(g("since", "0") or 0)),
@@ -3575,6 +3603,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": False, "items": [], "seq": 0, "error": str(e)})
         if path == "/api/douyu/live/danmaku/close":
             try:
+                release = globals().get("douyu_page_release")
+                if release:
+                    try:
+                        release()
+                    except Exception:
+                        pass
                 return self._send(200, douyu.live_danmaku_close(g("room_id") or g("id") or ""))
             except Exception as e:
                 return self._send(200, {"ok": False, "error": str(e)})
@@ -3610,6 +3644,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"nickname": _watch_client_nickname(nickname.strip())})
             except OSError:
                 return self._send(500, {"error": "无法保存本地昵称"})
+        if path == "/api/watch/last-room":
+            # 只保存恢复所需的信息，不记录房间密码、媒体密钥或 Cookie。
+            saved = {}
+            if body.get("session"):
+                saved = {k: str(body.get(k) or "")[:256] for k in ("session", "base", "roomId", "name")}
+                saved["persistent"] = body.get("persistent") is True
+            try:
+                secure_store.save_json(WATCH_LAST_ROOM_FILE, saved)
+                return self._send(200, {"ok": True})
+            except OSError:
+                return self._send(500, {"error": "无法保存房间连接"})
         if path == "/api/watch/kook/cookie-sync":
             raw_base = str(body.get("base") or "").strip()
             m_code = re.fullmatch(r"relay://([A-Za-z0-9_-]{32})", raw_base)
@@ -3670,6 +3715,7 @@ class Handler(BaseHTTPRequestHandler):
                 code = out.get("code") or ""
                 ksid = out.get("sessionId") or ""
                 if code and ksid:
+                    cookies = _kook_confirmed_cookies(out, cookies)
                     with _watch_kook_lock:
                         _watch_kook_cookies[ksid] = {
                             "code": code,
@@ -3813,6 +3859,19 @@ class Handler(BaseHTTPRequestHandler):
             })
         if path == "/api/netease/manual":
             return self._send(200, netease.manual_cookie(body.get("cookie", "")))
+        if path == "/api/netease/sms/send":
+            try:
+                return self._send(200, netease.sms_send(
+                    body.get("phone", ""), body.get("ctcode", "86")))
+            except Exception as e:
+                return self._send(200, {"error": str(e)})
+        if path == "/api/netease/sms/login":
+            try:
+                return self._send(200, netease.login_cellphone(
+                    body.get("phone", ""), body.get("captcha", ""),
+                    body.get("ctcode", "86")))
+            except Exception as e:
+                return self._send(200, {"error": str(e)})
         if path == "/api/netease/logout":
             return self._send(200, netease.logout())
         if path == "/api/qq/manual":
@@ -3831,12 +3890,33 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, douyu.manual_cookie(body.get("cookie", "")))
         if path == "/api/douyu/logout":
             return self._send(200, douyu.logout())
+        if path == "/api/douyu/live/history":
+            try:
+                return self._send(200, douyu.update_live_history(body))
+            except OSError:
+                return self._send(500, {"ok": False, "error": "无法保存斗鱼观看历史"})
         if path == "/api/douyu/live/send_dm":
             try:
-                return self._send(200, douyu.live_send_danmaku(
-                    body.get("room_id") or body.get("id") or 0,
-                    body.get("text") or body.get("msg") or "",
-                    color=body.get("color", 0)))
+                room = body.get("room_id") or body.get("id") or 0
+                text = body.get("text") or body.get("msg") or ""
+                res = douyu.live_send_danmaku(room, text, color=body.get("color", 0))
+                if not res.get("ok"):
+                    # ws 直连会被斗鱼按会话风控拒绝(288), 回退到官方页面内真实输入发送
+                    hook = globals().get("douyu_page_sender")
+                    if hook:
+                        alt = hook(room, text)
+                        if alt and alt.get("ok"):
+                            res = alt
+                if res.get("ok"):
+                    # 自己发的弹幕立即本地回显, 不必等服务端广播回来
+                    try:
+                        ck = douyu.export_cookie() or {}
+                        nick = douyu._decode_name(
+                            ck.get("acf_nickname") or ck.get("acf_username") or "") or "我"
+                        douyu.queue_local_danmaku(room, text, nick)
+                    except Exception:
+                        pass
+                return self._send(200, res)
             except Exception as e:
                 return self._send(200, {"ok": False, "error": str(e)})
         if path == "/api/bili/send_dm":
@@ -3950,7 +4030,7 @@ class Handler(BaseHTTPRequestHandler):
     def _watch_peer(self, path, qs):
         endpoint = path.removeprefix("/api/watch/peer/")
         allowed = ({"events", "media-grant", "metadata", "proxy", "search", "chat-history"} if self.command == "GET"
-                   else {"join", "chat", "leave", "command", "permissions", "delete"})
+                   else {"join", "resume", "chat", "leave", "command", "permissions", "delete"})
         if endpoint not in allowed:
             return self._send(404, {"error": "不支持的一起看请求"})
         try:
@@ -3994,9 +4074,10 @@ class Handler(BaseHTTPRequestHandler):
             if body is None:
                 return self._send(400, {"error": "请求体无效"})
             post_body = body
-            if relayed and endpoint in ("join", "delete") and body.get("roomId"):
+            uses_identity = endpoint in ("join", "delete") or (endpoint == "resume" and body.get("persistent") is True)
+            if relayed and uses_identity and body.get("roomId"):
                 saved_owner = _kook_get_owner_token(body.get("roomId"))
-                saved_member = _kook_get_member_token(body.get("roomId")) if endpoint == "join" else ""
+                saved_member = _kook_get_member_token(body.get("roomId")) if endpoint != "delete" else ""
                 if saved_owner or saved_member:
                     body = dict(body)
                     if saved_owner:
@@ -4296,7 +4377,7 @@ class Handler(BaseHTTPRequestHandler):
                     return _stream_direct_fallback(direct_meta)
                 return self._send(502, {"error": "无法直连视频源（中继服务器不转发音视频流）"})
 
-        timeout = 8 if endpoint in ("join", "media-grant", "chat", "leave", "command", "permissions", "delete") else 27
+        timeout = 8 if endpoint in ("join", "resume", "media-grant", "chat", "leave", "command", "permissions", "delete") else 27
         connection = connection_type(hostname, port, timeout=timeout)
         try:
             try:
@@ -4304,18 +4385,30 @@ class Handler(BaseHTTPRequestHandler):
                 response = connection.getresponse()
             except (OSError, http.client.HTTPException):
                 return self._send(502, {"error": "无法连接中继服务器" if relayed else "无法连接房主，请确认在同一局域网"})
-            if relayed and endpoint == "join" and response.status == 403 and isinstance(post_body, dict):
-                if post_body.get("roomId") and not post_body.get("password"):
+            if relayed and endpoint in ("join", "resume") and response.status == 403:
+                raw_error = response.read(watch_relay.MAX_BODY)
+                try:
+                    error = json.loads(raw_error)
+                except ValueError:
+                    error = {}
+                if endpoint == "resume":
+                    _kook_clear_session(post_body.get("session"))
+                # 满员不影响成员身份，不能清除下一次重连所需的凭证。
+                if isinstance(error, dict) and (error.get("code") == "watch-session-ended" or
+                        (not post_body.get("password") and "密码" in str(error.get("error") or ""))):
                     _kook_del_member_token(post_body.get("roomId"))
-            if relayed and endpoint in ("join", "delete") and response.status == 200:
+                return self._send(403, raw_error)
+            if relayed and endpoint in ("join", "resume", "delete") and response.status == 200:
                 raw_resp = response.read(watch_relay.MAX_BODY)
                 try:
                     parsed_resp = json.loads(raw_resp.decode("utf-8", "replace"))
                 except Exception:
                     parsed_resp = None
                 if isinstance(parsed_resp, dict):
-                    if endpoint == "join" and parsed_resp.get("persistent"):
+                    if endpoint in ("join", "resume") and parsed_resp.get("persistent"):
                         ksid = str(parsed_resp.get("sessionId") or "")
+                        if endpoint == "resume" and ksid and ksid != post_body.get("session"):
+                            _kook_clear_session(post_body.get("session"))
                         mkey = str(parsed_resp.get("mediaKey") or "")
                         rcode = target.path.removeprefix("/w/")
                         rid = str(parsed_resp.get("roomId") or "")
@@ -4380,7 +4473,7 @@ class Handler(BaseHTTPRequestHandler):
                 wait = min(20.0, max(0.0, float(g("wait", "0") or 0)))
             except ValueError:
                 return self._send(400, {"ok": False, "error": "轮询参数无效"})
-            return self._send(200, WATCH.poll(_watch_private_id(g("session")), since, wait))
+            return self._send(200, WATCH.poll(_watch_private_id(g("session")), since, wait, keepalive=g("keepalive") == "1"))
         if path == "/api/watch/media-grant":
             out = _watch_grant(g("session"))
             if out.get("ok"):
@@ -4468,7 +4561,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _watch_lan_post(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path not in ("/api/watch/join", "/api/watch/chat", "/api/watch/leave", "/api/watch/command"):
+        if parsed.path not in ("/api/watch/join", "/api/watch/resume", "/api/watch/chat", "/api/watch/leave", "/api/watch/command"):
             return self._send(403, {"error": "forbidden"})
         body = self._json_body()
         if body is None:
@@ -4486,7 +4579,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(403, {"error": "只能从本机关闭房间"})
                 out = WATCH.leave(sid)
             return self._send(200, out)
-        out = WATCH.join(body)
+        if parsed.path == "/api/watch/resume":
+            sid = _watch_private_id(str(body.get("session") or ""))
+            out = WATCH.resume(sid, body.get("roomId"))
+        else:
+            out = WATCH.join(body)
         sid = out.get("sessionId")
         if sid:
             out["sessionId"] = _watch_public_id(sid, create=True)
@@ -4495,7 +4592,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         if (self.server.server_address[0] not in ("127.0.0.1", "localhost", "::1") and
                 urllib.parse.urlparse(self.path).path in
-                ("/api/watch/join", "/api/watch/chat", "/api/watch/leave", "/api/watch/command", "/api/watch/session", "/api/watch/events",
+                ("/api/watch/join", "/api/watch/resume", "/api/watch/chat", "/api/watch/leave", "/api/watch/command", "/api/watch/session", "/api/watch/events",
                  "/api/watch/media-grant", "/api/watch/search", "/api/watch/metadata", "/proxy")):
             headers = self._watch_cors_headers()
             if not headers:
@@ -4964,6 +5061,7 @@ class Handler(BaseHTTPRequestHandler):
                     pass
                 return urllib.request.urlopen(req, timeout=15, context=ctx2)
 
+        streaming = False
         try:
             with _open_flv() as resp:
                 _set_stream_timeout(resp, 90)
@@ -4973,6 +5071,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Connection", "close")
                 self.end_headers()
+                streaming = True
                 read_fn = getattr(resp, "read1", None) or resp.read
                 while True:
                     chunk = read_fn(16384)
@@ -4984,6 +5083,9 @@ class Handler(BaseHTTPRequestHandler):
                     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                         break
         except Exception as e:
+            if streaming:
+                # FLV 响应已开始，只能断开，让播放器重连。再写 HTTP 错误页会污染音视频流。
+                return
             try:
                 self._send(502, {"error": "拉取斗鱼直播流失败: %s" % e})
             except Exception:

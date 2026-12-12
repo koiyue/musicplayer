@@ -20,7 +20,8 @@ EVENT_LIMIT = 300
 HEARTBEAT_SECONDS = 2.0
 HOST_RECONNECT_SECONDS = 20.0
 HOST_OFFLINE_SECONDS = 45.0
-MEMBER_OFFLINE_SECONDS = 90.0
+MEMBER_OFFLINE_SECONDS = 60.0
+MAX_IDLE_SESSIONS = 128
 MAX_MEMBERS = 20
 SAVE_INTERVAL = 2.0
 SECRET_KEYS = ("headers", "cookie", "authorization", "sourceurl", "source_url",
@@ -82,6 +83,7 @@ class WatchService:
         self.cond = threading.Condition(threading.RLock())
         self.room = None
         self.sessions = {}
+        self.idle_sessions = {}
         self.host_id = ""
         self.offline_host_id = ""
         self.revoked = set()
@@ -207,6 +209,7 @@ class WatchService:
                          "passwordSalt": salt, "passwordHash": password_hash,
                          "state": new_state(), "events": []}
             self.sessions = {}
+            self.idle_sessions.clear()
             self.revoked = set()
             sid = self._sid()
             self.host_id = sid
@@ -235,6 +238,7 @@ class WatchService:
                 if not hmac.compare_digest(self._password_hash(password, self.room["passwordSalt"]),
                                            self.room["passwordHash"]):
                     return {"ok": False, "error": "房间密码错误"}
+            self._expire_idle_locked()
             if len(self.sessions) >= (self.room["memberLimit"] or MAX_MEMBERS):
                 return {"ok": False, "error": "房间已满"}
             sid = self._sid()
@@ -243,6 +247,40 @@ class WatchService:
             return {"ok": True, "sessionId": sid, "roomId": self.room["roomId"],
                     "state": state, "seq": self.room["seq"],
                     **self._members_locked(sid)}
+
+    def _expire_idle_locked(self):
+        # 超时即释放在线名额。只在本次开房期间保留有限的恢复记录，不能直接控制或播放。
+        now = time.monotonic()
+        expired = [sid for sid, m in self.sessions.items()
+                   if not m["host"] and now - m["lastSeen"] >= MEMBER_OFFLINE_SECONDS]
+        for sid in expired:
+            self.idle_sessions[sid] = self.sessions.pop(sid)
+        while len(self.idle_sessions) > MAX_IDLE_SESSIONS:
+            del self.idle_sessions[next(iter(self.idle_sessions))]
+        if expired:
+            self._event_locked("members-changed", {})
+
+    def resume(self, sid, room_id):
+        """仅在成员确认重连后调用。普通轮询（包括后台保活）不能恢复已离线的会话。"""
+        with self.cond:
+            if not self.room or room_id != self.room["roomId"] or not self.host_id:
+                return {"ok": False, "code": "watch-session-ended", "error": "原房间已关闭或更换"}
+            self._expire_idle_locked()
+            member = self.sessions.get(sid) or self.idle_sessions.get(sid)
+            if not member or member["host"] or sid in self.revoked:
+                error = "你已被移出房间" if sid in self.revoked else "会话已结束，请重新加入"
+                return {"ok": False, "code": "watch-session-ended", "error": error}
+            state = self._snapshot_locked()
+            if not state["hostOnline"]:
+                return {"ok": False, "error": "房主已离线"}
+            if sid in self.idle_sessions:
+                if len(self.sessions) >= (self.room["memberLimit"] or MAX_MEMBERS):
+                    return {"ok": False, "code": "watch-room-full", "error": "房间已满"}
+                self.sessions[sid] = self.idle_sessions.pop(sid)
+                self._event_locked("viewer-joined", {"name": member["name"]})
+            member["lastSeen"] = time.monotonic()
+            return {"ok": True, "sessionId": sid, "roomId": room_id, "state": state,
+                    "seq": self.room["seq"], **self._members_locked(sid)}
 
     def reconnect_host(self, body):
         """持久化房主恢复控制权; 旧会话仍保留, 不能把控制权发给普通成员."""
@@ -439,11 +477,14 @@ class WatchService:
         else:
             if sid != self.host_id:
                 return {"ok": False, "error": "仅房主可移出成员"}
-            target = next((key for key, member in self.sessions.items()
+            target = next((key for pool in (self.sessions, self.idle_sessions) for key, member in pool.items()
                            if not member["host"] and member["id"] == body.get("memberId")), None)
             if not target:
                 return {"ok": False, "error": "成员已离开或无法移出"}
-            self.sessions.pop(target)
+            self.sessions.pop(target, None)
+            self.idle_sessions.pop(target, None)
+            if len(self.revoked) > 512:
+                self.revoked.clear()
             self.revoked.add(target)
             self._event_locked("members-changed", {})
         return {"ok": True, **self._members_locked(sid)}
@@ -519,14 +560,21 @@ class WatchService:
             return {"ok": True, "state": state, "serverTs": int(time.time() * 1000),
                     "hostOnline": bool(state.get("hostOnline"))}
 
-    def poll(self, sid, since, wait):
+    def poll(self, sid, since, wait, keepalive=False):
         deadline = time.monotonic() + min(20.0, max(0.0, float(wait or 0)))
         with self.cond:
+            self._expire_idle_locked()
             member = self._session_locked(sid)
             if member and not member["host"]:
                 member["lastSeen"] = time.monotonic()
+            elif member and keepalive:
+                member["lastSync"] = time.monotonic()
+            if member and keepalive:
+                return {"ok": True}
             while True:
                 if not self._session_locked(sid):
+                    if sid in self.idle_sessions:
+                        return {"ok": False, "code": "watch-session-expired", "error": "房间连接已超时"}
                     error = "你已被移出房间" if sid in self.revoked else "会话已结束，请重新加入"
                     return {"ok": False, "error": error, "code": "watch-session-ended"}
                 oldest = self.room["events"][0]["seq"] if self.room["events"] else self.room["seq"]
@@ -541,6 +589,7 @@ class WatchService:
 
     def leave(self, sid):
         with self.cond:
+            self.idle_sessions.pop(sid, None)
             rec = self._session_locked(sid)
             if not rec:
                 return {"ok": True}
@@ -555,9 +604,6 @@ class WatchService:
                 self._event_locked("host-disconnected", {})
             else:
                 self._event_locked("viewer-left", {"name": rec["name"]})
-            self.revoked.add(sid)
-            if len(self.revoked) > 512:
-                self.revoked.clear()
             self.sessions.pop(sid, None)
             self._save_locked(force=True)
             return {"ok": True}
@@ -606,11 +652,7 @@ class WatchService:
             with self.cond:
                 if not self.room:
                     continue
-                now = time.monotonic()
-                expired = [sid for sid, member in self.sessions.items()
-                           if not member["host"] and now - member["lastSeen"] >= MEMBER_OFFLINE_SECONDS]
-                for sid in expired:
-                    self.sessions.pop(sid)
+                self._expire_idle_locked()
                 projected = self._snapshot_locked()
                 self._event_locked("sync-heartbeat", {"source": "server",
                     "hostOnline": projected["hostOnline"], "hostStatus": projected["hostStatus"]})

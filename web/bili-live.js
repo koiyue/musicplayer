@@ -79,6 +79,49 @@
     return platform === "douyu" ? "/api/douyu/live" : "/api/bili/live";
   }
 
+  // 只向前追到最后一个连续缓冲区。尾部数据不够时等新数据，不能倒回去重播。
+  function catchUpLive(video, reserve = 1.2) {
+    const ranges = video.buffered;
+    const i = ranges.length - 1;
+    if (i < 0 || video.seeking) return;
+    const start = ranges.start(i);
+    const end = ranges.end(i);
+    const target = Math.max(start + 0.05, end - reserve);
+    if (end - target < 0.1 || target <= video.currentTime + 0.05) return;
+    try { video.currentTime = target; } catch (e) {}
+  }
+
+  function watchLiveProgress(engine, maxLatency, recover, onStable) {
+    let furthest = 0;
+    let stalled = 0;
+    let advancing = 0;
+    return setInterval(() => {
+      const v = engine.video;
+      if (engine.destroyed || !v || !engine.started || v.paused) {
+        stalled = 0;
+        advancing = 0;
+        furthest = 0;
+        return;
+      }
+      // 只认可超过历史进度的前进，来回播放同一小段不能重置卡顿计数。
+      const t = v.currentTime;
+      if (t > furthest + 0.05) {
+        furthest = t;
+        stalled = 0;
+        if (++advancing === 5) onStable?.();
+        const ranges = v.buffered;
+        if (ranges.length && ranges.end(ranges.length - 1) - t > maxLatency) catchUpLive(v);
+      } else {
+        advancing = 0;
+        if (++stalled === 3) catchUpLive(v);
+        if (stalled >= 7) {
+          stalled = 0;
+          recover();
+        }
+      }
+    }, 2000);
+  }
+
   /* ========================================================================
      1. 零依赖原生 fMP4 HLS-MSE 直播引擎
      ======================================================================== */
@@ -102,15 +145,16 @@
       this.initToken = "";
       this.initLoaded = false;
       this.lastSeq = -1;
+      this.stalledSeq = -1;
+      this.stalePolls = 0;
       this.seenSeqs = new Set();
       this.queue = [];
       this.appending = false;
       this.pollTimer = null;
       this.watchdogTimer = null;
       this.failCount = 0;
-      this.lastTime = 0;
-      this.stallCount = 0;
       this.started = false;
+      this.wantPlay = true;
       this.reconnecting = false;
     }
 
@@ -118,37 +162,11 @@
       if (this.destroyed) return;
       this.onStatus("正在连接直播流…");
       this._pollManifest(!!forceRefresh);
-      this._startWatchdog();
-    }
-
-    _startWatchdog() {
-      if (this.watchdogTimer) clearInterval(this.watchdogTimer);
-      this.watchdogTimer = setInterval(() => {
-        if (this.destroyed || !this.video) return;
-        const v = this.video;
-        if (v.paused || !this.started) {
-          this.stallCount = 0;
-          return;
-        }
-        const t = v.currentTime || 0;
-        if (Math.abs(t - this.lastTime) < 0.05) {
-          this.stallCount++;
-          // 若缓冲已到达前沿但播放停滞, 尝试微调跳转
-          if (this.stallCount === 3 && v.buffered.length) {
-            const end = v.buffered.end(v.buffered.length - 1);
-            if (end - t > 0.4) {
-              try { v.currentTime = Math.max(v.buffered.start(0), end - 1.2); } catch (e) {}
-            }
-          }
-          if (this.stallCount >= 7 && !this.reconnecting) {
-            this.stallCount = 0;
-            this._rebuild(true);
-          }
-        } else {
-          this.lastTime = t;
-          this.stallCount = 0;
-        }
-      }, 2000);
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = watchLiveProgress(this, 6.5, () => {
+        this.stalledSeq = this.lastSeq;
+        this._rebuild(true);
+      });
     }
 
     _pickMime(rawMime) {
@@ -190,9 +208,11 @@
           try {
             const sb = ms.addSourceBuffer(chosen);
             try { sb.mode = "segments"; } catch (e) {}
-            sb.addEventListener("updateend", () => this._onUpdateEnd());
+            sb.addEventListener("updateend", () => {
+              if (this.sb === sb) this._onUpdateEnd();
+            });
             sb.addEventListener("error", () => {
-              if (!this.destroyed && !this.reconnecting) this._rebuild(true);
+              if (this.sb === sb) this._rebuild(true);
             });
             this.sb = sb;
             resolve(true);
@@ -228,6 +248,9 @@
       if (this.destroyed || this.reconnecting) return;
       this.reconnecting = true;
       clearTimeout(this.pollTimer);
+      clearInterval(this.watchdogTimer);
+      this.abortCtl.abort();
+      this.abortCtl = new AbortController();
       this.onStatus("正在重连直播流…");
       this._detachMediaSource();
       this.lastSeq = -1;
@@ -235,7 +258,7 @@
       this.failCount = 0;
       await new Promise((r) => setTimeout(r, 350));
       this.reconnecting = false;
-      if (!this.destroyed) this._pollManifest(!!forceRefresh);
+      if (!this.destroyed) this.start(forceRefresh);
     }
 
     async _fetchSeg(token) {
@@ -297,22 +320,13 @@
       if (this.destroyed || !this.video) return;
       const v = this.video;
       if (v.buffered.length) {
-        const bStart = v.buffered.start(0);
-        const bEnd = v.buffered.end(v.buffered.length - 1);
         if (!this.started) {
           this.started = true;
           this.onStatus("");
-          try {
-            if (v.currentTime < bStart || v.currentTime > bEnd) {
-              v.currentTime = Math.max(bStart, bEnd - 1.5);
-            }
-          } catch (e) {}
-          v.play().catch(() => {
-            this.onStatus("点击画面开始播放");
+          catchUpLive(v, 1.5);
+          if (this.wantPlay) v.play().catch((error) => {
+            if (!this.destroyed && error.name === "NotAllowedError") this.onStatus("点击画面开始播放");
           });
-        } else if (!v.paused && bEnd - v.currentTime > 6.5) {
-          // 低延迟追帧
-          try { v.currentTime = Math.max(bStart, bEnd - 1.6); } catch (e) {}
         }
         if (this._trimBuffer(false)) return;
       }
@@ -321,6 +335,8 @@
 
     async _pollManifest(forceRefresh) {
       if (this.destroyed) return;
+      // 重建时会取消本轮请求。旧清单和分片不得写进新缓冲或启动第二条轮询。
+      const signal = this.abortCtl.signal;
       let nextDelay = 1000;
       try {
         const url = "/api/bili/live/manifest?room_id=" + encodeURIComponent(this.roomId) +
@@ -328,8 +344,8 @@
           "&line=" + encodeURIComponent(this.line) +
           (this.watchRoomSession ? "&watch_room_session=" + encodeURIComponent(this.watchRoomSession) : "") +
           (forceRefresh ? "&refresh=1" : "");
-        const j = await apiGet(url, this.abortCtl.signal);
-        if (this.destroyed) return;
+        const j = await apiGet(url, signal);
+        if (signal.aborted) return;
         if (!j || !j.ok) {
           this.failCount++;
           if (j && j.live_status !== undefined && j.live_status !== 1) {
@@ -344,6 +360,16 @@
           return;
         }
         this.failCount = 0;
+        const segs = j.segments || [];
+        // CDN 可能一直返回同一份清单。重连后先等分片更新，避免循环起播最后一秒。
+        if (this.stalledSeq >= 0 && (!segs.length || segs[segs.length - 1].seq === this.stalledSeq)) {
+          this.stalePolls++;
+          this.onStatus("正在等待新的直播分片…");
+          this.pollTimer = setTimeout(() => this._pollManifest(this.stalePolls % 5 === 0), 1500);
+          return;
+        }
+        this.stalledSeq = -1;
+        this.stalePolls = 0;
         this.onMeta({
           room_id: j.room_id,
           current_qn: j.current_qn,
@@ -354,17 +380,16 @@
         });
 
         const ok = await this._ensureMediaSource(j.mime);
-        if (!ok || this.destroyed) return;
+        if (!ok || signal.aborted) return;
 
         if (!this.initLoaded && j.init_token) {
           const initBuf = await this._fetchSeg(j.init_token);
-          if (this.destroyed) return;
+          if (signal.aborted) return;
           this.initToken = j.init_token;
           this.initLoaded = true;
           this._enqueueBuffer(initBuf, true);
         }
 
-        const segs = j.segments || [];
         let toFetch = [];
         if (this.lastSeq < 0) {
           // 首次起播: 优先从最后一个关键帧分片开始(延迟最低且不花屏)
@@ -388,7 +413,7 @@
         }
 
         for (const seg of toFetch) {
-          if (this.destroyed) return;
+          if (signal.aborted) return;
           this.seenSeqs.add(seg.seq);
           if (this.seenSeqs.size > 160) {
             const first = this.seenSeqs.values().next().value;
@@ -396,11 +421,11 @@
           }
           try {
             const buf = await this._fetchSeg(seg.token);
-            if (this.destroyed) return;
+            if (signal.aborted) return;
             this.lastSeq = Math.max(this.lastSeq, seg.seq);
             this._enqueueBuffer(buf, false);
           } catch (e) {
-            if (this.destroyed) return;
+            if (signal.aborted) return;
             // 单分片失败跳过, 若持续失败由 watchdog 重建
             this.lastSeq = Math.max(this.lastSeq, seg.seq);
           }
@@ -409,7 +434,7 @@
         const td = Number(j.target_duration) || 1.0;
         nextDelay = Math.max(650, Math.min(1800, Math.round(td * 850)));
       } catch (e) {
-        if (this.destroyed || (e && e.name === "AbortError")) return;
+        if (signal.aborted || (e && e.name === "AbortError")) return;
         this.failCount++;
         if (this.failCount >= 5) {
           this.onError("直播连接中断，请点击重试");
@@ -417,7 +442,7 @@
         }
         nextDelay = 1400;
       }
-      if (!this.destroyed) {
+      if (!signal.aborted) {
         this.pollTimer = setTimeout(() => this._pollManifest(false), nextDelay);
       }
     }
@@ -453,7 +478,9 @@
       this.onError = opts.onError || (() => {});
       this.destroyed = false;
       this.started = false;
+      this.wantPlay = true;
       this.player = null;
+      this.watchdogTimer = null;
       this.retryTimer = null;
       this.retryCount = 0;
       this.abortCtl = new AbortController();
@@ -474,7 +501,9 @@
         const j = await apiGet(url, this.abortCtl.signal);
         if (this.destroyed) return;
         if (!j || !j.ok || !j.stream_token) {
-          this.onError((j && j.error) || "获取斗鱼直播流失败");
+          const message = j?.error || "获取斗鱼直播流失败";
+          if (j?.live_status === 0) this.onError(message);
+          else this._retry(message);
           return;
         }
         this.onMeta({
@@ -483,21 +512,43 @@
           qualities: j.qualities || [],
           current_cdn: j.current_cdn || "",
           cdns: j.cdns || [],
+          quality_notice: j.quality_notice || "",
+          account_source: j.account_source || "",
         });
         this._attachPlayer(withTok("/api/douyu/live/flv?k=" + encodeURIComponent(j.stream_token)));
       } catch (e) {
         if (this.destroyed || (e && e.name === "AbortError")) return;
-        this.onError("获取斗鱼直播流失败");
+        this._retry("获取斗鱼直播流失败");
       }
     }
 
+    _retry(detail) {
+      if (this.destroyed || this.retryTimer) return;
+      // FLV 建连失败或中途断流时，让斗鱼为同一画质重新选择线路。
+      this.cdn = "";
+      this._detachPlayer();
+      if (this.retryCount >= 3) {
+        this.onError("斗鱼直播连接中断，请点击重试" + (detail ? " (" + detail + ")" : ""));
+        return;
+      }
+      this.onStatus("斗鱼直播流重连中…");
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = null;
+        this.start();
+      }, 1200 * ++this.retryCount);
+    }
+
     _detachPlayer() {
+      clearInterval(this.watchdogTimer);
+      clearTimeout(this.startupTimer);
+      this.started = false;
       if (this.player) {
-        try { this.player.pause(); } catch (e) {}
-        try { this.player.unload(); } catch (e) {}
-        try { this.player.detachMediaElement(); } catch (e) {}
-        try { this.player.destroy(); } catch (e) {}
+        const p = this.player;
         this.player = null;
+        try { p.pause(); } catch (e) {}
+        try { p.unload(); } catch (e) {}
+        try { p.detachMediaElement(); } catch (e) {}
+        try { p.destroy(); } catch (e) {}
       }
     }
 
@@ -510,42 +561,41 @@
           enableWorker: false,
           enableStashBuffer: true,
           stashInitialSize: 128 * 1024,
-          liveBufferLatencyChasing: true,
-          liveBufferLatencyMaxLatency: 4.5,
-          liveBufferLatencyMinRemain: 1.0,
+          // 统一按最后一段连续缓冲追帧，避免 mpegts 同时跳到缓冲空隙。
+          liveBufferLatencyChasing: false,
           autoCleanupSourceBuffer: true,
           autoCleanupMaxBackwardDuration: 25,
           autoCleanupMinBackwardDuration: 12,
         }
       );
       this.player = p;
-      p.on(window.mpegts.Events.ERROR, (errType, errDetail) => {
-        if (this.destroyed || this.player !== p) return;
-        if (this.retryCount < 3) {
-          this.retryCount++;
-          this.onStatus("直播流重连中…");
-          this._detachPlayer();
-          clearTimeout(this.retryTimer);
-          this.retryTimer = setTimeout(() => this.start(), 1200 * this.retryCount);
-        } else {
-          this.onError("斗鱼直播连接中断，请点击重试" + (errDetail ? " (" + errDetail + ")" : ""));
-        }
+      const retry = (detail) => {
+        if (this.player === p) this._retry(detail);
+      };
+      p.on(window.mpegts.Events.ERROR, (_, detail) => retry(detail));
+      // HTTP-FLV 被上游正常关闭时只收到 LOADING_COMPLETE，不一定会报 ERROR。
+      p.on(window.mpegts.Events.LOADING_COMPLETE, () => retry("直播流已断开"));
+      this.startupTimer = setTimeout(() => {
+        if (!this.started) retry("直播流起播超时");
+      }, 15000);
+      this.watchdogTimer = watchLiveProgress(this, 4.5, () => retry("播放进度停滞"), () => {
+        if (this.player === p) this.retryCount = 0;
       });
       p.on(window.mpegts.Events.MEDIA_INFO, () => {
-        if (this.destroyed) return;
-        this.retryCount = 0;
+        if (this.player !== p) return;
         this.started = true;
         this.onStatus("");
       });
       p.attachMediaElement(this.video);
       p.load();
+      if (this.player !== p || !this.wantPlay) return;
       Promise.resolve(p.play()).then(() => {
-        if (!this.destroyed) {
+        if (this.player === p) {
           this.started = true;
           this.onStatus("");
         }
       }).catch((err) => {
-        if (!this.destroyed && err && err.name === "NotAllowedError") {
+        if (this.player === p && err && err.name === "NotAllowedError") {
           this.started = true;
           this.onStatus("点击画面开始播放");
         }
@@ -703,6 +753,7 @@
             '<span class="blive-chat-state" id="blive-chat-state">连接中…</span>' +
           '</div>' +
           '<div class="blive-chat-list scroll-y" id="blive-chat-list"></div>' +
+          '<div class="blive-chat-notice" id="blive-chat-notice" role="status" aria-live="polite"></div>' +
           '<form class="blive-chat-form" id="blive-chat-form">' +
             '<input type="text" class="blive-chat-input" id="blive-chat-input" maxlength="30" placeholder="发条弹幕互动一下…">' +
             '<button type="submit" class="blive-chat-send" id="blive-chat-send">发送</button>' +
@@ -719,13 +770,13 @@
     return overlayEl ? overlayEl.querySelector("#" + id) : null;
   }
 
-  function showHud(text) {
+  function showHud(text, duration = 1100) {
     const h = q("blive-hud");
     if (!h) return;
     h.textContent = text;
     h.classList.add("show");
     clearTimeout(hudTimer);
-    hudTimer = setTimeout(() => h.classList.remove("show"), 1100);
+    hudTimer = setTimeout(() => h.classList.remove("show"), duration);
   }
 
   const CTL_HIDE_MS = 4000;
@@ -849,7 +900,8 @@
     const menu = q("blive-qn-menu");
     if (!btn || !menu) return;
     const cur = qualities.find((x) => x.qn === currentQn);
-    btn.textContent = cur ? cur.desc : (currentPlatform === "douyu" ? "原画" : (currentQn === 10000 ? "原画" : "画质"));
+    const original = currentPlatform === "douyu" ? currentQn === 0 : currentQn === 10000;
+    btn.textContent = cur ? cur.desc : (original ? "原画" : "画质");
     menu.innerHTML = qualities.map((it) =>
       '<button type="button" data-qn="' + it.qn + '" class="' + (it.qn === currentQn ? "active" : "") + '">' +
       esc(it.desc) + "</button>"
@@ -903,9 +955,9 @@
 
     // 先离线测量真实文本宽度, 再做严格物理防追尾/防重叠轨道选择
     const span = document.createElement("span");
-    span.className = "blive-dm-item";
+    span.className = "blive-dm-item" + (item.self ? " self" : "");
     span.textContent = item.type === "sc" ? ("[SC ¥" + (item.price || 0) + "] " + item.text) : item.text;
-    span.style.color = item.color || "#ffffff";
+    span.style.color = item.self ? "#ffffff" : (item.color || "#ffffff");
     span.style.visibility = "hidden";
     span.style.top = "-999px";
     layer.appendChild(span);
@@ -1014,10 +1066,13 @@
           '<div class="blive-chat-sc-head"><span>' + esc(it.user || "观众") + "</span><span>¥" + esc(it.price || 0) + "</span></div>" +
           '<div class="blive-chat-text">' + esc(it.text) + "</div>";
       } else {
-        div.className = "blive-chat-row";
-        div.innerHTML =
-          '<span class="blive-chat-user">' + esc(it.user || "观众") + '</span>' +
-          '<span class="blive-chat-text">' + esc(it.text) + "</span>";
+        div.className = "blive-chat-row" + (it.self ? " self" : "");
+        // 自己的弹幕靠右对齐, 昵称放在文字右侧
+        div.innerHTML = it.self
+          ? '<span class="blive-chat-text">' + esc(it.text) + "</span>" +
+            '<span class="blive-chat-user">' + esc(it.user || "我") + "</span>"
+          : '<span class="blive-chat-user">' + esc(it.user || "观众") + "</span>" +
+            '<span class="blive-chat-text">' + esc(it.text) + "</span>";
       }
       frag.appendChild(div);
       if (!it.history) screenBatch.push(it);
@@ -1061,15 +1116,24 @@
     stopDanmakuPoll(false);
     dmSeq = 0;
     const pref = apiPrefix(platform);
+    const room = currentRoom;
+    let lastNotice = "";
     const poll = async () => {
-      if (!currentRoom || currentRoom.room_id !== roomId || currentPlatform !== platform) return;
+      if (currentRoom !== room) return;
       try {
         const j = await apiGet(pref + "/danmaku?room_id=" + encodeURIComponent(roomId) + "&since=" + dmSeq);
-        if (!currentRoom || currentRoom.room_id !== roomId || currentPlatform !== platform) return;
+        if (currentRoom !== room) return;
+        const st = q("blive-chat-state");
+        if (platform === "douyu") {
+          const notice = j?.notice || j?.error || "";
+          if (notice && notice !== lastNotice && isOpen()) showToast(notice);
+          lastNotice = notice;
+          st.title = notice;
+          if (notice) st.textContent = notice;
+        }
         if (j && j.ok) {
           dmSeq = Number(j.seq) || dmSeq;
-          const st = q("blive-chat-state");
-          if (st) {
+          if (st && !lastNotice) {
             if (j.connected || j.state === "connected") st.textContent = "弹幕已连接";
             else if (j.state === "reconnecting") st.textContent = "重连中…";
             else st.textContent = "连接中…";
@@ -1079,7 +1143,7 @@
           if (j.live_ended) setTip("主播已下播", true);
         }
       } catch (e) {}
-      if (currentRoom && currentRoom.room_id === roomId && currentPlatform === platform) {
+      if (currentRoom === room) {
         dmTimer = setTimeout(poll, 1000);
       }
     };
@@ -1117,6 +1181,11 @@
     const commonCallbacks = {
       onMeta(meta) {
         if (meta.current_qn != null) currentQn = Number(meta.current_qn);
+        else if (currentPlatform === "douyu") currentQn = null;
+        if (currentPlatform === "douyu") {
+          q("blive-qn-btn").title = [meta.account_source, meta.quality_notice].filter(Boolean).join(" · ");
+          if (meta.quality_notice && !engine.retryCount && isOpen()) showHud(meta.quality_notice, 4000);
+        }
         if (Array.isArray(meta.qualities) && meta.qualities.length) qualities = meta.qualities;
         if (typeof meta.line === "number") currentLine = meta.line;
         if (meta.lines_count) linesCount = meta.lines_count;
@@ -1193,6 +1262,13 @@
       e.stopPropagation();
       togglePlay();
       showControls(true);
+    });
+    video.addEventListener("playing", () => {
+      // 首次真正开始播放才记入本机历史，暂停恢复、换线和自动重连不重复写入。
+      if (currentPlatform === "douyu" && engine && currentRoom && !currentRoom.historyRecorded) {
+        currentRoom.historyRecorded = true;
+        window.MusicHubPlayer?.recordDouyuHistory?.(currentRoom);
+      }
     });
     video.addEventListener("play", () => {
       if (window.MHNative || window.innerWidth <= 820) {
@@ -1367,21 +1443,36 @@
       if (!currentRoom) return;
       const inp = q("blive-chat-input");
       const btn = q("blive-chat-send");
+      const notice = q("blive-chat-notice");
+      const room = currentRoom;
       const text = (inp.value || "").trim();
-      if (!text) return;
+      if (!text || btn.disabled) return;
+      const report = (message) => {
+        if (currentRoom !== room) return;
+        if (room.platform === "douyu") notice.textContent = message;
+        if (isOpen()) showToast(message);
+      };
+      if (room.nextSendAt > Date.now()) {
+        report("斗鱼发言冷却中，请 " + Math.ceil((room.nextSendAt - Date.now()) / 1000) + " 秒后再试");
+        return;
+      }
+      notice.textContent = "";
       btn.disabled = true;
       try {
-        const j = await apiPost(apiPrefix(currentPlatform) + "/send_dm", { room_id: currentRoom.room_id, text });
+        const j = await apiPost(apiPrefix(room.platform) + "/send_dm", { room_id: room.room_id, text });
+        if (currentRoom !== room) return;
+        if (room.platform === "douyu" && j?.cooldown > 0) room.nextSendAt = Date.now() + j.cooldown * 1000;
         if (j && j.ok) {
-          inp.value = "";
-          showToast("弹幕已发送");
+          if (inp.value.trim() === text) inp.value = "";
+          if (isOpen()) showToast("弹幕已发送");
         } else {
-          showToast((j && j.error) || "发送失败");
+          const reason = j?.error || "弹幕发送失败";
+          report(j?.restricted ? "斗鱼弹幕发送受限 · " + reason : reason);
         }
       } catch (err) {
-        showToast("发送弹幕失败");
+        report("未收到弹幕发送结果，请检查连接");
       } finally {
-        btn.disabled = false;
+        if (currentRoom === room) btn.disabled = false;
       }
     });
 
@@ -1595,10 +1686,9 @@
     if (!video) return false;
     const wantPlay = video.paused;
     const localToggle = () => {
+      if (engine) engine.wantPlay = wantPlay;
       if (wantPlay) {
-        if (video.buffered.length) {
-          try { video.currentTime = Math.max(video.buffered.start(0), video.buffered.end(video.buffered.length - 1) - 1.2); } catch (err) {}
-        }
+        catchUpLive(video);
         video.play().catch(() => {});
       } else {
         video.pause();
@@ -1762,7 +1852,7 @@
     // 处于一起看房间中时, 点击直播间或输入房间号直达自动同步给全房成员
     if (!opts.fromWatchRoom && window.WatchRoom && window.WatchRoom.active && window.WatchRoom.selectLive) {
       if (currentRoom && currentRoom.room_id === rid && currentPlatform === platform) {
-        expand();
+        if (!opts.fromFeed) expand();
         return;
       }
       if (!window.WatchRoom.canControl()) {
@@ -1776,14 +1866,14 @@
           if (info && info.ok) seedObj = Object.assign({ platform }, info);
         } catch (e) {}
       }
-      window.WatchRoom.selectLive(seedObj);
+      window.WatchRoom.selectLive(seedObj, !opts.fromFeed);
       return;
     }
     // 同一房间已处于后台收起态时直接展开, 不重连断流
     if (currentRoom && currentRoom.room_id === rid && currentPlatform === platform && engine && !engine.destroyed) {
       watchRoomMode = !!opts.fromWatchRoom;
       watchRoomSession = opts.watchRoomSession || watchRoomSession;
-      expand();
+      if (!opts.minimized) expand();
       return;
     }
     watchRoomMode = !!opts.fromWatchRoom;
@@ -1799,6 +1889,8 @@
     stopDanmakuPoll(true);
 
     currentPlatform = platform;
+    q("blive-qn-btn").title = "";
+    q("blive-hud").classList.remove("show");
     const isDouyu = platform === "douyu";
     currentQn = isDouyu
       ? (Number(localStorage.getItem("mh_douyu_qn") || 0) || 0)
@@ -1815,7 +1907,11 @@
     q("blive-mob-follow")?.classList.toggle("hidden", isDouyu);
     q("blive-chat-form")?.classList.remove("hidden");
     const dmInp = q("blive-chat-input");
-    if (dmInp) dmInp.maxLength = isDouyu ? 50 : 30;
+    dmInp.maxLength = isDouyu ? 50 : 30;
+    dmInp.value = "";
+    q("blive-chat-send").disabled = false;
+    q("blive-chat-notice").textContent = "";
+    q("blive-chat-state").title = "";
 
     const seed = (typeof roomOrId === "object" && roomOrId) ? roomOrId : { room_id: rid };
     currentRoom = {
@@ -1861,13 +1957,17 @@
     if (oldLo && !oldLo.classList.contains("hidden") && typeof window.closeLyric === "function") {
       try { window.closeLyric(); } catch (e) {}
     }
-    document.body.classList.add("lo-open");
-    overlayEl.classList.remove("hidden");
-    showControls(true);
+    if (opts.minimized) {
+      overlayEl.classList.add("hidden");
+    } else {
+      document.body.classList.add("lo-open");
+      overlayEl.classList.remove("hidden");
+      showControls(true);
+    }
     if (!opts.fromFeed) syncRoomToFeedList(currentRoom, opts.roomList);
     syncPlayerBar();
     pushNativeMedia(false);
-    if (window.MHNative?.setBackAvailable) {
+    if (!opts.minimized && window.MHNative?.setBackAvailable) {
       try { window.MHNative.setBackAvailable(true); } catch (e) {}
     }
 
@@ -1923,6 +2023,7 @@
 
   function setWatchPlaying(wantPlay) {
     if (!currentRoom || !overlayEl) return;
+    if (engine) engine.wantPlay = wantPlay;
     const video = q("blive-video");
     if (!video) return;
     if (!wantPlay) {
@@ -1930,9 +2031,7 @@
         try { video.pause(); } catch (e) {}
       }
     } else if (video.paused && engine && engine.started) {
-      if (video.buffered.length) {
-        try { video.currentTime = Math.max(video.buffered.start(0), video.buffered.end(video.buffered.length - 1) - 1.2); } catch (e) {}
-      }
+      catchUpLive(video);
       video.play().catch(() => {});
     }
     syncPlayerBar();
@@ -2034,7 +2133,7 @@
   /* ========================================================================
      3. 共享直播卡片、搜索区块与分区目录渲染 (桌面端 + 移动端复用)
      ======================================================================== */
-  function createCard(room, onOpen) {
+  function createCard(room, onOpen, historyLabel) {
     const card = document.createElement("div");
     card.className = "blive-card";
     const isLive = room.live_status === undefined || room.live_status === 1;
@@ -2043,7 +2142,9 @@
     card.innerHTML =
       '<div class="blive-card-cov">' +
         (cov ? '<img loading="lazy" src="' + esc(cov) + '" alt="">' : "") +
-        '<span class="blive-badge' + (isLive ? "" : " off") + '"><span class="blive-badge-dot"></span>' + (isLive ? "LIVE" : "未开播") + "</span>" +
+        (historyLabel
+          ? '<span class="blive-badge off">' + esc(historyLabel) + '</span>'
+          : '<span class="blive-badge' + (isLive ? "" : " off") + '"><span class="blive-badge-dot"></span>' + (isLive ? "LIVE" : "未开播") + '</span>') +
         (room.area_name ? '<span class="blive-area-tag">' + esc(room.area_name) + "</span>" : "") +
         '<div class="blive-cov-meta">' +
           '<span class="blive-cov-up">' + esc(room.uname || ("房间 " + room.room_id)) + "</span>" +

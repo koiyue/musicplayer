@@ -1361,7 +1361,7 @@ function playView(i) {
 }
 function playFrom(list, index, biliCtx) {
   if (!list[index]) return;
-  if (window.WatchRoom?.beforePlay(list[index], list)) return;
+  if (window.WatchRoom?.beforePlay(list[index], list, true)) return;
   clearUpSpaceState();
   mobBiliFeedCtx = (biliCtx && ["feed", "hot", "short"].includes(biliCtx.mode)) ? biliCtx : null;
   state.queue = list.slice();
@@ -1371,7 +1371,7 @@ function playAt(i) {
   if (!state.queue[i] || window.WatchRoom?.beforePlay(state.queue[i], state.queue)) return;
   loadTrack(i, true);
 }
-function loadTrack(i, playing) {
+function loadTrack(i, playing, showPlayer = true) {
   const prevSong = state.index >= 0 ? state.queue[state.index] : null;
   const nextSong = state.queue[i];
   if (nextSong && window.BiliLive?.isLiveFeedSong?.(nextSong)) {
@@ -1401,6 +1401,8 @@ function loadTrack(i, playing) {
   if (playing) playAudio();
   markRows();
   savePlayerState(true);
+  // 一起看在列表页换片时继续同步音频，点击底部播放条后再加载画面。
+  if (!showPlayer) return;
   // 视频源(B站/抖音): 打开静音画面并跟随音频; 音频源: 一起看自动打开卡拉OK同步页, 普通模式开着时直接续播歌词
   if (isVideoSong(s)) { closeKaraoke(); openVideo(s); }
   else {
@@ -3079,6 +3081,7 @@ function updateVideoVisibility() {
 
 window.mhSetAppVisible = (visible) => {
   androidAppVisible = visible;
+  window.WatchRoom?.appVisibility(visible);
   updateVideoVisibility();
 };
 async function exitVideoFullscreen() {
@@ -3340,7 +3343,7 @@ function screenshotCurrentVideo() {
     const dataUrl = c.toDataURL("image/png");
     const s = state.queue[state.index];
     const tag = String((s && s.id) || "video").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 20) || "video";
-    const fname = "MusicHub_" + tag + "_" + Date.now() + ".png";
+    const fname = "Galaxveil_" + tag + "_" + Date.now() + ".png";
     if (window.MHNative && typeof window.MHNative.saveScreenshot === "function") {
       const res = String(window.MHNative.saveScreenshot(dataUrl, fname) || "");
       if (res.startsWith("ok:")) {
@@ -4540,6 +4543,7 @@ window.MusicHubPlayer = {
 window.WatchRoomMedia = {
   song: () => state.queue[state.index],
   queue: () => state.queue,
+  isOpen: () => !videoPage.classList.contains("hidden") || karaokeVisible(),
   video: () => videoInBackground || videoPage.classList.contains("hidden") ? null : vid,
   audioOnly: () => videoInBackground,
   panelChanged(open) {
@@ -4559,17 +4563,17 @@ window.WatchRoomMedia = {
     const headers = Object.assign({}, options.headers, {"X-MH-Token": TOKEN});
     return fetch(url, Object.assign({}, options, {headers}));
   },
-  apply(snapshot) {
+  apply(snapshot, showPlayer) {
     state.queue = snapshot.feedQueue;
     audio.playbackRate = snapshot.rate;
     $("lo-speed").value = String(snapshot.rate);
     videoQuality = snapshot.qn;
     syncVideoSettingsChips();
-    loadTrack(snapshot.index, false);
+    loadTrack(snapshot.index, false, showPlayer);
   },
   close() {
-    closeVideo();
-    closeKaraoke();
+    if (!videoPage.classList.contains("hidden")) closeVideo();
+    if (karaokeVisible()) closeKaraoke();
   },
   clear(hadSong) {
     closeVideo();
@@ -4607,12 +4611,12 @@ window.WatchRoomMedia = {
     markRows();
     paintPlaybackTime();
   },
-  select(song, list, qn) {
+  select(song, list, qn, showPlayer) {
     videoQuality = qn;
     state.queue = uniqueSongs(list.slice());
     let index = state.queue.findIndex((item) => songKey(item) === songKey(song));
     if (index < 0) index = state.queue.push(song) - 1;
-    loadTrack(index, true);
+    loadTrack(index, true, showPlayer);
   },
   step: playStep,
   rate(value) {
@@ -5970,42 +5974,13 @@ $("karaoke-romaji").addEventListener("click", () => {
   setKaraokeTools();
 });
 
-/* ---------------- 登录(扫码) ---------------- */
-const QR_LOGIN = {
-  netease: {
-    name: "网易云", qr: "/api/netease/qr", poll: "/api/netease/poll",
-    tip: "打开网易云音乐 App 扫码登录",
-    state(j) {
-      if (j.code === 803) return ["ok", "登录成功"];
-      if (j.code === 802) return ["scanned", "已扫码，请在手机上确认"];
-      if (j.code === 800) return ["expired", "二维码已过期"];
-      if (j.code === 8821) return ["blocked", "扫码登录被网易云风控拦截，请稍后重试"];
-      if (j.error) return ["wait", "查询失败：" + j.error];
-      return ["wait", "等待扫码…"];
-    },
-  },
-  bilibili: {
-    name: "哔哩哔哩", qr: "/api/bili/qr", poll: "/api/bili/poll",
-    tip: "打开哔哩哔哩 App 扫码登录",
-    state(j) {
-      if (j.code === 0 && j.logged_in) return ["ok", "登录成功"];
-      if (j.code === 86090) return ["scanned", "已扫码，请在手机上确认"];
-      if (j.code === 86038) return ["expired", "二维码已过期"];
-      if (j.code === 0) return ["blocked", j.message || "平台未返回登录凭证"];
-      if (j.code === -1 || j.error) return ["wait", "查询失败：" + (j.message || j.error)];
-      return ["wait", "等待扫码…"];
-    },
-  },
-};
-const LOGIN_WEB_ONLY = [["qq", "QQ音乐"], ["douyin", "抖音"], ["douyu", "斗鱼"]];
+/* ---------------- 登录 ---------------- */
+// 移动端不再提供扫码登录: 统一走网页登录(官方页面)+ 网易云手机号验证码
+const LOGIN_SOURCES = [
+  ["netease", "网易云"], ["bilibili", "哔哩哔哩"],
+  ["qq", "QQ音乐"], ["douyin", "抖音"], ["douyu", "斗鱼"],
+];
 
-let qrTimer = null;
-let qrSeq = 0;
-let qrBlocked = false;
-function stopQr() {
-  if (qrTimer) { clearInterval(qrTimer); qrTimer = null; }
-  qrSeq++;
-}
 
 // 网页登录: 打开原生 WebView 里的官方登录页, 登录后由原生回收 Cookie
 function openWebLogin(key) {
@@ -6183,11 +6158,9 @@ window.addEventListener("focus", () => {
 });
 
 function renderLoginList() {
-  stopQr();
-  const html = Object.keys(QR_LOGIN).map((k) => loginRowHtml(k, QR_LOGIN[k].name)).join("") +
-    LOGIN_WEB_ONLY.map(([k, n]) => loginRowHtml(k, n)).join("") +
+  const html = LOGIN_SOURCES.map(([k, n]) => loginRowHtml(k, n)).join("") +
     notifyStatusHtml() +
-    '<p class="login-note">扫码被风控时请用网页登录：在官方页面输入账号密码，成功后自动保存登录态。</p>';
+    '<p class="login-note">在官方页面登录，支持账号密码和短信验证码，登录成功后自动保存。</p>';
   $("login-body").innerHTML = html;
   const nb = $("notify-settings");
   if (nb) {
@@ -6198,21 +6171,20 @@ function renderLoginList() {
 }
 
 function renderLoginSource(key) {
-  const cfg = QR_LOGIN[key];
-  const name = cfg ? cfg.name : (SRC_NAME[key] || key);
+  const name = SRC_NAME[key] || key;
   const isLogged = loggedIn(key);
   const logoutMap = { netease: "/api/netease/logout", qq: "/api/qq/logout", bilibili: "/api/bili/logout", douyin: "/api/douyin/logout", douyu: "/api/douyu/logout" };
   $("login-body").innerHTML =
     '<div class="login-panel"><div class="login-tip">' + esc(name) + " 登录方式</div>" +
     '<button id="lg-web" type="button" class="login-big primary">网页登录（账号 / 密码）</button>' +
-    (cfg ? '<button id="lg-qr" type="button" class="login-big">扫码登录</button>' : "") +
+    (key === "netease" ? '<button id="lg-phone" type="button" class="login-big">手机号验证码登录（官方页面）</button>' : "") +
     (isLogged && logoutMap[key] ? '<button id="lg-logout" type="button" class="login-big">退出登录</button>' : "") +
     '<button id="lg-back" type="button" class="login-big">返回</button>' +
-    '<p class="login-note">' + (cfg
-      ? "扫码被风控时请用网页登录；网页登录由官方页面处理验证码，登录成功后自动保存。"
-      : "该音源暂未提供扫码，请在官方网页登录，登录成功后自动保存。") + "</p></div>";
+    '<p class="login-note">网页登录由官方页面处理账号密码和验证码，登录成功后自动保存。</p></div>';
   $("lg-web").onclick = () => openWebLogin(key);
-  if (cfg) $("lg-qr").onclick = () => openQr(key);
+  const lgPhone = $("lg-phone");
+  // 与桌面端一致: 验证码登录走官方登录组件(应用内打开官方页面并自动停在手机号表单)
+  if (lgPhone) lgPhone.onclick = () => openWebLogin("netease");
   const lgOut = $("lg-logout");
   if (lgOut && logoutMap[key]) {
     lgOut.onclick = async () => {
@@ -6227,70 +6199,7 @@ function renderLoginSource(key) {
   $("lg-back").onclick = renderLoginList;
 }
 
-function loadQrImage(cfg) {
-  stopQr();
-  qrBlocked = false;
-  const seq = qrSeq;
-  $("qr-mask").classList.add("hidden");
-  $("qr-tip").textContent = cfg.tip;
-  const img = $("qr-img");
-  img.onerror = () => { $("qr-tip").textContent = "二维码加载失败，请点「刷新二维码」重试"; };
-  img.src = withTok(cfg.qr + "?ts=" + Date.now());
-  qrTimer = setInterval(async () => {
-    if (seq !== qrSeq) return;
-    let j;
-    try { j = await api(cfg.poll); } catch (e) {
-      if (seq === qrSeq) $("qr-tip").textContent = "查询登录状态失败，请检查网络";
-      return;
-    }
-    if (seq !== qrSeq) return;
-    const [kind, msg] = cfg.state(j);
-    if (kind === "ok") {
-      stopQr();
-      $("qr-mask").classList.remove("hidden");
-      $("qr-mask").textContent = "登录成功 ✓";
-      $("qr-tip").textContent = "已登录";
-      toast(cfg.name + " 登录成功");
-      refreshLoginStatus();
-      setTimeout(() => {
-        $("loginpage").classList.add("hidden");
-        notifyBack();
-        loadHome();
-      }, 800);
-    } else if (kind === "scanned" || kind === "wait") {
-      $("qr-tip").textContent = msg;
-    } else {
-      stopQr();
-      qrBlocked = kind === "blocked";
-      $("qr-mask").classList.remove("hidden");
-      $("qr-mask").textContent = kind === "blocked"
-        ? "扫码被风控，点击改用网页登录"
-        : msg + "，点击刷新";
-      $("qr-tip").textContent = msg;
-    }
-  }, 2000);
-}
-
-function openQr(key) {
-  const cfg = QR_LOGIN[key];
-  if (!cfg) return;
-  $("login-body").innerHTML =
-    '<div class="qr-panel"><div id="qr-tip" class="login-tip"></div>' +
-    '<div class="qr-wrap"><img id="qr-img" alt="登录二维码">' +
-    '<div id="qr-mask" class="qr-mask hidden"></div></div>' +
-    '<div class="login-actions"><button id="qr-back" type="button">返回</button>' +
-    '<button id="qr-web" type="button">网页登录</button>' +
-    '<button id="qr-refresh" type="button" class="primary">刷新二维码</button></div></div>';
-  $("qr-back").onclick = renderLoginList;
-  $("qr-web").onclick = () => openWebLogin(key);
-  $("qr-refresh").onclick = () => loadQrImage(cfg);
-  // 被风控时点击蒙层直接切到网页登录, 其余情况刷新二维码
-  $("qr-mask").onclick = () => (qrBlocked ? openWebLogin(key) : loadQrImage(cfg));
-  loadQrImage(cfg);
-}
-
 function closeLogin() {
-  stopQr();
   $("loginpage").classList.add("hidden");
   notifyBack();
 }

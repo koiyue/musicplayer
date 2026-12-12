@@ -7,16 +7,17 @@
   const media = window.WatchRoomMedia || {
     song: curSong,
     queue: aq,
+    isOpen: () => lyricOpen || dyPl.open,
     video() {
       const song = curSong();
       return song ? $(song.source === "bilibili" ? "lo-video-el" : "dy-video") : null;
     },
     save: () => player.state.feedMode ? player.state.mainIndex : player.state.index,
-    apply(snapshot) {
+    apply(snapshot, showPlayer) {
       this.close();
       player.reset();
       player.apply(snapshot);
-      openLyric();
+      if (showPlayer) openLyric();
     },
     close() {
       if (lyricOpen) closeLyric();
@@ -39,13 +40,13 @@
       player.restorePlayerBar();
       player.renderLists();
     },
-    select(song, list, qn) {
+    select(song, list, qn, showPlayer) {
       settings.pos = null;
       biliQn = qn;
       if (song.source !== "douyin" && dyPl.open) dyPlClose();
       const alreadyOpen = lyricOpen && song.source !== "douyin";
       playFeed(song, list, true);
-      if (!alreadyOpen) openLyric();
+      if (showPlayer && !alreadyOpen) openLyric();
     },
     step: (amount) => amount > 0 ? next() : prev(),
     rate(value) {
@@ -62,6 +63,7 @@
   };
   const W = {room: null, applying: false, notice: "", view: "lobby", roomView: "active",
     playerChat: false, selectedRoom: null};
+  const playerPageOpen = () => !!(media.isOpen?.() || window.BiliLive?.isOpen?.());
   const directory = {lan: [], server: [], pending: false, serverError: "", timer: null};
   const emotes = {packages: null, byText: null, byId: new Map(), resolving: new Set(), missing: new Set(), pending: null, selected: 0, retryAt: 0};
   const chatRows = new WeakMap();
@@ -149,7 +151,7 @@
     });
     const out = await response.json();
     if (!response.ok || out.error || out.ok === false) {
-      throw Object.assign(new Error(out.error || "连接失败"), {code: out.code});
+      throw Object.assign(new Error(out.error || "连接失败"), {code: out.code, status: response.status});
     }
     if (!isLongPoll && W.room && base) {
       const sample = Math.max(0, Math.min(2000, performance.now() - started));
@@ -412,6 +414,11 @@
       room.pendingSeek = true;
     }
     if (changed) {
+      // 先记录本机页面，再关闭旧播放器。远端选片、连播和重连不应打断本机浏览。
+      const requested = room.requestedView;
+      room.requestedView = null;
+      const showPlayer = playerPageOpen() || (!previous && room.resumeView) || !!(requested && state.song &&
+        Date.now() < requested.until && requested.key === player.songKey(state.song));
       room.progress.clear();
       room.retries.clear();
       W.applying = true;
@@ -424,6 +431,7 @@
           audio.pause();
           window.BiliLive?.openRoom?.(liveSeedFromSong(state.song), {
             fromWatchRoom: true,
+            minimized: !showPlayer,
             watchRoomSession: room.persistent ? room.session : "",
           });
         } else {
@@ -435,7 +443,7 @@
             playing: false, time: state.currentTime, duration: state.duration,
             rate: state.playbackRate, qn: state.currentQn, song_rev: state.mediaRevision,
             state_seq: state.seq, anchor_wall_ms: Date.now(),
-          });
+          }, showPlayer);
         }
       } finally {
         W.applying = false;
@@ -458,15 +466,20 @@
     if (W.room === room) render();
   }
 
-  async function submitCommand(action, details) {
+  async function submitCommand(action, details, openPlayer = false) {
     const room = W.room;
     if (!canControl()) { toast("房主已限制成员操作"); return; }
+    // 仅本机主动点开的视频卡片可以在选片应答到达时展开播放器。
+    const view = openPlayer && !playerPageOpen()
+      ? {key: player.songKey(details.song), until: Date.now() + 12000} : null;
+    if (action === "select") room.requestedView = view;
     try {
       const out = await request("/api/watch/command", Object.assign({
         session: room.session, action, mediaRevision: Number(room.state?.mediaRevision || 0),
       }, details), room.base, room.abort.signal);
       if (W.room === room && room.persistent && out?.state) applyState(room, out.state);
     } catch (error) {
+      if (room.requestedView === view) room.requestedView = null;
       if (W.room === room) toast(error.message);
     }
   }
@@ -630,7 +643,11 @@
     sendHost(room, now);
   }
 
-  async function poll(room) {
+  async function poll(room, wait = 20) {
+    if (W.room !== room) return;
+    clearTimeout(room.pollTimer);
+    room.pollAbort?.abort();
+    room.pollStartedAt = Date.now();
     const {session, base, abort} = room;
     let delay = 30;
     // 客户端兜底超时(28s): 防止移动网络/锁屏后半开 TCP 僵尸连接把长轮询永久卡死
@@ -640,8 +657,8 @@
     const pollTimeout = setTimeout(() => reqCtrl.abort(), 28000);
     room.pollAbort = reqCtrl;
     try {
-      const out = await query("/api/watch/events", {session, since: room.eventSeq, wait: 20}, base, reqCtrl.signal);
-      if (W.room !== room) return;
+      const out = await query("/api/watch/events", {session, since: room.eventSeq, wait}, base, reqCtrl.signal);
+      if (W.room !== room || room.pollAbort !== reqCtrl) return;
       room.pollError = "";
       room.eventSeq = out.seq;
       applyPermissions(room, out.state);
@@ -677,8 +694,16 @@
         if (event.type === "watch-command") receiveCommand(event.payload);
       }
     } catch (error) {
-      if (W.room !== room) return;
-      if (error.code === "watch-session-ended") {
+      if (W.room !== room || room.pollAbort !== reqCtrl) return;
+      if (error.code === "watch-session-expired" && room.role !== "host") {
+        W.pending = connectionInfo(room);
+        W.pending.resumeView = playerPageOpen();
+        if (!room.persistent) W.pending.chat = room.chat;
+        leave(true);
+        resumePendingRoom();
+        return;
+      }
+      if (error.code === "watch-session-ended" || error.status === 410) {
         leave();
         setNotice(error.message);
         toast(error.message);
@@ -691,8 +716,10 @@
     } finally {
       clearTimeout(pollTimeout);
       abort.signal.removeEventListener("abort", onRoomAbort);
-      if (room.pollAbort === reqCtrl) room.pollAbort = null;
-      if (W.room === room) room.pollTimer = setTimeout(() => poll(room), delay);
+      if (room.pollAbort === reqCtrl) {
+        room.pollAbort = null;
+        if (W.room === room) room.pollTimer = setTimeout(() => poll(room), delay);
+      }
     }
   }
   function start(room) {
@@ -705,7 +732,15 @@
     });
     W.room = room;
     try { window.pywebview?.api?.set_video_active?.(true); } catch (e) {}
-    try { window.MHNative?.setWatchRoomActive?.(true); } catch (e) {}
+    try {
+      // 后台保活不接收历史事件、不推进前台的 eventSeq。
+      const params = new URLSearchParams({session: room.session, since: Number.MAX_SAFE_INTEGER, wait: 0, keepalive: 1});
+      if (!room.base) {
+        params.set("t", document.querySelector('meta[name="mh-token"]')?.content || "");
+      }
+      const heartbeat = peerUrl(room.base, "/api/watch/events?" + params);
+      window.MHNative?.setWatchRoomActive?.(true, heartbeat);
+    } catch (e) {}
     if (room.role === "host") syncHost(room, performance.now());
     room.timer = setInterval(() => {
       const now = performance.now();
@@ -1102,7 +1137,53 @@
     directory.pending = false;
     renderDirectory();
   }
-  async function connect(selectedRoom = null) {
+  function connectionInfo(room) {
+    return {session: room.session, base: room.base, roomId: room.roomId, name: room.roomName,
+      persistent: room.persistent};
+  }
+  let savingRoom = Promise.resolve();
+  function rememberRoom(info) {
+    savingRoom = savingRoom.then(() => request("/api/watch/last-room", info || {})).catch(() => {});
+  }
+  async function resumePendingRoom() {
+    const saved = W.pending;
+    if (!saved || W.room || W.connecting || W.resuming) return;
+    if (!saved.persistent && (document.hidden || W.appHidden)) return;
+    clearTimeout(W.resumeTimer);
+    W.resuming = true;
+    try {
+      if (!saved.persistent && !saved.confirmed) {
+        const ok = await window.MusicHubControls.confirm(
+          "是否重新连接上次的一起看房间「" + (saved.name || saved.roomId) + "」？",
+          {title: "一起看连接已断开", okText: "重新连接", cancelText: "退出房间", danger: false});
+        if (W.pending !== saved) return;
+        if (!ok) {
+          W.pending = null;
+          rememberRoom(null);
+          request("/api/watch/leave", {session: saved.session}, saved.base).catch(() => {});
+          return;
+        }
+        saved.confirmed = true;
+      }
+      await connect(saved, true);
+    } catch (error) {
+      if (W.pending !== saved) return;
+      if (["watch-session-ended", "watch-room-full"].includes(error.code) ||
+          [400, 403, 404, 410].includes(error.status)) {
+        W.pending = null;
+        rememberRoom(null);
+        setNotice(error.message);
+        toast(error.message);
+      } else {
+        setNotice(error.message + "，正在重新连接…");
+        saved.retryMs = Math.min(15000, (saved.retryMs || 1000) * 2);
+        W.resumeTimer = setTimeout(resumePendingRoom, saved.retryMs);
+      }
+    } finally {
+      W.resuming = false;
+    }
+  }
+  async function connect(selectedRoom = null, resuming = false) {
     if (W.room || W.connecting) return;
     const member = !!selectedRoom;
     W.connecting = true;
@@ -1122,9 +1203,11 @@
     const roomId = selectedRoom?.roomId || "";
     try {
       await nicknameReady;
-      const nickname = await saveNickname($("watch-room-nickname").value.trim(), controller.signal);
       const passwordInput = $(member ? "watch-room-join-password" : "watch-room-create-password");
-      const body = {nickname, password: passwordInput.value};
+      const body = resuming ? {session: selectedRoom.session, persistent: selectedRoom.persistent} : {
+        nickname: await saveNickname($("watch-room-nickname").value.trim(), controller.signal),
+        password: passwordInput.value,
+      };
       if (roomId) body.roomId = roomId;
       if (!member) {
         body.roomCode = $("watch-room-custom-code").value.trim();
@@ -1135,7 +1218,8 @@
         }
         if (media.lanAddresses) body.lanIps = media.lanAddresses();
       }
-      const out = await request(member ? "/api/watch/join" : "/api/watch/create", body, activeBase, controller.signal);
+      const action = resuming ? "resume" : member ? "join" : "create";
+      const out = await request("/api/watch/" + action, body, activeBase, controller.signal);
       session = out.sessionId;
       if (!session || !out.state) throw new Error("服务未返回有效房间，请刷新应用后重试");
       if (roomId && out.roomId !== roomId) throw new Error("房间已更换，请刷新列表并确认房间码");
@@ -1160,7 +1244,8 @@
         savedPlayer: media.save(),
         roomId: out.roomId,
         roomName: out.name || out.roomName || selectedRoom?.name || "",
-        chat: Array.isArray(out.chat) ? out.chat.slice(-100) : [],
+        chat: Array.isArray(out.chat) ? out.chat.slice(-100) : (selectedRoom?.chat || []),
+        resumeView: resuming && !!selectedRoom.resumeView,
         allowControl: out.state.allowMemberControl === true,
         controlEpoch: Number(out.state.controlEpoch || 0),
         state: (member || isPersistent) ? null : out.state,
@@ -1176,13 +1261,17 @@
         $("watch-room-custom-code").value = "";
         if ($("watch-room-custom-name")) $("watch-room-custom-name").value = "";
       }
+      clearTimeout(W.resumeTimer);
+      W.pending = null;
       start(room);
+      if (out.cookieWarning) toast(out.cookieWarning);
+      rememberRoom(room.base ? connectionInfo(room) : null);
       setLobbyView("lobby");
       if (member || isPersistent) applyState(room, out.state);
       else if (!out.lanUrls?.length && !out.relayUrl) setNotice("未检测到局域网地址，可以改用服务器开房。");
     } catch (error) {
       if (W.room && W.room.session === session) leave();
-      else if (session) request("/api/watch/leave", {session}, activeBase).catch(() => {});
+      else if (session && !resuming) request("/api/watch/leave", {session}, activeBase).catch(() => {});
       if (member && selectedRoom?.persistent && selectedRoom.savedAccess &&
           /密码/.test(error?.message || "")) {
         selectedRoom.savedAccess = false;
@@ -1201,7 +1290,7 @@
       renderDirectory();
     }
   }
-  function leave() {
+  function leave(suspended = false) {
     const room = W.room;
     if (!room) return;
     W.room = null;
@@ -1213,13 +1302,16 @@
     room.abort.abort();
     clearTimeout(room.pollTimer);
     clearInterval(room.timer);
-    request("/api/watch/leave", {session: room.session}, room.base).catch(() => {});
+    if (!suspended) {
+      rememberRoom(null);
+      request("/api/watch/leave", {session: room.session}, room.base).catch(() => {});
+    }
     if (room.liveSong || liveSong(room.state?.song)) {
       window.BiliLive?.closeRoom?.(true);
     }
     if (room.role === "member" || room.persistent || media.restoreHost) media.restore(room.savedPlayer);
     try { window.pywebview?.api?.set_video_active?.(false); } catch (e) {}
-    try { window.MHNative?.setWatchRoomActive?.(false); } catch (e) {}
+    try { window.MHNative?.setWatchRoomActive?.(false, ""); } catch (e) {}
     setNotice("");
     render();
   }
@@ -1400,11 +1492,10 @@
   }
   function wakeHost() {
     const room = W.room;
-    if (!room) return;
-    if (room.pollError && room.pollTimer) {
-      clearTimeout(room.pollTimer);
-      room.pollTimer = null;
-      poll(room);
+    if (!room) return resumePendingRoom();
+    if (room.pollError || Date.now() - room.pollStartedAt >= 5000) {
+      // 恢复前台时丢弃挂起的长轮询，立即读取最新快照。
+      poll(room, 0);
     }
     if (room.role !== "host") return;
     room.heartbeatAt = room.retryAfter = 0;
@@ -1412,6 +1503,11 @@
   }
   function bind() {
     nicknameReady = loadNickname().catch(() => {});
+    nicknameReady.then(() => request("/api/watch/last-room")).then(({room}) => {
+      if (!room?.session || !room.base || !room.roomId || W.room || W.connecting || W.pending) return;
+      W.pending = room;
+      resumePendingRoom();
+    }).catch(() => {});
     window.addEventListener("pageshow", wakeHost);
     window.addEventListener("online", wakeHost);
     document.addEventListener("fullscreenchange", fitDesktopPanelToFullscreen);
@@ -1463,7 +1559,7 @@
         setNotice("已加入过该持久房间，可免密码直接进入");
       }
     };
-    $("watch-room-leave").onclick = leave;
+    $("watch-room-leave").onclick = () => leave();
     $("watch-room-restrict").onchange = (event) => savePermissions(!event.target.checked);
     $("watch-room-scope")?.addEventListener("change", updateCreateScopeUI);
     $("watch-room-sync-cookie")?.addEventListener("click", async () => {
@@ -1478,9 +1574,10 @@
         }, "", room.abort.signal);
         if (W.room !== room) return;
         room.hasCookie = !!out.hasCookie;
-        const plats = Array.isArray(out.platforms) && out.platforms.length ? "（" + out.platforms.join("/") + "）" : "";
-        setNotice("");
-        toast("已加密同步房间 Cookie" + plats);
+        const names = {bilibili: "哔哩哔哩", netease: "网易云", qq: "QQ音乐", douyin: "抖音", douyu: "斗鱼"};
+        const platforms = (out.platforms || []).map((key) => names[key] || key).join("、");
+        setNotice(out.cookieWarning || "");
+        toast(out.cookieWarning || (platforms ? "已同步房间账号（" + platforms + "）" : "服务器未保存任何平台账号"));
       } catch (error) {
         if (W.room === room) setNotice(error.message);
       } finally {
@@ -1580,7 +1677,7 @@
     $("watch-room-emote-toggle").onclick = toggleEmotes;
     function updateHost(event) {
       const room = W.room;
-      if (!room || room.role !== "host" || !room.sharing) return;
+      if (!room || room.role !== "host" || !room.sharing || room.liveSong) return;
       if (event.type === "pause" && (room.holdingAudio || (media.audioOnly && media.audioOnly()))) return;
       if (event.type === "ended") {
         if (media.queue().filter(shareableSong).length > 1 && media.step) {
@@ -1606,14 +1703,14 @@
       (type) => audio.addEventListener(type, updateHost));
     audio.addEventListener("ended", () => {
       const room = W.room;
-      if (!room || !room.persistent || !canControl()) return;
+      if (!room || !room.persistent || !canControl() || liveSong(room.state?.song)) return;
       if ((room.state?.queue?.length || 0) > 1 && room.state?.song) {
         submitCommand("next", {expectedRevision: Number(room.state.mediaRevision || 0)});
       }
     });
     audio.addEventListener("loadedmetadata", () => {
       const room = W.room;
-      if (!room || !room.persistent || !canControl() || !room.state?.song) return;
+      if (!room || !room.persistent || !canControl() || !room.state?.song || liveSong(room.state.song)) return;
       if (Number.isFinite(audio.duration) && audio.duration > 0 &&
           Math.abs((room.state.duration || 0) - audio.duration) > 1.0) {
         submitCommand("sync_duration", {value: audio.duration});
@@ -1626,6 +1723,10 @@
     get applying() { return W.applying; },
     isMember,
     canControl,
+    appVisibility(visible) {
+      W.appHidden = !visible;
+      if (visible) wakeHost();
+    },
     updateVideoVisibility(video, visible) {
       const room = W.room;
       if (!room) return;
@@ -1639,8 +1740,8 @@
       room.videoSeekAfter = 0;
       const now = performance.now();
       room.videoGraceUntil = visible ? Math.max(room.videoGraceUntil || 0, now + 4500) : 0;
-      if (room.role === "host") wakeHost();
-      else syncMember(room, now);
+      if (visible || room.role === "host") wakeHost();
+      if (room.role !== "host") syncMember(room, now);
       player.tick();
     },
     grantBufferGrace(ms = 4000) {
@@ -1708,17 +1809,18 @@
       if (!videoSong(song) && Object.keys(extra).length) params.extra = JSON.stringify(extra);
       return peerUrl(room.base, "/proxy?" + new URLSearchParams(params));
     },
-    beforePlay(song, list) {
+    beforePlay(song, list, openPlayer = false) {
       const room = W.room;
       if (!room) return false;
       if (!shareableSong(song)) {
         toast("一起看暂不支持本地文件");
         return true;
       }
+      const showPlayer = openPlayer || playerPageOpen();
       if (liveSong(song)) {
         const cleanLive = clean(song);
         if (isMember()) {
-          submitCommand("select", {song: cleanLive, queue: [cleanLive]});
+          submitCommand("select", {song: cleanLive, queue: [cleanLive]}, openPlayer);
           return true;
         }
         room.liveSong = cleanLive;
@@ -1726,22 +1828,22 @@
         room.blocked.clear();
         media.close?.();
         audio.pause();
-        window.BiliLive?.openRoom?.(liveSeedFromSong(cleanLive), {fromWatchRoom: true});
+        window.BiliLive?.openRoom?.(liveSeedFromSong(cleanLive), {fromWatchRoom: true, minimized: !showPlayer});
+        return true;
+      }
+      const queue = (list || [song]).filter(shareableSong);
+      if (isMember()) {
+        submitCommand("select", {song: clean(song), queue: sharedQueue(queue, song)}, openPlayer);
         return true;
       }
       if (room.liveSong) room.liveSong = null;
       if (window.BiliLive?.isActive?.()) window.BiliLive.closeRoom(true);
-      const queue = (list || [song]).filter(shareableSong);
-      if (isMember()) {
-        submitCommand("select", {song: clean(song), queue: sharedQueue(queue, song)});
-        return true;
-      }
       room.sharing = room.wantsPlay = room.dirty = true;
       room.blocked.clear();
-      media.select(song, queue, room.qn);
+      media.select(song, queue, room.qn, showPlayer);
       return true;
     },
-    selectLive(roomData) {
+    selectLive(roomData, openPlayer = true) {
       const room = W.room;
       if (!room) return false;
       if (!canControl()) {
@@ -1749,7 +1851,7 @@
         return true;
       }
       const song = liveSongFromRoom(roomData);
-      return this.beforePlay(song, [song]);
+      return this.beforePlay(song, [song], openPlayer);
     },
     openChat() {
       if (W.room) openRoomView("chat", true);
