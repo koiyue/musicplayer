@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <title>Galaxveil</title>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
-<link rel="stylesheet" href="/m/style.css?v=1.0.2.28">
-<link rel="stylesheet" href="/web/ui-controls.css?v=1.0.2.28">
+<link rel="stylesheet" href="/m/style.css?v=1.0.2.31">
+<link rel="stylesheet" href="/web/ui-controls.css?v=1.0.2.31">
 <link rel="stylesheet" href="/web/bili-live.css?v=1.0.2.25">
 </head>
 <body>
@@ -479,14 +479,12 @@
       <div class="watch-relay-head">
         <span class="watch-relay-title">服务器节点 <small id="watch-relay-ver"></small></span>
         <div class="watch-relay-tools">
-          <button type="button" class="watch-mini-btn" id="watch-relay-refresh">测速</button>
-          <button type="button" class="watch-mini-btn" id="watch-relay-update">更新节点</button>
-          <button type="button" class="watch-mini-btn primary" id="watch-app-update">检查更新</button>
+          <button type="button" class="watch-mini-btn" id="watch-relay-refresh">刷新</button>
+          <button type="button" class="watch-mini-btn primary" id="watch-relay-update">更新节点</button>
         </div>
       </div>
       <div id="watch-relay-list" class="watch-relay-list"></div>
       <div class="watch-relay-foot">创建房间时自动选择延迟最低的节点中转</div>
-      <div id="watch-update-banner" class="watch-update-banner hidden"></div>
     </div>
     <label id="watch-room-nickname-field" class="watch-field hidden">客户端昵称
       <input id="watch-room-nickname" maxlength="20" autocomplete="nickname" placeholder="留空自动生成并保存">
@@ -725,6 +723,12 @@
       </div>
       <p class="mobile-settings-hint mobile-skin-name" id="set-skin-file-name">支持 JPG、PNG、GIF、WebP、MP4、WebM，单个文件不超过 200 MB。</p>
     </div>
+    <div class="mobile-settings-sep">应用更新</div>
+    <div class="mobile-settings-row mobile-settings-toggle">
+      <label>软件版本更新</label>
+      <button type="button" class="watch-mini-btn primary" id="watch-app-update">检查更新</button>
+    </div>
+    <div id="watch-update-banner" class="watch-update-banner hidden" style="margin-top:8px;"></div>
     <div id="settings-status" role="status"></div>
     <div class="login-actions"><button id="settings-save" type="button" class="primary">保存</button></div>
   </div>
@@ -736,7 +740,7 @@
 <script src="/web/mpegts.min.js"></script>
 <script src="/web/playback-retry.js?v=1.0.2.26-r2"></script>
 <script src="/web/bili-live.js?v=1.0.2.26-r2"></script>
-<script src="/m/app.js?v=1.0.2.28"></script>
-<script src="/web/watch-room.js?v=1.0.2.28"></script>
+<script src="/m/app.js?v=1.0.2.31"></script>
+<script src="/web/watch-room.js?v=1.0.2.31"></script>
 </body>
 </html>

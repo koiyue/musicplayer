@@ -1645,11 +1645,15 @@
     list.appendChild(frag);
   }
 
-  async function refreshRelaysStatus(probe = true) {
+  async function refreshRelaysStatus(probe = true, reload = false) {
     if (relayState.probing) return;
     const btn = $("watch-relay-refresh");
     relayState.probing = !!probe;
-    if (btn) btn.disabled = true;
+    const origText = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      if (probe) btn.textContent = "刷新中…";
+    }
     if (!relayState.nodes.length) {
       try {
         const fast = await request("/api/watch/relays/status");
@@ -1661,11 +1665,15 @@
     }
     renderRelaysList();
     if (!probe) {
-      if (btn) btn.disabled = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origText || "刷新";
+      }
       return;
     }
     try {
-      const out = await request("/api/watch/relays/status?probe=1");
+      const q = "/api/watch/relays/status?probe=1" + (reload ? "&reload=1" : "");
+      const out = await request(q);
       if (out?.ok) {
         relayState.version = Number(out.version) || relayState.version;
         relayState.nodes = Array.isArray(out.nodes) ? out.nodes : [];
@@ -1675,7 +1683,10 @@
       // 保留上次结果
     } finally {
       relayState.probing = false;
-      if (btn) btn.disabled = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origText || "刷新";
+      }
       renderRelaysList();
     }
   }
@@ -1755,7 +1766,6 @@
         '</div>' +
         '<div class="mh-upd-status" id="mh-upd-status"></div>' +
         '<div class="mh-upd-actions">' +
-          '<button type="button" class="mh-upd-btn" id="mh-upd-relays">仅更新节点</button>' +
           '<button type="button" class="mh-upd-btn" id="mh-upd-skip">暂不更新</button>' +
           '<button type="button" class="mh-upd-btn primary hidden" id="mh-upd-go">立即更新</button>' +
         '</div>' +
@@ -1777,7 +1787,6 @@
     });
     modal.querySelector("#mh-upd-x").addEventListener("click", () => closeModal(false));
     modal.querySelector("#mh-upd-skip").addEventListener("click", () => closeModal(true));
-    modal.querySelector("#mh-upd-relays").addEventListener("click", (e) => updateRelaysOnly(e.currentTarget));
     modal.querySelector("#mh-upd-go").addEventListener("click", () => handleUpdatePrimaryAction());
     return modal;
   }
@@ -1983,7 +1992,7 @@
   }
 
   function bindRelayAndUpdateUI() {
-    $("watch-relay-refresh")?.addEventListener("click", () => refreshRelaysStatus(true));
+    $("watch-relay-refresh")?.addEventListener("click", () => refreshRelaysStatus(true, true));
     $("watch-relay-update")?.addEventListener("click", (e) => updateRelaysOnly(e.currentTarget));
     $("watch-app-update")?.addEventListener("click", () => openUpdateModal(true));
     $("watch-update-banner")?.addEventListener("click", () => openUpdateModal(false));
