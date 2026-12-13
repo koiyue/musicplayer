@@ -60,6 +60,59 @@ textarea, [contenteditable="true"],
 
 .hidden { display: none !important; }
 
+/* ---------- 自定义程序皮肤 ---------- */
+#skin-bg {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  background: var(--bg);
+  opacity: 0;
+  transition: opacity .25s ease;
+}
+#skin-bg-image, #skin-bg-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  display: block;
+}
+#skin-bg-video { background: var(--bg); }
+#skin-bg .skin-bg-shade {
+  position: absolute;
+  inset: 0;
+  background: rgba(8, 8, 14, .46);
+}
+body.skin-active #skin-bg { opacity: 1; }
+:root:not([data-appearance^="capsule"]) body.skin-active #top {
+  background: linear-gradient(180deg, rgba(18,18,26,.82), rgba(18,18,26,.58));
+}
+:root:not([data-appearance^="capsule"]) body.skin-active #player {
+  background: rgba(24, 24, 34, .82);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(140%);
+}
+:root:not([data-appearance^="capsule"]) body.skin-active :is(.card, .quick-card, .bili-card, .blive-card) {
+  background: rgba(30, 30, 44, .74);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}
+:root:not([data-appearance^="capsule"]) body.skin-active .chip {
+  background: rgba(26, 26, 38, .74);
+}
+:root:not([data-appearance^="capsule"]) body.skin-active .sheet {
+  background: rgba(24, 24, 34, .92);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+}
+body.skin-active :is(#sources, #tabs, #view, #pullhint) {
+  position: relative;
+  z-index: 1;
+}
+
 #top {
   position: sticky; top: 0; z-index: 20;
   display: flex; align-items: center; justify-content: space-between;
@@ -75,6 +128,7 @@ textarea, [contenteditable="true"],
 }
 
 #sources {
+  position: relative; z-index: 1;
   display: flex; gap: 8px; overflow-x: auto; padding: 6px 16px 10px;
   scrollbar-width: none;
 }
@@ -85,7 +139,7 @@ textarea, [contenteditable="true"],
 }
 .chip.on { color: #fff; border-color: var(--acc); background: rgba(251,114,153,.16); }
 
-#tabs { position: relative; display: flex; gap: 18px; padding: 0 16px 8px; }
+#tabs { position: relative; z-index: 1; display: flex; gap: 18px; padding: 0 16px 8px; }
 .tab {
   position: relative; border: none; background: none; padding: 4px 0 8px;
   color: var(--sub); font-size: 15px; transition: color .2s;
@@ -109,7 +163,7 @@ textarea, [contenteditable="true"],
   to { transform: translate3d(0, 0, 0); opacity: 1; }
 }
 
-#view { padding: 0 16px calc(var(--player-h) + 24px); will-change: transform, opacity; }
+#view { position: relative; z-index: 1; padding: 0 16px calc(var(--player-h) + 24px); will-change: transform, opacity; }
 
 .loading { color: var(--sub); text-align: center; padding: 40px 0; font-size: 14px; }
 
@@ -466,9 +520,39 @@ body.lo-open #toast { z-index: 800; pointer-events: none; }
 .mobile-settings-row { display: flex; align-items: center; gap: 12px; }
 .mobile-settings-row + .mobile-settings-row { margin-top: 12px; }
 .mobile-settings-row > label { flex: 0 0 116px; color: var(--sub); font-size: 14px; white-space: nowrap; }
+.mobile-settings-row > input[type="text"] { flex: 1; min-width: 0; font-size: 14px; }
+.mobile-settings-row > input[type="text"]:disabled { opacity: .5; }
+.mobile-settings-sep {
+  margin: 16px 0 10px; padding-top: 12px;
+  border-top: 1px solid var(--line);
+  font-size: 13px; font-weight: 700; color: var(--text); letter-spacing: .3px;
+}
 .mobile-settings-toggle { justify-content: space-between; margin-top: 14px; }
 .mobile-settings-toggle > label { flex: 1; min-width: 0; white-space: normal; color: var(--text); }
 .mobile-settings-hint { margin: 6px 0 0; font-size: 12px; color: var(--sub); line-height: 1.45; }
+.mobile-skin-picker { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+.mobile-skin-preview {
+  position: relative; height: 120px; border-radius: 12px; overflow: hidden;
+  border: 1px solid var(--line); background: var(--bg3, var(--card));
+  display: flex; align-items: center; justify-content: center; color: var(--sub);
+}
+.mobile-skin-preview img, .mobile-skin-preview video {
+  width: 100%; height: 100%; display: block;
+  object-position: center; object-fit: var(--skin-fit, cover);
+}
+.skin-preview-empty { font-size: 13px; color: var(--sub); }
+.mobile-skin-actions { display: flex; gap: 10px; }
+.mobile-skin-btn {
+  flex: 1; display: inline-flex; align-items: center; justify-content: center;
+  min-height: 38px; padding: 8px 12px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--card); color: var(--text);
+  font-size: 13px; font-weight: 600; text-align: center; cursor: pointer;
+}
+.mobile-skin-btn.primary {
+  background: var(--acc); border-color: var(--acc); color: #fff;
+}
+.mobile-skin-btn:disabled { opacity: .5; }
+.mobile-skin-name { margin: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 @media (orientation: landscape) and (max-height: 540px) {
   .sheet {
     max-height: 90dvh; max-width: 560px; margin: 0 auto;
@@ -477,6 +561,8 @@ body.lo-open #toast { z-index: 800; pointer-events: none; }
   .sheet-head { padding: 10px 16px 6px; }
   .mobile-settings-body { padding: 6px 16px calc(12px + env(safe-area-inset-bottom)); }
   .mobile-settings-row + .mobile-settings-row { margin-top: 8px; }
+  .mobile-settings-sep { margin: 12px 0 8px; padding-top: 10px; }
+  .mobile-skin-preview { height: 88px; }
   .mobile-settings-toggle { margin-top: 10px; }
   #settingspage .login-actions { margin-top: 10px; }
 }

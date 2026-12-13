@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>Galaxveil</title>
 <link rel="stylesheet" href="/web/style.css?v=1.0.2.25">
-<link rel="stylesheet" href="/web/ui-controls.css?v=1.0.2.20">
+<link rel="stylesheet" href="/web/ui-controls.css?v=1.0.2.28">
 <link rel="stylesheet" href="/web/bili-live.css?v=1.0.2.25">
 </head>
 <body>
@@ -17,7 +17,7 @@
   <div class="tb-drag"></div>
   <div class="tb-btns">
     <button class="tb-btn" id="tb-min" title="最小化">
-      <svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 8h10" stroke="currentColor" stroke-width="1.2"/></svg>
+      <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 5h8" stroke="currentColor" stroke-width="1.2"/></svg>
     </button>
     <button class="tb-btn" id="tb-max" title="最大化">
       <svg width="10" height="10" viewBox="0 0 10 10" fill="none"><rect x="1" y="1" width="8" height="8" stroke="currentColor" stroke-width="1.2"/></svg>
@@ -665,6 +665,19 @@
       <button class="go-btn" id="watch-room-create" type="button">创建房间</button>
       <button class="go-btn ghost" id="watch-room-list" type="button">查看房间列表</button>
     </div>
+    <div id="watch-room-lobby-extras" class="watch-relay-card">
+      <div class="watch-relay-head">
+        <span class="watch-relay-title">服务器节点 <small id="watch-relay-ver"></small></span>
+        <div class="watch-relay-tools">
+          <button type="button" class="watch-mini-btn" id="watch-relay-refresh">测速</button>
+          <button type="button" class="watch-mini-btn" id="watch-relay-update">更新节点</button>
+          <button type="button" class="watch-mini-btn primary" id="watch-app-update">检查更新</button>
+        </div>
+      </div>
+      <div id="watch-relay-list" class="watch-relay-list"></div>
+      <div class="watch-relay-foot">创建房间时自动选择延迟最低的节点中转</div>
+      <div id="watch-update-banner" class="watch-update-banner hidden"></div>
+    </div>
     <label id="watch-room-nickname-field" class="watch-field hidden">客户端昵称
       <input id="watch-room-nickname" maxlength="20" autocomplete="nickname" placeholder="留空自动生成并保存">
     </label>
@@ -834,8 +847,9 @@
 <script src="/web/ui-controls.js"></script>
 <script src="/web/bangumi.js"></script>
 <script src="/web/mpegts.min.js"></script>
-<script src="/web/bili-live.js?v=1.0.2.25"></script>
+<script src="/web/playback-retry.js?v=1.0.2.26-r2"></script>
+<script src="/web/bili-live.js?v=1.0.2.26-r2"></script>
 <script src="/web/app.js?v=1.0.2.25"></script>
-<script src="/web/watch-room.js?v=1.0.2.25"></script>
+<script src="/web/watch-room.js?v=1.0.2.28"></script>
 </body>
 </html>

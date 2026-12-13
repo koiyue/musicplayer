@@ -1,4 +1,4 @@
-﻿﻿# 构建 MusicHub Android APK.
+﻿# 构建 MusicHub Android APK.
 # 需要: JDK 17 + Android SDK(Platform 34 / Build-Tools 34.0.0) + 可联网.
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path

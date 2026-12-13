@@ -21,7 +21,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 from . import secure_store, song
-from .common import http_get, http_post, UA, data_dir
+from .common import http_get, http_post, UA, data_dir, open_tcp
 
 API = "https://api.bilibili.com"
 EMOTE_IMAGE = re.compile(r"https://i[0-9]+\.hdslb\.com/bfs/(?:emote|garb)/[A-Za-z0-9._/-]+")
@@ -2854,7 +2854,7 @@ class _LiveDanmakuRoom:
         host = str(hinfo.get("host") or "broadcastlv.chat.bilibili.com")
         port = int(hinfo.get("wss_port") or 443)
 
-        raw = socket.create_connection((host, port), timeout=8)
+        raw = open_tcp(host, port, timeout=8, scheme="https")
         ctx = ssl.create_default_context()
         sock = ctx.wrap_socket(raw, server_hostname=host)
         self.sock = sock

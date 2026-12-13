@@ -5,9 +5,14 @@
 让上层 `"error" in info` 通道自动生效; 非 JSON 响应在 {"_nonjson": ...} 上做超集扩展,
 保留原诊断片段. 成功路径(含 raw=True / JSONP 剥离 / utf-8 replace 解码)逐字节保持原样.
 """
+import base64
+import http.client
+import ipaddress
 import json
 import os
 import random
+import socket
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -160,6 +165,247 @@ def _fail_result(err, n_attempts):
 _PROXY_CFG = {"mode": "system"}
 
 
+def _android_system_proxies():
+    """在 Android (Chaquopy) 下读取系统 Wi-Fi/VPN HTTP 代理属性."""
+    if os.environ.get("MUSICHUB_CLIENT") != "android":
+        return {}
+    try:
+        from java.lang import System as JavaSystem  # type: ignore
+    except Exception:
+        return {}
+    out = {}
+    try:
+        h_host = (JavaSystem.getProperty("http.proxyHost") or "").strip()
+        h_port = (JavaSystem.getProperty("http.proxyPort") or "").strip()
+        if h_host:
+            out["http"] = "http://%s:%s" % (h_host, h_port) if h_port else ("http://%s" % h_host)
+        s_host = (JavaSystem.getProperty("https.proxyHost") or "").strip()
+        s_port = (JavaSystem.getProperty("https.proxyPort") or "").strip()
+        if s_host:
+            out["https"] = "http://%s:%s" % (s_host, s_port) if s_port else ("http://%s" % s_host)
+        elif "http" in out:
+            out["https"] = out["http"]
+    except Exception:
+        return {}
+    return out
+
+
+class _AndroidSystemProxyHandler(urllib.request.ProxyHandler):
+    """Android 跟随系统模式: 动态读取环境变量及 Android 系统代理属性."""
+
+    def __init__(self):
+        super().__init__({})
+
+    @staticmethod
+    def _is_local(req):
+        host = (getattr(req, "host", "") or "").strip()
+        if host.startswith("["):
+            host = host.split("]", 1)[0].lstrip("[")
+        else:
+            host = host.split(":", 1)[0]
+        return host in ("127.0.0.1", "localhost", "::1")
+
+    @staticmethod
+    def _resolve(scheme):
+        proxies = urllib.request.getproxies() or {}
+        p = proxies.get(scheme) or proxies.get("all")
+        if p:
+            return p
+        ap = _android_system_proxies()
+        return ap.get(scheme) or ap.get("http") or ""
+
+    def http_open(self, req):
+        if self._is_local(req):
+            return None
+        p = self._resolve("http")
+        return self.proxy_open(req, p, "http") if p else None
+
+    def https_open(self, req):
+        if self._is_local(req):
+            return None
+        p = self._resolve("https")
+        return self.proxy_open(req, p, "https") if p else None
+
+
+def _is_local_or_lan_host(host):
+    """本机回环或局域网私网地址始终直连, 不经外部代理."""
+    h = str(host or "").strip()
+    if not h:
+        return False
+    if h.startswith("[") and "]" in h:
+        h = h[1:h.index("]")]
+    elif ":" in h and h.count(":") == 1:
+        h = h.split(":", 1)[0]
+    hl = h.lower()
+    if hl in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        ip = ipaddress.ip_address(hl)
+        return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
+    except ValueError:
+        return False
+
+
+def resolve_proxy(scheme="https", host=""):
+    """按当前应用内代理设置解析实际代理地址, 返回空串表示直连."""
+    if _is_local_or_lan_host(host):
+        return ""
+    mode = (_PROXY_CFG.get("mode") or "system")
+    if mode == "none":
+        return ""
+    if mode == "custom":
+        http_p = str(_PROXY_CFG.get("http") or "").strip()
+        https_p = str(_PROXY_CFG.get("https") or "").strip() or http_p
+        return https_p if scheme == "https" else http_p
+    proxies = urllib.request.getproxies() or {}
+    p = proxies.get(scheme) or proxies.get("all")
+    if p:
+        return str(p).strip()
+    ap = _android_system_proxies()
+    return str(ap.get(scheme) or ap.get("http") or "").strip()
+
+
+def _proxy_auth_headers(parsed_proxy):
+    if not parsed_proxy or parsed_proxy.username is None:
+        return {}
+    user = urllib.parse.unquote(parsed_proxy.username or "")
+    pwd = urllib.parse.unquote(parsed_proxy.password or "")
+    token = base64.b64encode(("%s:%s" % (user, pwd)).encode("utf-8")).decode("ascii")
+    return {"Proxy-Authorization": "Basic " + token}
+
+
+class _ProxiedHTTPConnection(http.client.HTTPConnection):
+    """经由 HTTP 代理转发普通 HTTP 请求(支持流式/长轮询/SSE)."""
+
+    def __init__(self, proxy_host, proxy_port, target_host, target_port,
+                 proxy_headers=None, timeout=30):
+        super().__init__(proxy_host, proxy_port, timeout=timeout)
+        self._target_host = target_host
+        self._target_port = target_port
+        self._proxy_headers = dict(proxy_headers or {})
+
+    def putrequest(self, method, url, skip_host=False, skip_accept_encoding=False):
+        netloc = (self._target_host if self._target_port == 80
+                  else "%s:%d" % (self._target_host, self._target_port))
+        if url.startswith("/"):
+            url = "http://%s%s" % (netloc, url)
+        super().putrequest(method, url, skip_host=True,
+                           skip_accept_encoding=skip_accept_encoding)
+        if not skip_host:
+            self.putheader("Host", netloc)
+        for k, v in self._proxy_headers.items():
+            self.putheader(k, v)
+
+
+class _ProxiedOverHTTPSProxyConnection(http.client.HTTPSConnection):
+    """经由 HTTPS 代理转发普通 HTTP 请求."""
+
+    def __init__(self, proxy_host, proxy_port, target_host, target_port,
+                 proxy_headers=None, timeout=30):
+        super().__init__(proxy_host, proxy_port, timeout=timeout)
+        self._target_host = target_host
+        self._target_port = target_port
+        self._proxy_headers = dict(proxy_headers or {})
+
+    def putrequest(self, method, url, skip_host=False, skip_accept_encoding=False):
+        netloc = (self._target_host if self._target_port == 80
+                  else "%s:%d" % (self._target_host, self._target_port))
+        if url.startswith("/"):
+            url = "http://%s%s" % (netloc, url)
+        super().putrequest(method, url, skip_host=True,
+                           skip_accept_encoding=skip_accept_encoding)
+        if not skip_host:
+            self.putheader("Host", netloc)
+        for k, v in self._proxy_headers.items():
+            self.putheader(k, v)
+
+
+class _TunneledHTTPSConnection(http.client.HTTPSConnection):
+    """经由 HTTPS 代理建立 CONNECT 隧道后再进行目标 TLS 握手."""
+
+    def __init__(self, host, port, timeout=30, context=None):
+        super().__init__(host, port, timeout=timeout, context=context)
+
+    def connect(self):
+        raw = open_tcp(self.host, self.port, timeout=self.timeout, scheme="https")
+        self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+
+
+def open_tcp(host, port, timeout=8, scheme="https"):
+    """按当前应用内代理设置建立 TCP 连接(有代理时自动走 HTTP CONNECT 隧道)."""
+    proxy_url = resolve_proxy(scheme, host)
+    if not proxy_url:
+        return socket.create_connection((host, port), timeout=timeout)
+    parsed = urllib.parse.urlparse(proxy_url)
+    p_scheme = (parsed.scheme or "http").lower()
+    p_host = parsed.hostname
+    if p_scheme not in ("http", "https") or not p_host:
+        return socket.create_connection((host, port), timeout=timeout)
+    p_port = parsed.port or (443 if p_scheme == "https" else 80)
+    sock = socket.create_connection((p_host, p_port), timeout=timeout)
+    try:
+        if p_scheme == "https":
+            ctx = ssl.create_default_context()
+            sock = ctx.wrap_socket(sock, server_hostname=p_host)
+        target_hp = "[%s]:%d" % (host, port) if ":" in str(host) else "%s:%d" % (host, port)
+        lines = [
+            "CONNECT %s HTTP/1.1" % target_hp,
+            "Host: %s" % target_hp,
+            "Proxy-Connection: Keep-Alive",
+        ]
+        for k, v in _proxy_auth_headers(parsed).items():
+            lines.append("%s: %s" % (k, v))
+        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise OSError("代理服务器断开了 CONNECT 隧道")
+            buf += chunk
+            if len(buf) > 32768:
+                raise OSError("代理服务器响应头过大")
+        status_line = buf.split(b"\r\n", 1)[0].decode("latin1", "replace")
+        parts = status_line.split(" ", 2)
+        code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        if code != 200:
+            raise OSError("代理 CONNECT 失败: %s" % status_line)
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+
+def open_http_connection(scheme, host, port, timeout=30, use_proxy=True):
+    """按当前应用内代理设置创建 http.client 连接(供一起看房间/中继服务复用)."""
+    scheme = (scheme or "http").lower()
+    proxy_url = resolve_proxy(scheme, host) if use_proxy else ""
+    if not proxy_url:
+        cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        return cls(host, port, timeout=timeout)
+    parsed = urllib.parse.urlparse(proxy_url)
+    p_scheme = (parsed.scheme or "http").lower()
+    p_host = parsed.hostname
+    if p_scheme not in ("http", "https") or not p_host:
+        cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        return cls(host, port, timeout=timeout)
+    p_port = parsed.port or (443 if p_scheme == "https" else 80)
+    p_headers = _proxy_auth_headers(parsed)
+    if scheme == "https":
+        if p_scheme == "https":
+            return _TunneledHTTPSConnection(host, port, timeout=timeout)
+        conn = http.client.HTTPSConnection(p_host, p_port, timeout=timeout)
+        conn.set_tunnel(host, port, headers=p_headers or None)
+        return conn
+    if p_scheme == "https":
+        return _ProxiedOverHTTPSProxyConnection(
+            p_host, p_port, host, port, proxy_headers=p_headers, timeout=timeout)
+    return _ProxiedHTTPConnection(
+        p_host, p_port, host, port, proxy_headers=p_headers, timeout=timeout)
+
+
 def use_direct_pool(scheme="https"):
     """当前代理配置允许直接走 HTTP/1.1 Keep-Alive 连接池时返回 True."""
     mode = (_PROXY_CFG.get("mode") or "system")
@@ -168,7 +414,10 @@ def use_direct_pool(scheme="https"):
     if mode == "custom":
         return False
     proxies = urllib.request.getproxies() or {}
-    return not (proxies.get(scheme) or proxies.get("all"))
+    if proxies.get(scheme) or proxies.get("all"):
+        return False
+    ap = _android_system_proxies()
+    return not (ap.get(scheme) or ap.get("http"))
 
 
 def configure_proxy(cfg):
@@ -192,6 +441,8 @@ def configure_proxy(cfg):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
     elif mode == "none":
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    elif os.environ.get("MUSICHUB_CLIENT") == "android":
+        opener = urllib.request.build_opener(_AndroidSystemProxyHandler())
     else:
         opener = urllib.request.build_opener()
     urllib.request.install_opener(opener)

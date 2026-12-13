@@ -667,6 +667,36 @@ def get_stream(s):
         return {"error": "获取播放地址失败: %s" % e}
 
 
+def hq_purl(songmid, quality="M800"):
+    """只取指定音质的播放地址(不下载、不播放), 用于判定账号会员权益.
+
+    匿名通常取不到 320k/无损的 purl; 登录且有会员时才有值.
+    """
+    mid = str(songmid or "")
+    if not mid:
+        return ""
+    guid = _guid()
+    ck = _cookie_str()
+    uin = _uin()
+    gk = _gtk_login() if ck else _gtk()
+    name = "%s%s%s.%s" % (quality, mid, mid, "flac" if quality.startswith("F") else "mp3")
+    data = {"req_0": {"module": "vkey.GetVkeyServer", "method": "CgiGetVkey",
+                      "param": {"guid": guid, "songmid": [mid], "songtype": [0],
+                                "filename": [name], "uin": uin,
+                                "loginflag": 1, "platform": "20"}},
+            "comm": {"uin": uin, "format": "json", "ct": 24, "cv": 0}}
+    url = ("https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&g_tk=%d&loginUin=%s"
+           "&hostUin=0&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json"
+           "&needNewCode=0&data=%s" % (gk, uin, urllib.parse.quote(json.dumps(data))))
+    try:
+        j = http_get(url, headers=_headers(ck), timeout=6, attempts=1)
+        d = (j.get("req_0") or {}).get("data") or {}
+        items = d.get("midurlinfo") or []
+        return str(items[0].get("purl") or "") if items else ""
+    except Exception:
+        return ""
+
+
 def get_lyrics(s):
     """经典歌词端点 fcg_query_lyric_new, 返回 base64 编码的 LRC, 需解码."""
     import base64

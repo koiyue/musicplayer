@@ -54,10 +54,239 @@ function toast(msg, ms) {
 }
 
 const {applyAppearance, normalizeAppearance, refreshSelects, closeSelect} = window.MusicHubControls;
+const DEFAULT_PROXY = {mode: "system", http: "", https: ""};
+const DEFAULT_SKIN = {enabled: false, type: "", url: "", data: "", fit: "cover", name: "", size: 0};
 let savedAppearance = "classic";
 let savedBiliAnonymous = false;
 let savedBiliFeedCols = 2;
+let savedProxy = Object.assign({}, DEFAULT_PROXY);
+let savedSkin = Object.assign({}, DEFAULT_SKIN);
+let skinDraft = Object.assign({}, DEFAULT_SKIN);
+let skinUploadPending = false;
+let skinUploadSeq = 0;
 let appearanceRevision = 0;
+
+function skinObjectFit(fit) {
+  return ["fill", "contain", "cover"].includes(fit) ? fit : DEFAULT_SKIN.fit;
+}
+function normalizeSkin(value) {
+  const s = value && typeof value === "object" ? value : {};
+  const url = typeof s.url === "string" ? s.url : (typeof s.path === "string" ? s.path : "");
+  const data = typeof s.data === "string" ? s.data : "";
+  const m = data.match(/^data:(image|video)\/[a-z0-9.+-]+(?:;[^,]*)?,/i);
+  const type = s.type === "image" || s.type === "video" ? s.type : (m ? m[1].toLowerCase() : "");
+  const fit = skinObjectFit(s.fit);
+  let cleanUrl = "";
+  if (url && /^\/skin\?name=[^#\s]+$/i.test(url)) {
+    try {
+      const parsed = new URL(url, location.origin);
+      const stored = parsed.searchParams.get("name") || "";
+      if (stored && stored === stored.replace(/[\\/]/g, "")) {
+        cleanUrl = "/skin?name=" + encodeURIComponent(stored);
+      }
+    } catch (_) {}
+  }
+  const validUrl = !!cleanUrl;
+  const validData = !!(data && m && m[1].toLowerCase() === type);
+  if ((!validUrl && !validData) || !type) return Object.assign({}, DEFAULT_SKIN, {fit});
+  return {
+    enabled: s.enabled !== false,
+    type,
+    url: cleanUrl,
+    data,
+    fit,
+    name: typeof s.name === "string" ? s.name.slice(0, 160) : "",
+    size: Number.isFinite(Number(s.size)) ? Math.max(0, Number(s.size)) : 0,
+  };
+}
+function skinSource(value) {
+  const s = normalizeSkin(value);
+  return s.url || s.data || "";
+}
+function skinMediaSrc(source) {
+  if (!source || source.startsWith("data:") || source.startsWith("blob:")) return source;
+  return source.startsWith("/") ? withTok(source) : source;
+}
+function skinForSave(value) {
+  const s = normalizeSkin(value);
+  const out = {
+    enabled: Boolean(s.enabled && (s.url || s.data)),
+    type: s.type,
+    url: s.url || "",
+    name: s.name || "",
+    fit: s.fit,
+    size: s.size || 0,
+  };
+  if (!s.url && s.data && s.type === "image") out.data = s.data;
+  if (!s.url && s.type === "video") out.enabled = false;
+  return out;
+}
+function applySkinSettings(value) {
+  const s = normalizeSkin(value);
+  const root = document.body;
+  const bg = $("skin-bg"), img = $("skin-bg-image"), video = $("skin-bg-video");
+  if (!bg || !img || !video) return;
+  video.pause();
+  video.removeAttribute("src");
+  img.removeAttribute("src");
+  img.style.objectFit = skinObjectFit(s.fit);
+  video.style.objectFit = skinObjectFit(s.fit);
+  img.style.display = "none";
+  video.style.display = "none";
+  if (!s.enabled || !skinSource(s)) {
+    root.classList.remove("skin-active");
+    return;
+  }
+  root.classList.add("skin-active");
+  const source = skinMediaSrc(skinSource(s));
+  if (s.type === "video") {
+    video.style.display = "block";
+    video.src = source;
+    video.load();
+    if (!document.hidden) {
+      const p = video.play();
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    }
+  } else {
+    img.style.display = "block";
+    img.src = source;
+  }
+}
+function setSkinUploadPending(on) {
+  skinUploadPending = !!on;
+  const save = $("settings-save");
+  if (save) save.disabled = skinUploadPending;
+}
+function renderSkinPreview(value) {
+  const s = normalizeSkin(value);
+  const box = $("set-skin-preview"), name = $("set-skin-file-name");
+  if (!box || !name) return;
+  box.innerHTML = "";
+  box.style.setProperty("--skin-fit", skinObjectFit(s.fit));
+  if (!s.enabled || !skinSource(s)) {
+    box.innerHTML = '<span class="skin-preview-empty">未选择皮肤</span>';
+    name.textContent = "支持 JPG、PNG、GIF、WebP、MP4、WebM，单个文件不超过 200 MB。";
+    return;
+  }
+  const media = document.createElement(s.type === "video" ? "video" : "img");
+  media.src = skinMediaSrc(skinSource(s));
+  media.style.objectFit = skinObjectFit(s.fit);
+  media.alt = s.name || "程序皮肤预览";
+  if (s.type === "video") {
+    media.muted = true; media.autoplay = true; media.loop = true; media.playsInline = true;
+    media.addEventListener("canplay", () => { const p = media.play(); if (p) p.catch(() => {}); }, {once: true});
+  }
+  box.appendChild(media);
+  name.textContent = s.name ? (s.name + (s.size ? " · " + (s.size / 1048576).toFixed(1) + " MB" : "")) : "已选择皮肤";
+}
+function detectSkinFileKind(file) {
+  const t = String((file && file.type) || "").toLowerCase();
+  if (t.startsWith("image/")) return "image";
+  if (t.startsWith("video/")) return "video";
+  const ext = String((file && file.name) || "").toLowerCase().split(".").pop() || "";
+  if (["jpg", "jpeg", "png", "gif", "webp", "bmp", "apng", "svg", "avif"].includes(ext)) return "image";
+  if (["mp4", "webm", "m4v", "mov"].includes(ext)) return "video";
+  return "";
+}
+function skinFileError(message) {
+  const st = $("settings-status");
+  if (st) st.textContent = message;
+  const inp = $("set-skin-file");
+  if (inp) inp.value = "";
+  setSkinUploadPending(false);
+}
+function loadSkinFile(file) {
+  if (!file) return;
+  const kind = detectSkinFileKind(file);
+  if (!kind) {
+    skinFileError("请选择图片、动图或视频文件");
+    return;
+  }
+  const max = 200 * 1024 * 1024;
+  if (file.size > max) {
+    skinFileError("皮肤文件不能超过 200 MB");
+    return;
+  }
+  const requestSeq = ++skinUploadSeq;
+  setSkinUploadPending(true);
+  $("settings-status").textContent = "正在上传皮肤…";
+  const queryName = encodeURIComponent(file.name || (kind === "video" ? "skin.mp4" : "skin.png"));
+  fetch("/api/skin?name=" + queryName, {
+    method: "POST",
+    headers: {
+      "X-MH-Token": TOKEN,
+      "Content-Type": file.type || (kind === "video" ? "video/mp4" : "image/png"),
+    },
+    body: file,
+  }).then(async (r) => {
+    const raw = await r.text();
+    let j = {};
+    try { j = raw ? JSON.parse(raw) : {}; } catch (_) { j = {url: raw.trim()}; }
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    if (requestSeq !== skinUploadSeq) return;
+    const item = (j && typeof j.skin === "object") ? j.skin : j;
+    const uploadedName = item && (item.name || item.file);
+    const url = item && (item.url || item.path || item.src ||
+      (uploadedName ? "/skin?name=" + encodeURIComponent(uploadedName) : ""));
+    if (!url || typeof url !== "string") throw new Error("服务器未返回皮肤地址");
+    const fitVal = $("set-skin-fit") ? $("set-skin-fit").value : DEFAULT_SKIN.fit;
+    skinDraft = normalizeSkin({
+      enabled: true,
+      type: kind,
+      url,
+      fit: fitVal,
+      name: (file.name || item.name || "").slice(0, 160),
+      size: Number(item.size) || file.size,
+    });
+    renderSkinPreview(skinDraft);
+    applySkinSettings(skinDraft);
+    $("settings-status").textContent = "皮肤已上传，点击保存后生效";
+    const inp = $("set-skin-file");
+    if (inp) inp.value = "";
+    setSkinUploadPending(false);
+  }).catch((e) => {
+    if (requestSeq === skinUploadSeq) skinFileError("皮肤上传失败：" + (e.message || e));
+    else setSkinUploadPending(false);
+  });
+}
+document.addEventListener("visibilitychange", () => {
+  const v = $("skin-bg-video");
+  if (!v || !v.src || v.style.display === "none") return;
+  if (document.hidden) {
+    try { v.pause(); } catch (e) {}
+  } else {
+    const p = v.play();
+    if (p && typeof p.catch === "function") p.catch(() => {});
+  }
+});
+
+function normalizeProxy(v) {
+  const o = (v && typeof v === "object") ? v : {};
+  const mode = (o.mode === "none" || o.mode === "custom" || o.mode === "system") ? o.mode : "system";
+  return {
+    mode,
+    http: typeof o.http === "string" ? o.http.trim() : "",
+    https: typeof o.https === "string" ? o.https.trim() : "",
+  };
+}
+function normalizeProxyUrlInput(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (!s.includes("://") && !/\s/.test(s)) return "http://" + s;
+  return s;
+}
+function syncMobileProxyFields() {
+  const modeEl = $("set-proxy-mode");
+  const isCustom = !!(modeEl && modeEl.value === "custom");
+  const rowHttp = $("row-proxy-http");
+  const rowHttps = $("row-proxy-https");
+  const inpHttp = $("set-proxy-http");
+  const inpHttps = $("set-proxy-https");
+  if (rowHttp) rowHttp.classList.toggle("hidden", !isCustom);
+  if (rowHttps) rowHttps.classList.toggle("hidden", !isCustom);
+  if (inpHttp) inpHttp.disabled = !isCustom;
+  if (inpHttps) inpHttps.disabled = !isCustom;
+}
 
 function normalizeBiliFeedCols(v) {
   const n = Number(v);
@@ -73,9 +302,12 @@ function applyBiliFeedCols(cols) {
 
 function closeMobileSettings() {
   closeSelect();
+  skinUploadSeq++;
+  setSkinUploadPending(false);
   $("settingspage").classList.add("hidden");
   applyAppearance(savedAppearance);
   applyBiliFeedCols(savedBiliFeedCols);
+  applySkinSettings(savedSkin);
   notifyBack();
 }
 
@@ -89,17 +321,38 @@ async function readMobileAppearance() {
     const saved = normalizeAppearance(out.appearance);
     const anon = !!out.biliAnonymous;
     const cols = normalizeBiliFeedCols(out.biliFeedCols);
-    const hasPreview = !$("settingspage").classList.contains("hidden") &&
-      (select.value !== savedAppearance || (colsSel && Number(colsSel.value) !== savedBiliFeedCols));
+    const proxy = normalizeProxy(out.proxy);
+    const skin = normalizeSkin(out.skin);
+    const hasPreview = !$("settingspage").classList.contains("hidden") && (
+      select.value !== savedAppearance ||
+      (colsSel && Number(colsSel.value) !== savedBiliFeedCols) ||
+      ($("set-proxy-mode") && $("set-proxy-mode").value !== savedProxy.mode) ||
+      ($("set-proxy-http") && $("set-proxy-http").value.trim() !== savedProxy.http) ||
+      ($("set-proxy-https") && $("set-proxy-https").value.trim() !== savedProxy.https) ||
+      skinUploadPending ||
+      skinDraft.url !== savedSkin.url ||
+      skinDraft.enabled !== savedSkin.enabled ||
+      skinDraft.fit !== savedSkin.fit
+    );
     savedAppearance = saved;
     savedBiliAnonymous = anon;
     savedBiliFeedCols = cols;
+    savedProxy = proxy;
+    savedSkin = skin;
     if (!hasPreview) {
+      skinDraft = normalizeSkin(skin);
       select.value = saved;
       if (colsSel) colsSel.value = String(cols);
       if ($("set-bili-anon")) $("set-bili-anon").checked = anon;
+      if ($("set-proxy-mode")) $("set-proxy-mode").value = proxy.mode;
+      if ($("set-proxy-http")) $("set-proxy-http").value = proxy.http;
+      if ($("set-proxy-https")) $("set-proxy-https").value = proxy.https;
+      if ($("set-skin-fit")) $("set-skin-fit").value = skinObjectFit(skinDraft.fit);
+      syncMobileProxyFields();
+      renderSkinPreview(skinDraft);
       applyAppearance(saved);
       applyBiliFeedCols(cols);
+      applySkinSettings(savedSkin);
       refreshSelects();
     }
   } catch (error) {}
@@ -110,6 +363,14 @@ $("settings-open").onclick = () => {
   $("set-appearance").value = savedAppearance;
   if ($("set-bili-cols")) $("set-bili-cols").value = String(savedBiliFeedCols);
   if ($("set-bili-anon")) $("set-bili-anon").checked = savedBiliAnonymous;
+  if ($("set-proxy-mode")) $("set-proxy-mode").value = savedProxy.mode;
+  if ($("set-proxy-http")) $("set-proxy-http").value = savedProxy.http;
+  if ($("set-proxy-https")) $("set-proxy-https").value = savedProxy.https;
+  skinDraft = normalizeSkin(savedSkin);
+  if ($("set-skin-fit")) $("set-skin-fit").value = skinObjectFit(skinDraft.fit);
+  if ($("set-skin-file")) $("set-skin-file").value = "";
+  syncMobileProxyFields();
+  renderSkinPreview(skinDraft);
   $("settings-status").textContent = "";
   refreshSelects();
   notifyBack();
@@ -117,23 +378,64 @@ $("settings-open").onclick = () => {
 $("settings-close").onclick = closeMobileSettings;
 $("set-appearance").onchange = (event) => applyAppearance(event.target.value);
 $("set-bili-cols")?.addEventListener("change", (event) => applyBiliFeedCols(event.target.value));
+$("set-proxy-mode")?.addEventListener("change", () => {
+  syncMobileProxyFields();
+  $("settings-status").textContent = "";
+});
+$("set-skin-fit")?.addEventListener("change", (event) => {
+  skinDraft = normalizeSkin(Object.assign({}, skinDraft, {fit: skinObjectFit(event.target.value)}));
+  renderSkinPreview(skinDraft);
+  applySkinSettings(skinDraft);
+});
+$("set-skin-file")?.addEventListener("change", (event) => {
+  const file = event.target.files && event.target.files[0];
+  if (file) loadSkinFile(file);
+});
+$("set-skin-clear")?.addEventListener("click", () => {
+  skinUploadSeq++;
+  setSkinUploadPending(false);
+  const fitVal = $("set-skin-fit") ? skinObjectFit($("set-skin-fit").value) : DEFAULT_SKIN.fit;
+  skinDraft = Object.assign({}, DEFAULT_SKIN, {fit: fitVal});
+  if ($("set-skin-file")) $("set-skin-file").value = "";
+  renderSkinPreview(skinDraft);
+  applySkinSettings(skinDraft);
+  $("settings-status").textContent = "已清除皮肤，点击保存后生效";
+});
 $("settings-save").onclick = async () => {
+  if (skinUploadPending) return;
   const button = $("settings-save");
   const status = $("settings-status");
   const appearance = normalizeAppearance($("set-appearance").value);
   const biliAnonymous = !!($("set-bili-anon") && $("set-bili-anon").checked);
   const biliFeedCols = normalizeBiliFeedCols($("set-bili-cols") ? $("set-bili-cols").value : savedBiliFeedCols);
+  const proxyMode = $("set-proxy-mode") ? $("set-proxy-mode").value : savedProxy.mode;
+  const proxyHttp = $("set-proxy-http") ? normalizeProxyUrlInput($("set-proxy-http").value) : savedProxy.http;
+  const proxyHttps = $("set-proxy-https") ? normalizeProxyUrlInput($("set-proxy-https").value) : savedProxy.https;
+  if ($("set-proxy-http") && proxyHttp !== $("set-proxy-http").value.trim()) $("set-proxy-http").value = proxyHttp;
+  if ($("set-proxy-https") && proxyHttps !== $("set-proxy-https").value.trim()) $("set-proxy-https").value = proxyHttps;
+  if (proxyMode === "custom" && !proxyHttp) {
+    status.textContent = "保存失败：自定义代理须填写 HTTP 代理地址";
+    $("set-proxy-http")?.focus();
+    return;
+  }
+  const proxy = {mode: proxyMode, http: proxyHttp, https: proxyHttps};
+  const fitVal = $("set-skin-fit") ? skinObjectFit($("set-skin-fit").value) : skinObjectFit(skinDraft.fit);
+  const skin = skinForSave(Object.assign({}, normalizeSkin(skinDraft), {fit: fitVal}));
   appearanceRevision++;
   button.disabled = true;
   status.textContent = "正在保存…";
   try {
     const out = await api("/api/appearance", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({appearance, biliAnonymous, biliFeedCols})});
+      body: JSON.stringify({appearance, biliAnonymous, biliFeedCols, proxy, skin})});
     if (!out.ok) throw new Error(out.error || "设置未保存");
     savedAppearance = appearance;
     savedBiliAnonymous = !!out.biliAnonymous;
     savedBiliFeedCols = normalizeBiliFeedCols(out.biliFeedCols);
+    savedProxy = normalizeProxy(out.proxy || proxy);
+    savedSkin = normalizeSkin(out.skin || skin);
+    skinDraft = normalizeSkin(savedSkin);
     applyBiliFeedCols(savedBiliFeedCols);
+    applySkinSettings(savedSkin);
     closeMobileSettings();
     toast("设置已保存");
   } catch (error) {
@@ -2716,6 +3018,7 @@ function notifyBack() {
 let lastMhBackAt = 0;
 window.mhBack = function () {
   lastMhBackAt = Date.now();
+  if (window.WatchRoom?.closeUpdateModal?.()) return true;
   if (window.MusicHubControls?.closeConfirm?.()) return true;
   if (!$("watch-room-panel").classList.contains("hidden")) {
     window.WatchRoom?.closePanel();

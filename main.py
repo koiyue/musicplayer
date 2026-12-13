@@ -1462,6 +1462,38 @@ def _cdp_set_cookies(win, cookies):
     return bool(_cdp_call(win, "Network.setCookies", {"cookies": items}, 8))
 
 
+# 隐藏页只用来发弹幕: 页面自带的直播播放器一旦真播起来, 就会和主播放器双路拉流,
+# 还会在系统里抢音频会话、压低其它应用的媒体音量. 这里从两处掐死:
+# 1) CDP 阻断 HTTP-FLV/HLS 流请求, 页面根本拿不到流数据;
+# 2) 注入脚本把 play() 置空, 并把所有 media 元素静音暂停.
+_DOUYU_PAGE_SILENCE_JS = """
+(function(){
+  var mute=function(el){try{el.muted=true;el.volume=0;el.autoplay=false;if(!el.paused)el.pause();}catch(e){}};
+  var scan=function(){try{var l=document.querySelectorAll('video,audio');for(var i=0;i<l.length;i++)mute(l[i]);}catch(e){}};
+  try{
+    var p=HTMLMediaElement.prototype;
+    p.play=function(){mute(this);return Promise.resolve();};
+    Object.defineProperty(p,'volume',{configurable:true,get:function(){return 0;},set:function(){}});
+    Object.defineProperty(p,'muted',{configurable:true,get:function(){return true;},set:function(){}});
+  }catch(e){}
+  scan();
+  if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',scan,true);}
+  setInterval(scan,800);
+  try{new MutationObserver(scan).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}
+})();
+"""
+
+
+def _cdp_silence_media(win):
+    """让隐藏的斗鱼页面彻底不出声、不拉流, 只保留聊天与发送能力."""
+    _cdp_call(win, "Page.addScriptToEvaluateOnNewDocument",
+              {"source": _DOUYU_PAGE_SILENCE_JS}, 8)
+    _cdp_call(win, "Runtime.evaluate",
+              {"expression": _DOUYU_PAGE_SILENCE_JS, "returnByValue": True}, 8)
+    _cdp_call(win, "Network.enable", {}, 8)
+    _cdp_call(win, "Network.setBlockedURLs", {"urls": ["*.flv*", "*.m3u8*"]}, 8)
+
+
 def _douyu_page_ensure(rid):
     """准备页面窗口并加载房间页, 返回可用窗口或 None."""
     win = _douyu_page.get("win")
@@ -1490,6 +1522,8 @@ def _douyu_page_ensure(rid):
         except Exception:
             pass
         return None
+    # 先掐掉页面自己的播放能力(流请求 + play()), 再补 Cookie 与 reload
+    _cdp_silence_media(win)
     try:
         cookies = server.douyu.export_cookie() or {}
     except Exception:

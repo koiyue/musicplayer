@@ -5929,7 +5929,8 @@ $("douyu-logout")?.addEventListener("click", async () => {
     if (!maxBtn) return;
     maxBtn.title = winMaximized ? "向下还原" : "最大化";
     maxBtn.innerHTML = winMaximized
-      ? '<svg width="10" height="10" viewBox="0 0 10 10" fill="none"><rect x="2.5" y="0.8" width="6.7" height="6.7" stroke="currentColor" stroke-width="1.1"/><rect x="0.8" y="2.5" width="6.7" height="6.7" fill="var(--bg2)" stroke="currentColor" stroke-width="1.1"/></svg>'
+      // 还原图标: 后框只画露出的顶边+右边, 前框只描边, 中间保持透明(不再用背景色填出一块白)
+      ? '<svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="square"><path d="M3.4 1H9v5.6"/><rect x="1" y="3.4" width="5.6" height="5.6"/></svg>'
       : '<svg width="10" height="10" viewBox="0 0 10 10" fill="none"><rect x="1" y="1" width="8" height="8" stroke="currentColor" stroke-width="1.2"/></svg>';
   };
   const toggleMax = () => {

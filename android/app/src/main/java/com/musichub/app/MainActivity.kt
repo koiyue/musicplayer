@@ -1,4 +1,4 @@
-﻿﻿package com.musichub.app
+package com.musichub.app
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -274,6 +274,47 @@ class MainActivity : Activity() {
                 .put("error", MediaPlaybackService.lastError).toString()
         }
 
+        /** 调用系统安装器安装已下载的 APK 更新包 */
+        @JavascriptInterface
+        fun installApk(path: String): String {
+            return try {
+                val updatesDir = java.io.File(filesDir, "musichub/updates").canonicalFile
+                val target = java.io.File(path).canonicalFile
+                if (!target.path.startsWith(updatesDir.path + java.io.File.separator)
+                    || !target.isFile || !target.name.endsWith(".apk", ignoreCase = true)
+                ) {
+                    return "err:invalid_apk"
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                    runOnUiThread {
+                        try {
+                            startActivity(
+                                Intent(
+                                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:$packageName")
+                                )
+                            )
+                        } catch (_: Throwable) {}
+                    }
+                    return "need_permission"
+                }
+                val contentUri = ApkFileProvider.uriFor(target)
+                runOnUiThread {
+                    try {
+                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(contentUri, "application/vnd.android.package-archive")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
+                    } catch (_: Throwable) {}
+                }
+                "ok"
+            } catch (t: Throwable) {
+                "err:${t.message ?: t.javaClass.simpleName}"
+            }
+        }
+
         /** 调用系统分享面板分享视频标题与链接 */
         @JavascriptInterface
         fun shareText(title: String, text: String) {
@@ -401,7 +442,18 @@ class MainActivity : Activity() {
                 fileCallback?.onReceiveValue(null)
                 fileCallback = callback
                 return try {
-                    startActivityForResult(params.createIntent(), REQ_FILE)
+                    val intent = params.createIntent()
+                    val mimes = params.acceptTypes
+                        ?.flatMap { it.split(",") }
+                        ?.map { it.trim() }
+                        ?.filter { it.isNotEmpty() && it != "*/*" }
+                        ?.distinct()
+                        .orEmpty()
+                    if (mimes.size > 1) {
+                        intent.type = "*/*"
+                        intent.putExtra(Intent.EXTRA_MIME_TYPES, mimes.toTypedArray())
+                    }
+                    startActivityForResult(intent, REQ_FILE)
                     true
                 } catch (_: Exception) {
                     fileCallback = null

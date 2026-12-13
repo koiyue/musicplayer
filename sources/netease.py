@@ -16,7 +16,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from . import secure_store, song
-from .common import http_get, http_post, UA, data_dir
+from .common import http_get, http_post, UA, data_dir, use_direct_pool
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = data_dir()
@@ -330,29 +330,31 @@ class _HTTPSv4(http.client.HTTPSConnection):
 
 
 def _post_v4(path, body, headers):
-    """优先 IPv4 直连; 失败回退系统默认解析(IPv6)."""
-    try:
-        conn = _HTTPSv4("music.163.com", 443, timeout=15)
+    """直连模式下优先 IPv4 直连; 启用代理或失败时走全局 urllib(遵循应用内代理设置)."""
+    if use_direct_pool("https"):
         try:
-            conn.request("POST", path, body=body, headers=headers)
-            resp = conn.getresponse()
-            return resp.read(), (resp.headers.get_all("Set-Cookie") or [])
-        finally:
-            conn.close()
-    except Exception:
-        req = urllib.request.Request("https://music.163.com" + path,
-                                     data=body, headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                return resp.read(), (resp.headers.get_all("Set-Cookie") or [])
-        except urllib.error.HTTPError as e:
+            conn = _HTTPSv4("music.163.com", 443, timeout=15)
             try:
-                raw = e.read()
-            except Exception:
-                raw = b""
-            return raw, ((e.headers.get_all("Set-Cookie") or []) if e.headers else [])
-        except Exception as e:
-            raise e
+                conn.request("POST", path, body=body, headers=headers)
+                resp = conn.getresponse()
+                return resp.read(), (resp.headers.get_all("Set-Cookie") or [])
+            finally:
+                conn.close()
+        except Exception:
+            pass
+    req = urllib.request.Request("https://music.163.com" + path,
+                                 data=body, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.read(), (resp.headers.get_all("Set-Cookie") or [])
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read()
+        except Exception:
+            raw = b""
+        return raw, ((e.headers.get_all("Set-Cookie") or []) if e.headers else [])
+    except Exception as e:
+        raise e
 
 
 def _weapi_post(path, payload, cookie):

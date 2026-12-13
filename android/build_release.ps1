@@ -1,4 +1,4 @@
-﻿﻿# 改版本号 + 打包 一条龙。
+﻿# 改版本号 + 打包 一条龙。
 #
 # 用法: powershell -ExecutionPolicy Bypass -File .\build_release.ps1
 #   - 启动后提示输入版本号; 留空则按下面的规则自动 +1

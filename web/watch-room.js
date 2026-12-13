@@ -208,7 +208,7 @@
   }
 
   function play(room, media) {
-    if (!media.paused || room.playing.has(media) || room.blocked.has(media)) return;
+    if (!media.paused || media.error || room.playing.has(media) || room.blocked.has(media)) return;
     room.playing.add(media);
     media.play().catch((error) => {
       if (error.name === "NotAllowedError") room.blocked.add(media);
@@ -242,10 +242,13 @@
     video.playbackRate = clampRate(desired);
     if (advancing) play(room, video);
   }
-  function stalled(room, media, now) {
+  function stalled(room, media, now, held = false) {
+    if (!media.src || room.blocked.has(media) || media.ended) return false;
+    // 浏览器遇到断网、解码错误时也会自动暂停。不能每次轮询都清零失败时长。
+    if (media.error || media.networkState === 3) return true;
     const last = room.progress.get(media);
     const playable = ready(media);
-    if (!last || last.url !== media.src || media.paused) {
+    if (!last || last.url !== media.src || (media.paused && held)) {
       room.progress.set(media, {
         url: media.src, pos: media.currentTime, at: now, playable,
         unreadySince: playable ? 0 : now,
@@ -270,51 +273,73 @@
     }
     return !media.ended && now - last.at >= 2000;
   }
+  function hostPosition(room) {
+    const retry = room.retries.get(audio);
+    return retry?.resumeAt != null && retry.url === audio.src ? retry.resumeAt : audio.currentTime;
+  }
+  function restoreReload(room, element) {
+    const retry = room.retries.get(element);
+    if (retry?.resumeAt == null || retry.url !== element.src || element.readyState < 1 || element.error) return;
+    const host = room.role === "host";
+    const position = !host ? targetTime(room) : element === audio ? retry.resumeAt : hostPosition(room);
+    if (!seek(element, position)) return;
+    retry.resumeAt = null;
+    if (host && element === audio && element.seeking) room.recoverySeek = element.currentTime;
+  }
   function retryMedia(room, media, blocked, now, targetPos) {
-    const retry = room.retries.get(media) || {since: now, nudgedAt: 0, after: 0};
+    if (!media.src || room.blocked.has(media)) return;
+    let retry = room.retries.get(media);
+    if (!retry || retry.url !== media.src) {
+      retry = {url: media.src, since: now, nudgedAt: 0, attempts: 0};
+      room.retries.set(media, retry);
+    }
     if (!blocked) {
+      retry.immediate = false;
+      retry.failedSince = null;
+      if (ready(media) && !media.paused && !media.seeking && now - retry.lastLoad > 5000) {
+        retry.attempts = 0;
+      }
       retry.since = now;
       retry.nudgedAt = 0;
-      room.retries.set(media, retry);
       return;
     }
     const elapsed = now - retry.since;
+    const failed = !!media.error || media.networkState === 3;
+    if (failed) retry.failedSince ??= now;
+    else retry.failedSince = null;
     const desired = Number.isFinite(targetPos) ? targetPos : media.currentTime;
     // 第一阶段(卡住 4.5s): 轻推一次 seek 打破 WebView2 seeking 卡死, 不销毁已有缓冲
-    if (elapsed >= 4500 && !retry.nudgedAt && media.readyState >= 1) {
+    if (!failed && !retry.immediate && elapsed >= 4500 && !retry.nudgedAt && media.readyState >= 1) {
       retry.nudgedAt = now;
       const dur = Number.isFinite(media.duration) ? media.duration : desired;
       const nudged = Math.max(0, Math.min(dur, desired + (desired > 0.05 ? -0.02 : 0.02)));
-      room.recoveringMedia = true;
-      try { media.currentTime = nudged; } catch (e) {}
-      finally { room.recoveringMedia = false; }
-      room.retries.set(media, retry);
+      try {
+        media.currentTime = nudged;
+        if (media === audio && room.role === "host") room.recoverySeek = media.currentTime;
+      } catch (e) {}
       return;
     }
-    // 第二阶段(卡住 9.5s 仍未恢复): 干净重载并定位到目标进度(本地磁盘缓存可毫秒级恢复)
-    if (elapsed >= 9500 && now >= retry.after) {
+    // 已明确失败的媒体不再等待卡顿超时。保留房主进度，成员按最新房间时钟恢复。
+    const due = failed ? now - retry.failedSince >= playbackRetryDelay(retry.attempts + 1) : elapsed >= 9500;
+    if (retry.immediate || due) {
+      retry.immediate = false;
       retry.since = now;
       retry.nudgedAt = 0;
-      retry.after = now + 15000;
-      const resumeAt = Math.max(0, desired || 0);
-      const shouldPlay = room.role === "host" ? !!room.wantsPlay : canAdvance(room.state);
-      media.addEventListener("loadedmetadata", function restorePos() {
-        media.removeEventListener("loadedmetadata", restorePos);
-        room.recoveringMedia = true;
-        try {
-          const d = Number.isFinite(media.duration) ? media.duration : resumeAt;
-          media.currentTime = Math.min(resumeAt, d);
-        } catch (e) {}
-        finally { room.recoveringMedia = false; }
-        if (shouldPlay && W.room === room) play(room, media);
-      });
-      media.load();
+      retry.lastLoad = now;
+      retry.attempts++;
+      retry.failedSince = now;
+      retry.resumeAt = Math.max(0, desired || 0);
+      const url = new URL(media.src, location.href);
+      if (url.origin === location.origin && ["/proxy", "/api/watch/peer/proxy"].includes(url.pathname)) {
+        url.searchParams.set("watch_retry", Date.now());
+        media.src = url.href;
+        retry.url = media.src;
+      } else media.load();
       room.progress.delete(media);
       room.videoSeekAfter = 0;
       room.videoGraceUntil = Math.max(room.videoGraceUntil || 0, now + 3500);
       if (media === audio && isMember()) room.pendingSeek = true;
     }
-    room.retries.set(media, retry);
   }
 
   function syncHostSeek(room, target, now) {
@@ -348,6 +373,8 @@
     const video = currentVideo();
     const canPlay = canAdvance(state);
     const target = targetTime(room);
+    restoreReload(room, audio);
+    if (video) restoreReload(room, video);
     if (room.pendingSeek && seek(audio, target)) room.pendingSeek = false;
     if (!canPlay) {
       audio.pause();
@@ -356,9 +383,10 @@
       room.buffering = false;
       return;
     }
-    const audioStalled = stalled(room, audio, now);
-    const videoStalled = video && stalled(room, video, now);
+    const audioStalled = stalled(room, audio, now, room.holdingAudio);
+    const videoStalled = video && stalled(room, video, now, audioStalled);
     const waitingForVideo = videoStalled && now >= (room.videoGraceUntil || 0);
+    room.holdingAudio = !!waitingForVideo && !audioStalled;
     const drift = target - audio.currentTime;
     room.buffering = !!(audioStalled || waitingForVideo);
     if (!audioStalled && !waitingForVideo && !room.pendingSeek) {
@@ -370,12 +398,13 @@
         audio.playbackRate = clampRate(state.playbackRate + audioAdj);
       }
     }
-    if (waitingForVideo && !audioStalled) audio.pause();
+    if (room.holdingAudio) audio.pause();
     else play(room, audio);
-    followVideo(room, video, audio.currentTime, (!audioStalled && !audio.paused) || !!videoStalled,
+    const videoTarget = room.pendingSeek ? target : audio.currentTime;
+    followVideo(room, video, videoTarget, (!audioStalled && !audio.paused) || !!videoStalled,
       audio.playbackRate, state.playbackRate);
     retryMedia(room, audio, audioStalled, now, target);
-    if (video) retryMedia(room, video, videoStalled, now, audio.currentTime);
+    if (video) retryMedia(room, video, videoStalled, now, videoTarget);
   }
 
   function applyState(room, state) {
@@ -404,11 +433,21 @@
     });
     if (shouldReanchor) room.anchor = now;
     else room.anchor = now;
+    // 直播的清晰度/线路以房主为准: 成员只在本机重取流, 弹幕仍走各自的账号
+    const lp = state.liveParams;
+    if (lp && isMember() && liveSong(state.song) && window.BiliLive?.isActive?.()) {
+      const sig = JSON.stringify([lp.qn, lp.cdn, lp.line]);
+      if (room.liveParamsSig !== sig) {
+        room.liveParamsSig = sig;
+        window.BiliLive.applyWatchParams?.(lp);
+      }
+    }
     if (changed || explicitSeek) {
       room.pendingSeek = true;
       room.audioSeekAfter = 0;
       room.videoSeekAfter = 0;
       room.videoGraceUntil = Math.max(room.videoGraceUntil || 0, now + 3000);
+      room.holdingAudio = false;
     } else if (canAdvance(previous) && !canAdvance(state) && Math.abs(incomingPos - audio.currentTime) > 1.2) {
       // 仅在暂停且偏差超过 1.2s 时才校准音频, 避免房主瞬时缓冲触发成员全轨硬 seek
       room.pendingSeek = true;
@@ -429,11 +468,19 @@
         } else if (liveSong(state.song)) {
           media.close?.();
           audio.pause();
+          // 成员端: 房间号+清晰度+线路取自房主, 流由本机用自己的账号解析
+          const lp = state.liveParams || {};
           window.BiliLive?.openRoom?.(liveSeedFromSong(state.song), {
             fromWatchRoom: true,
             minimized: !showPlayer,
-            watchRoomSession: room.persistent ? room.session : "",
+            // 任何房间都把会话带过去: 本机取流时优先用房主账号(弹幕仍用自己账号)
+            watchRoomSession: room.session || "",
+            qn: lp.qn,
+            cdn: lp.cdn,
+            line: lp.line,
           });
+          room.liveParamsSig = (lp.qn != null || lp.cdn != null || lp.line != null)
+            ? JSON.stringify([lp.qn, lp.cdn, lp.line]) : "";
         } else {
           if (window.BiliLive?.isActive?.()) window.BiliLive.closeRoom(true);
           const index = state.queue.findIndex((song) => player.songKey(song) === player.songKey(state.song));
@@ -540,6 +587,7 @@
         playbackRate: 1,
         currentQn: room.qn,
         hostBuffering: false,
+        liveParams: room.liveParams || null,
       };
       if (full) {
         state.song = live;
@@ -550,7 +598,7 @@
     }
     const song = room.sharing && shareableSong(media.song()) ? media.song() : null;
     const state = {
-      currentTime: song ? audio.currentTime : 0,
+      currentTime: song ? hostPosition(room) : 0,
       duration: song ? (Number.isFinite(audio.duration) ? audio.duration : Number(song.duration) || 0) : 0,
       isPlaying: !!song && room.wantsPlay, playbackRate: audio.playbackRate,
       currentQn: room.qn, hostBuffering: room.buffering,
@@ -587,12 +635,13 @@
         if (W.room === room) render();
       }
       room.writeError = "";
+      room.writeAttempts = 0;
       room.heartbeatAt = performance.now() + 5000;
       room.sentBuffering = state.hostBuffering;
     } catch (error) {
       room.dirty = room.dirty || full;
       room.explicitSeek = room.explicitSeek || explicitSeek;
-      room.retryAfter = performance.now() + 1000;
+      room.retryAfter = performance.now() + playbackRetryDelay(++room.writeAttempts);
       room.writeError = controller.signal.aborted ? "房主同步超时，正在重试…" : error.message;
     } finally {
       clearTimeout(timeout);
@@ -620,25 +669,29 @@
       room.songKey = key;
       room.dirty = true;
       room.progress.clear();
+      room.retries.clear();
+      room.recoverySeek = null;
       room.videoGraceUntil = Math.max(room.videoGraceUntil || 0, now + 3000);
     }
     const video = song ? currentVideo() : null;
+    if (song) restoreReload(room, audio);
+    if (video) restoreReload(room, video);
     const requested = !!song && room.wantsPlay && !audio.ended;
-    const audioStalled = requested && (room.blocked.has(audio) || stalled(room, audio, now));
-    const videoStalled = requested && video && stalled(room, video, now);
+    const audioStalled = requested && (room.blocked.has(audio) || stalled(room, audio, now, room.holdingAudio));
+    const videoStalled = requested && video && stalled(room, video, now, audioStalled);
     const waitingForVideo = videoStalled && now >= (room.videoGraceUntil || 0);
     room.buffering = !!(audioStalled || waitingForVideo);
     room.holdingAudio = !!waitingForVideo;
     if (room.holdingAudio) audio.pause();
     else if (requested) play(room, audio);
     if (song) {
-      followVideo(room, video, audio.currentTime, requested && (!audioStalled || !!videoStalled),
+      followVideo(room, video, hostPosition(room), requested && (!audioStalled || !!videoStalled),
         audio.playbackRate, audio.playbackRate);
     }
-    // 房主端同样启用卡死自恢复(先轻推 seek, 仍卡住则干净重载回定位), 彻底避免拖动进度条后永久卡死
+    // 房主重载期间保持原有进度，避免把临时的 0 秒同步给全房。
     if (requested) {
-      retryMedia(room, audio, audioStalled, now, audio.currentTime);
-      if (video) retryMedia(room, video, videoStalled, now, audio.currentTime);
+      retryMedia(room, audio, audioStalled, now, hostPosition(room));
+      if (video) retryMedia(room, video, videoStalled, now, hostPosition(room));
     }
     sendHost(room, now);
   }
@@ -659,7 +712,9 @@
     try {
       const out = await query("/api/watch/events", {session, since: room.eventSeq, wait}, base, reqCtrl.signal);
       if (W.room !== room || room.pollAbort !== reqCtrl) return;
+      const reconnected = !!room.pollError;
       room.pollError = "";
+      room.pollAttempts = 0;
       room.eventSeq = out.seq;
       applyPermissions(room, out.state);
       updateMembers(room, out);
@@ -693,6 +748,7 @@
       else for (const event of out.events || []) {
         if (event.type === "watch-command") receiveCommand(event.payload);
       }
+      if (reconnected) wakeMedia(room);
     } catch (error) {
       if (W.room !== room || room.pollAbort !== reqCtrl) return;
       if (error.code === "watch-session-expired" && room.role !== "host") {
@@ -712,7 +768,7 @@
       room.pollError = reqCtrl.signal.aborted && !abort.signal.aborted
         ? "轮询超时，正在重连…"
         : ("连接中断，正在重试：" + error.message);
-      delay = reqCtrl.signal.aborted && !abort.signal.aborted ? 300 : 1000;
+      delay = playbackRetryDelay(++room.pollAttempts);
     } finally {
       clearTimeout(pollTimeout);
       abort.signal.removeEventListener("abort", onRoomAbort);
@@ -728,6 +784,7 @@
       abort: new AbortController(), playing: new Set(), blocked: new Set(),
       progress: new Map(), retries: new Map(), chat: initialChat, anchor: performance.now(),
       audioSeekAfter: 0, videoSeekAfter: 0, heartbeatAt: 0, retryAfter: 0,
+      writeAttempts: 0, pollAttempts: 0,
       videoGraceUntil: performance.now() + 3000, rttMs: 0,
     });
     W.room = room;
@@ -964,7 +1021,7 @@
       setPanel(false);
       window.BiliLive?.openRoom?.(liveSeedFromSong(activeSong), {
         fromWatchRoom: true,
-        watchRoomSession: room.persistent ? room.session : "",
+        watchRoomSession: room.session || "",
       });
     } : null;
     $("btn-watch").textContent = room ? (room.persistent ? "一起看 · 持久房" : "一起看 · 已连接") : "一起看";
@@ -989,6 +1046,7 @@
       list: "watch-room-list-menu", join: "watch-room-join-menu",
       active: "watch-room-active", chat: "watch-room-chat-view", members: "watch-room-members-view",
     })) $(id).classList.toggle("hidden", view !== name);
+    $("watch-room-lobby-extras")?.classList.toggle("hidden", view !== "lobby");
     $("watch-room-leave").classList.toggle("hidden", view !== "active");
     $("watch-room-chat-details").classList.toggle("hidden", view !== "chat");
     const hasNickname = view === "create" || view === "join";
@@ -1176,8 +1234,8 @@
         toast(error.message);
       } else {
         setNotice(error.message + "，正在重新连接…");
-        saved.retryMs = Math.min(15000, (saved.retryMs || 1000) * 2);
-        W.resumeTimer = setTimeout(resumePendingRoom, saved.retryMs);
+        saved.retryAttempts = (saved.retryAttempts || 0) + 1;
+        W.resumeTimer = setTimeout(resumePendingRoom, playbackRetryDelay(saved.retryAttempts));
       }
     } finally {
       W.resuming = false;
@@ -1471,6 +1529,8 @@
     if (open && W.view === "list") {
       refreshDirectory();
       directory.timer = setInterval(refreshDirectory, 5000);
+    } else if (open && !W.room && W.view === "lobby") {
+      refreshRelaysStatus(Date.now() - relayState.lastProbeAt > 15000);
     }
   }
   function backPanel() {
@@ -1490,10 +1550,25 @@
       setLobbyView(W.view === "join" ? "list" : "lobby");
     } else setPanel(false);
   }
-  function wakeHost() {
+  function wakeMedia(room) {
+    if (room.liveSong || liveSong(room.state?.song)) {
+      window.BiliLive?.recoverConnection?.();
+      return;
+    }
+    if (room.role === "host" ? !room.wantsPlay : !canAdvance(room.state)) return;
+    const now = performance.now();
+    for (const [element, retry] of room.retries) {
+      if (retry.url !== element.src || now - retry.lastLoad < 1000) continue;
+      if (element.error || element.networkState === 3 || (!ready(element) && now - retry.since > 2000)) {
+        retry.immediate = true;
+      }
+    }
+  }
+  function wakeHost(event) {
     const room = W.room;
     if (!room) return resumePendingRoom();
-    if (room.pollError || Date.now() - room.pollStartedAt >= 5000) {
+    wakeMedia(room);
+    if (event?.type === "online" || room.pollError || Date.now() - room.pollStartedAt >= 5000) {
       // 恢复前台时丢弃挂起的长轮询，立即读取最新快照。
       poll(room, 0);
     }
@@ -1501,7 +1576,430 @@
     room.heartbeatAt = room.retryAfter = 0;
     syncHost(room, performance.now());
   }
+  /* ---------- 一起看首页: 服务器状态列表(延迟+颜色状态) & 应用/节点更新 ---------- */
+  const SKIP_UPDATE_KEY = "mh_skip_update_ver";
+  const relayState = {
+    version: 0,
+    nodes: [],
+    probing: false,
+    updatingRelays: false,
+    lastProbeAt: 0,
+  };
+  const updState = {
+    info: null,
+    checking: false,
+    pollTimer: null,
+    modal: null,
+    progress: null,
+  };
+
+  function fmtBytes(n) {
+    const v = Number(n) || 0;
+    if (v >= 1048576) return (v / 1048576).toFixed(1) + " MB";
+    if (v >= 1024) return (v / 1024).toFixed(0) + " KB";
+    return v + " B";
+  }
+
+  function renderRelaysList() {
+    const list = $("watch-relay-list");
+    const verEl = $("watch-relay-ver");
+    if (verEl) verEl.textContent = relayState.version ? ("v" + relayState.version) : "";
+    if (!list) return;
+    list.textContent = "";
+    if (!relayState.nodes.length) {
+      const empty = document.createElement("div");
+      empty.className = "watch-relay-row";
+      empty.textContent = relayState.probing ? "正在检测服务器延迟…" : "暂无可用服务器节点";
+      list.appendChild(empty);
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const n of relayState.nodes) {
+      const row = document.createElement("div");
+      row.className = "watch-relay-row";
+      const left = document.createElement("span");
+      left.className = "watch-relay-left";
+      const dot = document.createElement("span");
+      const st = relayState.probing && n.ok == null ? "unknown" : (n.status || "unknown");
+      dot.className = "watch-relay-dot " + st;
+      dot.setAttribute("aria-hidden", "true");
+      const name = document.createElement("span");
+      name.className = "watch-relay-name";
+      name.textContent = n.name || n.id || "节点";
+      left.append(dot, name);
+      if (n.region) {
+        const reg = document.createElement("span");
+        reg.className = "watch-relay-region";
+        reg.textContent = n.region;
+        left.appendChild(reg);
+      }
+      const ping = document.createElement("span");
+      ping.className = "watch-relay-ping " + st;
+      if (relayState.probing && n.ok == null) ping.textContent = "测速中…";
+      else if (n.ok === true && Number.isFinite(n.latencyMs)) ping.textContent = n.latencyMs + " ms";
+      else if (n.ok === false) ping.textContent = "不可用";
+      else ping.textContent = "待测速";
+      row.append(left, ping);
+      frag.appendChild(row);
+    }
+    list.appendChild(frag);
+  }
+
+  async function refreshRelaysStatus(probe = true) {
+    if (relayState.probing) return;
+    const btn = $("watch-relay-refresh");
+    relayState.probing = !!probe;
+    if (btn) btn.disabled = true;
+    if (!relayState.nodes.length) {
+      try {
+        const fast = await request("/api/watch/relays/status");
+        if (fast?.ok) {
+          relayState.version = Number(fast.version) || 0;
+          relayState.nodes = Array.isArray(fast.nodes) ? fast.nodes : [];
+        }
+      } catch (e) {}
+    }
+    renderRelaysList();
+    if (!probe) {
+      if (btn) btn.disabled = false;
+      return;
+    }
+    try {
+      const out = await request("/api/watch/relays/status?probe=1");
+      if (out?.ok) {
+        relayState.version = Number(out.version) || relayState.version;
+        relayState.nodes = Array.isArray(out.nodes) ? out.nodes : [];
+        relayState.lastProbeAt = Date.now();
+      }
+    } catch (e) {
+      // 保留上次结果
+    } finally {
+      relayState.probing = false;
+      if (btn) btn.disabled = false;
+      renderRelaysList();
+    }
+  }
+
+  async function updateRelaysOnly(triggerBtn) {
+    if (relayState.updatingRelays) return;
+    relayState.updatingRelays = true;
+    if (triggerBtn) triggerBtn.disabled = true;
+    const origText = triggerBtn ? triggerBtn.textContent : "";
+    if (triggerBtn) triggerBtn.textContent = "更新中…";
+    try {
+      const out = await request("/api/update/relays", {});
+      if (out?.relays?.ok) {
+        relayState.version = Number(out.relays.version) || relayState.version;
+        relayState.nodes = Array.isArray(out.relays.nodes) ? out.relays.nodes : relayState.nodes;
+        relayState.lastProbeAt = Date.now();
+        renderRelaysList();
+      }
+      toast(out?.message || (out?.updated ? "节点配置已更新" : "节点配置已是最新"));
+    } catch (e) {
+      toast("更新节点失败：" + (e.message || e));
+    } finally {
+      relayState.updatingRelays = false;
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = origText || "更新节点";
+      }
+    }
+  }
+
+  function renderUpdateBadge(info) {
+    const btn = $("watch-app-update");
+    const banner = $("watch-update-banner");
+    const hasNew = !!(info && info.ok && info.hasUpdate);
+    const skipped = localStorage.getItem(SKIP_UPDATE_KEY) || "";
+    const showHint = hasNew && info.latestVersion && info.latestVersion !== skipped;
+    if (btn) btn.classList.toggle("has-badge", showHint);
+    if (banner) {
+      if (showHint) {
+        banner.textContent = "";
+        const txt = document.createElement("span");
+        txt.innerHTML = "发现新版本 <b>v" + escHtml(info.latestVersion) + "</b>";
+        const go = document.createElement("span");
+        go.textContent = "点击查看 ›";
+        banner.append(txt, go);
+        banner.classList.remove("hidden");
+      } else {
+        banner.classList.add("hidden");
+      }
+    }
+  }
+
+  function escHtml(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    }[c]));
+  }
+
+  function ensureUpdateModal() {
+    if (updState.modal) return updState.modal;
+    const modal = document.createElement("div");
+    modal.id = "mh-update-modal";
+    modal.className = "hidden";
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.innerHTML =
+      '<div class="mh-upd-box">' +
+        '<div class="mh-upd-head">' +
+          '<h4 id="mh-upd-title">检查更新</h4>' +
+          '<button type="button" class="mh-upd-close" id="mh-upd-x" aria-label="关闭">✕</button>' +
+        '</div>' +
+        '<div class="mh-upd-meta" id="mh-upd-meta"></div>' +
+        '<div class="mh-upd-notes hidden" id="mh-upd-notes"></div>' +
+        '<div class="mh-upd-prog hidden" id="mh-upd-prog">' +
+          '<div class="mh-upd-bar"><div class="mh-upd-bar-fill" id="mh-upd-bar-fill"></div></div>' +
+          '<div class="mh-upd-prog-text"><span id="mh-upd-prog-label">准备下载…</span><span id="mh-upd-prog-pct">0%</span></div>' +
+        '</div>' +
+        '<div class="mh-upd-status" id="mh-upd-status"></div>' +
+        '<div class="mh-upd-actions">' +
+          '<button type="button" class="mh-upd-btn" id="mh-upd-relays">仅更新节点</button>' +
+          '<button type="button" class="mh-upd-btn" id="mh-upd-skip">暂不更新</button>' +
+          '<button type="button" class="mh-upd-btn primary hidden" id="mh-upd-go">立即更新</button>' +
+        '</div>' +
+      '</div>';
+    document.body.appendChild(modal);
+    updState.modal = modal;
+
+    const closeModal = (rememberSkip) => {
+      if (rememberSkip && updState.info?.hasUpdate && updState.info?.latestVersion) {
+        try { localStorage.setItem(SKIP_UPDATE_KEY, updState.info.latestVersion); } catch (e) {}
+        renderUpdateBadge(updState.info);
+      }
+      clearInterval(updState.pollTimer);
+      updState.pollTimer = null;
+      modal.classList.add("hidden");
+    };
+    modal.addEventListener("click", (e) => {
+      if (e.target === modal) closeModal(false);
+    });
+    modal.querySelector("#mh-upd-x").addEventListener("click", () => closeModal(false));
+    modal.querySelector("#mh-upd-skip").addEventListener("click", () => closeModal(true));
+    modal.querySelector("#mh-upd-relays").addEventListener("click", (e) => updateRelaysOnly(e.currentTarget));
+    modal.querySelector("#mh-upd-go").addEventListener("click", () => handleUpdatePrimaryAction());
+    return modal;
+  }
+
+  function renderUpdateModal() {
+    const modal = ensureUpdateModal();
+    const titleEl = modal.querySelector("#mh-upd-title");
+    const metaEl = modal.querySelector("#mh-upd-meta");
+    const notesEl = modal.querySelector("#mh-upd-notes");
+    const progWrap = modal.querySelector("#mh-upd-prog");
+    const fillEl = modal.querySelector("#mh-upd-bar-fill");
+    const labelEl = modal.querySelector("#mh-upd-prog-label");
+    const pctEl = modal.querySelector("#mh-upd-prog-pct");
+    const statusEl = modal.querySelector("#mh-upd-status");
+    const goBtn = modal.querySelector("#mh-upd-go");
+    const skipBtn = modal.querySelector("#mh-upd-skip");
+    const info = updState.info;
+    const prog = updState.progress;
+
+    if (updState.checking) {
+      titleEl.textContent = "正在检查更新…";
+      metaEl.textContent = "正在连接 GitHub Releases 获取最新版本信息";
+      notesEl.classList.add("hidden");
+      progWrap.classList.add("hidden");
+      statusEl.textContent = "";
+      goBtn.classList.add("hidden");
+      skipBtn.textContent = "关闭";
+      return;
+    }
+    if (!info || !info.ok) {
+      titleEl.textContent = "检查更新失败";
+      metaEl.textContent = info?.currentVersion ? ("当前版本 v" + info.currentVersion) : "";
+      notesEl.classList.add("hidden");
+      progWrap.classList.add("hidden");
+      statusEl.textContent = (info && info.error) || "无法连接更新源，请检查网络或代理设置";
+      goBtn.classList.remove("hidden");
+      goBtn.disabled = false;
+      goBtn.textContent = "重试检查";
+      skipBtn.textContent = "关闭";
+      return;
+    }
+
+    if (info.hasUpdate) {
+      titleEl.textContent = "发现新版本";
+      metaEl.innerHTML =
+        '<span>当前 v' + escHtml(info.currentVersion) + '</span>' +
+        '<span>→</span>' +
+        '<span class="mh-upd-ver-pill">v' + escHtml(info.latestVersion) + '</span>' +
+        (info.assetSize ? ('<span>' + fmtBytes(info.assetSize) + '</span>') : '');
+      if (info.notes) {
+        notesEl.textContent = info.notes;
+        notesEl.classList.remove("hidden");
+      } else {
+        notesEl.classList.add("hidden");
+      }
+      skipBtn.textContent = "暂不更新";
+    } else {
+      titleEl.textContent = "已是最新版本";
+      metaEl.innerHTML = '<span class="mh-upd-ver-pill">v' + escHtml(info.currentVersion) + '</span>';
+      notesEl.classList.add("hidden");
+      statusEl.textContent = info.message || "当前已是最新正式版本，无需更新。";
+      goBtn.classList.add("hidden");
+      progWrap.classList.add("hidden");
+      skipBtn.textContent = "关闭";
+      return;
+    }
+
+    const st = prog && prog.version === info.latestVersion ? prog.state : "idle";
+    if (st === "downloading" || st === "verifying") {
+      progWrap.classList.remove("hidden");
+      const pct = Math.max(0, Math.min(100, Number(prog.percent) || 0));
+      fillEl.style.width = pct + "%";
+      pctEl.textContent = pct + "%";
+      labelEl.textContent = st === "verifying"
+        ? "正在校验 SHA-256 完整性…"
+        : ("正在下载 " + fmtBytes(prog.downloaded) + (prog.total ? (" / " + fmtBytes(prog.total)) : ""));
+      statusEl.textContent = "";
+      goBtn.classList.remove("hidden");
+      goBtn.disabled = true;
+      goBtn.textContent = st === "verifying" ? "校验中…" : "下载中…";
+    } else if (st === "ready" && prog.filePath) {
+      progWrap.classList.remove("hidden");
+      fillEl.style.width = "100%";
+      pctEl.textContent = "100%";
+      labelEl.textContent = "下载完成（SHA-256 校验通过）";
+      statusEl.textContent = statusEl.textContent || "安装包已准备就绪，点击下方「立即安装」。";
+      goBtn.classList.remove("hidden");
+      goBtn.disabled = false;
+      goBtn.textContent = "立即安装";
+    } else if (st === "error") {
+      progWrap.classList.add("hidden");
+      statusEl.textContent = prog.error || "下载更新失败，请重试";
+      goBtn.classList.remove("hidden");
+      goBtn.disabled = false;
+      goBtn.textContent = "重新下载";
+    } else {
+      progWrap.classList.add("hidden");
+      statusEl.textContent = info.assetUrl ? "" : "当前平台暂未上传安装包，可点下方按钮打开 Releases 页面查看。";
+      goBtn.classList.remove("hidden");
+      goBtn.disabled = false;
+      goBtn.textContent = info.assetUrl ? "立即更新" : "前往发布页";
+    }
+  }
+
+  async function pollDownloadProgress() {
+    try {
+      const prog = await request("/api/update/progress");
+      updState.progress = prog;
+      renderUpdateModal();
+      if (!prog || (prog.state !== "downloading" && prog.state !== "verifying")) {
+        clearInterval(updState.pollTimer);
+        updState.pollTimer = null;
+      }
+    } catch (e) {
+      clearInterval(updState.pollTimer);
+      updState.pollTimer = null;
+    }
+  }
+
+  async function handleUpdatePrimaryAction() {
+    const info = updState.info;
+    if (!info || !info.ok) {
+      openUpdateModal(true);
+      return;
+    }
+    const prog = updState.progress;
+    if (prog && prog.state === "ready" && prog.version === info.latestVersion && prog.filePath) {
+      const statusEl = updState.modal?.querySelector("#mh-upd-status");
+      const goBtn = updState.modal?.querySelector("#mh-upd-go");
+      if (goBtn) goBtn.disabled = true;
+      try {
+        const res = await request("/api/update/install", {filePath: prog.filePath});
+        if (res?.nativeInstall && window.MHNative?.installApk) {
+          const r = window.MHNative.installApk(res.filePath);
+          if (r === "need_permission") {
+            if (statusEl) statusEl.textContent = "请先在系统设置中允许安装未知来源应用，授权返回后再点一次「立即安装」。";
+            if (goBtn) goBtn.disabled = false;
+          } else if (r === "ok") {
+            if (statusEl) statusEl.textContent = "已唤起系统安装器，请按提示完成更新。";
+            if (goBtn) goBtn.disabled = false;
+          } else {
+            if (statusEl) statusEl.textContent = "无法启动安装器：" + r;
+            if (goBtn) goBtn.disabled = false;
+          }
+        } else {
+          if (statusEl) statusEl.textContent = res?.message || "已启动更新安装程序，程序即将自动退出…";
+        }
+      } catch (e) {
+        if (statusEl) statusEl.textContent = "安装失败：" + (e.message || e);
+        if (goBtn) goBtn.disabled = false;
+      }
+      return;
+    }
+    if (!info.assetUrl) {
+      if (info.htmlUrl) {
+        if (window.pywebview?.api?.open_external) window.pywebview.api.open_external(info.htmlUrl);
+        else window.open(info.htmlUrl, "_blank");
+      }
+      return;
+    }
+    try {
+      const out = await request("/api/update/download", {
+        assetUrl: info.assetUrl,
+        assetName: info.assetName,
+        version: info.latestVersion,
+        sha256: info.sha256 || "",
+      });
+      updState.progress = out.progress || null;
+      renderUpdateModal();
+      clearInterval(updState.pollTimer);
+      updState.pollTimer = setInterval(pollDownloadProgress, 400);
+    } catch (e) {
+      const statusEl = updState.modal?.querySelector("#mh-upd-status");
+      if (statusEl) statusEl.textContent = "开始下载失败：" + (e.message || e);
+    }
+  }
+
+  async function openUpdateModal(forceCheck = true) {
+    const modal = ensureUpdateModal();
+    modal.classList.remove("hidden");
+    const statusEl = modal.querySelector("#mh-upd-status");
+    if (statusEl) statusEl.textContent = "";
+    updState.checking = true;
+    renderUpdateModal();
+    try {
+      const [info, prog] = await Promise.all([
+        request("/api/update/check" + (forceCheck ? "?force=1" : "")),
+        request("/api/update/progress").catch(() => null),
+      ]);
+      updState.info = info;
+      updState.progress = prog;
+      renderUpdateBadge(info);
+      if (prog && (prog.state === "downloading" || prog.state === "verifying")) {
+        clearInterval(updState.pollTimer);
+        updState.pollTimer = setInterval(pollDownloadProgress, 400);
+      }
+    } catch (e) {
+      updState.info = {ok: false, error: e.message || "检查更新失败"};
+    } finally {
+      updState.checking = false;
+      renderUpdateModal();
+    }
+  }
+
+  function bindRelayAndUpdateUI() {
+    $("watch-relay-refresh")?.addEventListener("click", () => refreshRelaysStatus(true));
+    $("watch-relay-update")?.addEventListener("click", (e) => updateRelaysOnly(e.currentTarget));
+    $("watch-app-update")?.addEventListener("click", () => openUpdateModal(true));
+    $("watch-update-banner")?.addEventListener("click", () => openUpdateModal(false));
+    // 启动后静默检查一次新版本(不强制打扰, 仅在首个一起看界面展示温和红点/横幅)
+    setTimeout(() => {
+      request("/api/update/check").then((info) => {
+        if (info?.ok) {
+          updState.info = info;
+          renderUpdateBadge(info);
+        }
+      }).catch(() => {});
+    }, 4000);
+  }
+
   function bind() {
+    bindRelayAndUpdateUI();
     nicknameReady = loadNickname().catch(() => {});
     nicknameReady.then(() => request("/api/watch/last-room")).then(({room}) => {
       if (!room?.session || !room.base || !room.roomId || W.room || W.connecting || W.pending) return;
@@ -1678,7 +2176,10 @@
     function updateHost(event) {
       const room = W.room;
       if (!room || room.role !== "host" || !room.sharing || room.liveSong) return;
-      if (event.type === "pause" && (room.holdingAudio || (media.audioOnly && media.audioOnly()))) return;
+      if (event.type === "play" && audio.paused) return;
+      // 播放意图由 intent 和选片操作设置。网络错误、内部重载引发的异步 pause 不得暂停全房。
+      if (event.type === "pause" && (room.holdingAudio || room.buffering || audio.error || audio.readyState < 3 ||
+          room.retries.get(audio)?.resumeAt != null || (media.audioOnly && media.audioOnly()))) return;
       if (event.type === "ended") {
         if (media.queue().filter(shareableSong).length > 1 && media.step) {
           room.wantsPlay = true;
@@ -1693,7 +2194,9 @@
         room.wantsPlay = playing;
       }
       if (event.type === "seeking") {
-        if (room.recoveringMedia) return;
+        const recovery = room.recoverySeek;
+        room.recoverySeek = null;
+        if (recovery != null && Math.abs(audio.currentTime - recovery) < 0.2) return;
         room.explicitSeek = true;
         syncHostSeek(room, audio.currentTime, performance.now());
       }
@@ -1759,7 +2262,7 @@
       const buffering = room.buffering || (member && state.hostBuffering);
       const duration = Number.isFinite(audio.duration) && (member ? state.song : room.sharing)
         ? audio.duration : state.duration || 0;
-      const pos = member && (!playing || room.pendingSeek) ? targetTime(room) : audio.currentTime;
+      const pos = member ? ((!playing || room.pendingSeek) ? targetTime(room) : audio.currentTime) : hostPosition(room);
       const waitingForHost = member && (state.hostOnline === false || state.hostStatus === "reconnecting");
       const status = waitingForHost ? "reconnecting" : buffering ? "buffering" : playing ? "playing" : "paused";
       return {pos: duration ? Math.min(duration, pos) : pos, duration,
@@ -1824,11 +2327,34 @@
           return true;
         }
         room.liveSong = cleanLive;
+        room.liveParams = null;
+        room.liveParamsSig = "";
         room.sharing = room.wantsPlay = room.dirty = true;
         room.blocked.clear();
         media.close?.();
         audio.pause();
-        window.BiliLive?.openRoom?.(liveSeedFromSong(cleanLive), {fromWatchRoom: true, minimized: !showPlayer});
+        window.BiliLive?.openRoom?.(liveSeedFromSong(cleanLive), {
+          fromWatchRoom: true,
+          minimized: !showPlayer,
+          // 房主点"停止直播"要把房间里的直播也清掉, 否则成员会一直播下去
+          onClose: (fromExternal) => {
+            if (fromExternal || !W.room || W.room !== room || !room.liveSong) return;
+            room.liveSong = null;
+            room.liveParams = null;
+            room.liveParamsSig = "";
+            room.wantsPlay = false;
+            room.dirty = true;
+            if (W.room === room) render();
+          },
+          onLiveParams: (p) => {
+            if (!W.room || W.room !== room) return;
+            const sig = JSON.stringify([p.qn, p.cdn, p.line]);
+            if (room.liveParamsSig === sig) return;
+            room.liveParams = p;
+            room.liveParamsSig = sig;
+            room.dirty = true;
+          },
+        });
         return true;
       }
       const queue = (list || [song]).filter(shareableSong);
@@ -1836,7 +2362,11 @@
         submitCommand("select", {song: clean(song), queue: sharedQueue(queue, song)}, openPlayer);
         return true;
       }
-      if (room.liveSong) room.liveSong = null;
+      if (room.liveSong) {
+        room.liveSong = null;
+        room.liveParams = null;
+        room.liveParamsSig = "";
+      }
       if (window.BiliLive?.isActive?.()) window.BiliLive.closeRoom(true);
       room.sharing = room.wantsPlay = room.dirty = true;
       room.blocked.clear();
@@ -1855,6 +2385,15 @@
     },
     openChat() {
       if (W.room) openRoomView("chat", true);
+    },
+    closeUpdateModal() {
+      if (updState.modal && !updState.modal.classList.contains("hidden")) {
+        clearInterval(updState.pollTimer);
+        updState.pollTimer = null;
+        updState.modal.classList.add("hidden");
+        return true;
+      }
+      return false;
     },
     isLive() {
       return !!(W.room && (W.room.liveSong || liveSong(W.room.state?.song)));

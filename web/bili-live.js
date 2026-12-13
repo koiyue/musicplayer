@@ -28,6 +28,46 @@
     return res.json();
   }
 
+  // 为单次取流请求设超时。取消旧播放器时一并取消请求，避免旧应答覆盖新房间。
+  async function liveRequest(url, parent, binary = false) {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (parent.aborted) abort();
+    parent.addEventListener("abort", abort, {once: true});
+    const timeout = setTimeout(abort, 16000);
+    try {
+      if (!binary) return await apiGet(url, controller.signal);
+      const res = await fetch(withTok(url), {
+        headers: TOK ? { "X-MH-Token": TOK } : {}, signal: controller.signal,
+      });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      return await res.arrayBuffer();
+    } finally {
+      clearTimeout(timeout);
+      parent.removeEventListener("abort", abort);
+    }
+  }
+
+  // 恢复联网时可提前唤醒，主动暂停时保留任务直到恢复播放。
+  function scheduleRetry(owner, run, attempt) {
+    if (owner.retryNow) return;
+    const retry = () => {
+      if (owner.retryNow !== retry) return;
+      clearTimeout(owner.retryTimer);
+      owner.retryTimer = null;
+      if (owner.destroyed || owner.wantPlay === false) return;
+      owner.retryNow = null;
+      return run();
+    };
+    owner.retryNow = retry;
+    owner.retryTimer = setTimeout(retry, playbackRetryDelay(attempt));
+  }
+
+  function cancelRetry(owner) {
+    clearTimeout(owner.retryTimer);
+    owner.retryTimer = owner.retryNow = null;
+  }
+
   async function apiPost(url, body) {
     const res = await fetch(url, {
       method: "POST",
@@ -95,14 +135,23 @@
     let furthest = 0;
     let stalled = 0;
     let advancing = 0;
+    let starting = 0;
     return setInterval(() => {
       const v = engine.video;
-      if (engine.destroyed || !v || !engine.started || v.paused) {
+      if (engine.destroyed || !v || engine.wantPlay === false || engine.retryNow || engine.autoBlocked) {
         stalled = 0;
+        starting = 0;
         advancing = 0;
         furthest = 0;
         return;
       }
+      if (!engine.started) {
+        // 初始清单、首个分片或解码器卡住时还没有播放进度可供判断。
+        if (++starting >= 12) { starting = 0; recover(); }
+        return;
+      }
+      starting = 0;
+      if (v.paused && !v.error && !v.ended && !engine.fromWatchRoom) return;
       // 只认可超过历史进度的前进，来回播放同一小段不能重置卡顿计数。
       const t = v.currentTime;
       if (t > furthest + 0.05) {
@@ -154,8 +203,8 @@
       this.watchdogTimer = null;
       this.failCount = 0;
       this.started = false;
-      this.wantPlay = true;
-      this.reconnecting = false;
+      this.wantPlay = opts.wantPlay !== false;
+      this.fromWatchRoom = !!opts.fromWatchRoom;
     }
 
     start(forceRefresh) {
@@ -164,9 +213,15 @@
       this._pollManifest(!!forceRefresh);
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = watchLiveProgress(this, 6.5, () => {
-        this.stalledSeq = this.lastSeq;
+        if (this.started) this.stalledSeq = this.lastSeq;
         this._rebuild(true);
       });
+    }
+
+    _retry(message) {
+      if (this.destroyed || this.retryNow) return;
+      this.onStatus((message || "直播连接中断") + "，正在重连…");
+      scheduleRetry(this, () => this._pollManifest(true), ++this.failCount);
     }
 
     _pickMime(rawMime) {
@@ -192,6 +247,7 @@
       }
       const chosen = this._pickMime(mime);
       if (!chosen) {
+        clearInterval(this.watchdogTimer);
         this.onError("当前浏览器不支持 MSE fMP4 直播播放");
         return Promise.resolve(false);
       }
@@ -217,6 +273,7 @@
             this.sb = sb;
             resolve(true);
           } catch (e) {
+            clearInterval(this.watchdogTimer);
             this.onError("初始化直播解码器失败: " + (e.message || e));
             resolve(false);
           }
@@ -244,9 +301,8 @@
       }
     }
 
-    async _rebuild(forceRefresh) {
-      if (this.destroyed || this.reconnecting) return;
-      this.reconnecting = true;
+    _rebuild(forceRefresh) {
+      if (this.destroyed || this.retryNow) return;
       clearTimeout(this.pollTimer);
       clearInterval(this.watchdogTimer);
       this.abortCtl.abort();
@@ -255,19 +311,11 @@
       this._detachMediaSource();
       this.lastSeq = -1;
       this.seenSeqs.clear();
-      this.failCount = 0;
-      await new Promise((r) => setTimeout(r, 350));
-      this.reconnecting = false;
-      if (!this.destroyed) this.start(forceRefresh);
+      scheduleRetry(this, () => this.start(forceRefresh), ++this.failCount);
     }
 
     async _fetchSeg(token) {
-      const res = await fetch(withTok("/api/bili/live/seg?k=" + encodeURIComponent(token)), {
-        headers: TOK ? { "X-MH-Token": TOK } : {},
-        signal: this.abortCtl.signal,
-      });
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      return res.arrayBuffer();
+      return liveRequest("/api/bili/live/seg?k=" + encodeURIComponent(token), this.abortCtl.signal, true);
     }
 
     _enqueueBuffer(buf, isInit) {
@@ -293,7 +341,7 @@
         if (e && e.name === "QuotaExceededError") {
           this._trimBuffer(true);
           this.queue.unshift(item);
-        } else if (!this.reconnecting) {
+        } else {
           this._rebuild(true);
         }
       }
@@ -325,7 +373,10 @@
           this.onStatus("");
           catchUpLive(v, 1.5);
           if (this.wantPlay) v.play().catch((error) => {
-            if (!this.destroyed && error.name === "NotAllowedError") this.onStatus("点击画面开始播放");
+            if (!this.destroyed && error.name === "NotAllowedError") {
+              this.autoBlocked = true;
+              this.onStatus("点击画面开始播放");
+            }
           });
         }
         if (this._trimBuffer(false)) return;
@@ -344,28 +395,23 @@
           "&line=" + encodeURIComponent(this.line) +
           (this.watchRoomSession ? "&watch_room_session=" + encodeURIComponent(this.watchRoomSession) : "") +
           (forceRefresh ? "&refresh=1" : "");
-        const j = await apiGet(url, signal);
+        const j = await liveRequest(url, signal);
         if (signal.aborted) return;
         if (!j || !j.ok) {
-          this.failCount++;
-          if (j && j.live_status !== undefined && j.live_status !== 1) {
+          if (j?.live_status === 0 || j?.live_status === 2) {
+            this.started = false;
+            clearInterval(this.watchdogTimer);
             this.onError(j.error || "主播当前未开播");
             return;
           }
-          if (this.failCount >= 3) {
-            this.onError((j && j.error) || "直播流加载失败");
-            return;
-          }
-          this.pollTimer = setTimeout(() => this._pollManifest(true), 1500);
-          return;
+          return this._retry(j?.error);
         }
-        this.failCount = 0;
         const segs = j.segments || [];
         // CDN 可能一直返回同一份清单。重连后先等分片更新，避免循环起播最后一秒。
         if (this.stalledSeq >= 0 && (!segs.length || segs[segs.length - 1].seq === this.stalledSeq)) {
           this.stalePolls++;
           this.onStatus("正在等待新的直播分片…");
-          this.pollTimer = setTimeout(() => this._pollManifest(this.stalePolls % 5 === 0), 1500);
+          scheduleRetry(this, () => this._pollManifest(this.stalePolls % 5 === 0), ++this.failCount);
           return;
         }
         this.stalledSeq = -1;
@@ -431,16 +477,13 @@
           }
         }
 
+        if (this.failCount && this.started) this.onStatus("");
+        this.failCount = 0;
         const td = Number(j.target_duration) || 1.0;
         nextDelay = Math.max(650, Math.min(1800, Math.round(td * 850)));
       } catch (e) {
-        if (signal.aborted || (e && e.name === "AbortError")) return;
-        this.failCount++;
-        if (this.failCount >= 5) {
-          this.onError("直播连接中断，请点击重试");
-          return;
-        }
-        nextDelay = 1400;
+        if (signal.aborted) return;
+        return this._retry("直播连接中断");
       }
       if (!signal.aborted) {
         this.pollTimer = setTimeout(() => this._pollManifest(false), nextDelay);
@@ -449,6 +492,7 @@
 
     destroy() {
       this.destroyed = true;
+      cancelRetry(this);
       clearTimeout(this.pollTimer);
       clearInterval(this.watchdogTimer);
       try { this.abortCtl.abort(); } catch (e) {}
@@ -478,7 +522,8 @@
       this.onError = opts.onError || (() => {});
       this.destroyed = false;
       this.started = false;
-      this.wantPlay = true;
+      this.wantPlay = opts.wantPlay !== false;
+      this.fromWatchRoom = !!opts.fromWatchRoom;
       this.player = null;
       this.watchdogTimer = null;
       this.retryTimer = null;
@@ -498,7 +543,7 @@
           "&qn=" + encodeURIComponent(this.qn) +
           (this.cdn ? "&cdn=" + encodeURIComponent(this.cdn) : "") +
           (this.watchRoomSession ? "&watch_room_session=" + encodeURIComponent(this.watchRoomSession) : "");
-        const j = await apiGet(url, this.abortCtl.signal);
+        const j = await liveRequest(url, this.abortCtl.signal);
         if (this.destroyed) return;
         if (!j || !j.ok || !j.stream_token) {
           const message = j?.error || "获取斗鱼直播流失败";
@@ -517,25 +562,18 @@
         });
         this._attachPlayer(withTok("/api/douyu/live/flv?k=" + encodeURIComponent(j.stream_token)));
       } catch (e) {
-        if (this.destroyed || (e && e.name === "AbortError")) return;
+        if (this.destroyed || this.abortCtl.signal.aborted) return;
         this._retry("获取斗鱼直播流失败");
       }
     }
 
     _retry(detail) {
-      if (this.destroyed || this.retryTimer) return;
+      if (this.destroyed || this.retryNow) return;
       // FLV 建连失败或中途断流时，让斗鱼为同一画质重新选择线路。
       this.cdn = "";
       this._detachPlayer();
-      if (this.retryCount >= 3) {
-        this.onError("斗鱼直播连接中断，请点击重试" + (detail ? " (" + detail + ")" : ""));
-        return;
-      }
-      this.onStatus("斗鱼直播流重连中…");
-      this.retryTimer = setTimeout(() => {
-        this.retryTimer = null;
-        this.start();
-      }, 1200 * ++this.retryCount);
+      this.onStatus("斗鱼直播流重连中…" + (detail && this.retryCount >= 3 ? " (" + detail + ")" : ""));
+      scheduleRetry(this, () => this.start(), ++this.retryCount);
     }
 
     _detachPlayer() {
@@ -596,6 +634,7 @@
         }
       }).catch((err) => {
         if (this.player === p && err && err.name === "NotAllowedError") {
+          this.autoBlocked = true;
           this.started = true;
           this.onStatus("点击画面开始播放");
         }
@@ -604,7 +643,7 @@
 
     destroy() {
       this.destroyed = true;
-      clearTimeout(this.retryTimer);
+      cancelRetry(this);
       try { this.abortCtl.abort(); } catch (e) {}
       this._detachPlayer();
       if (this.video) {
@@ -667,6 +706,7 @@
   let chatVisible = true;
   let watchRoomMode = false;
   let watchRoomSession = "";
+  let onLiveParamsCb = null;
   let onCloseCallback = null;
 
   function ensureOverlay() {
@@ -1160,6 +1200,7 @@
 
   function startStream(forceRefresh) {
     if (!currentRoom) return;
+    if (!currentRoom.infoReady) return loadLiveInfo(currentRoom);
     if (engine) {
       engine.destroy();
       engine = null;
@@ -1179,6 +1220,8 @@
     updateVolumeUi();
 
     const commonCallbacks = {
+      wantPlay: currentRoom.wantPlay,
+      fromWatchRoom: watchRoomMode,
       onMeta(meta) {
         if (meta.current_qn != null) currentQn = Number(meta.current_qn);
         else if (currentPlatform === "douyu") currentQn = null;
@@ -1193,6 +1236,7 @@
         if (typeof meta.current_cdn === "string") currentCdn = meta.current_cdn;
         renderQualityMenu();
         renderLineMenu();
+        reportLiveParams();
       },
       onStatus(text) {
         if (text === "点击画面开始播放") {
@@ -1254,6 +1298,7 @@
     });
     q("blive-tip").addEventListener("click", () => {
       if (video.paused && engine && engine.started) {
+        engine.autoBlocked = false;
         video.play().then(() => setTip("", false)).catch(() => {});
       }
     });
@@ -1264,6 +1309,7 @@
       showControls(true);
     });
     video.addEventListener("playing", () => {
+      if (engine) engine.autoBlocked = false;
       // 首次真正开始播放才记入本机历史，暂停恢复、换线和自动重连不重复写入。
       if (currentPlatform === "douyu" && engine && currentRoom && !currentRoom.historyRecorded) {
         currentRoom.historyRecorded = true;
@@ -1322,11 +1368,16 @@
       e.stopPropagation();
       const nextQn = Number(b.dataset.qn);
       closePopMenus();
+      if (watchRoomMode && window.WatchRoom?.active && !window.WatchRoom.canControl?.()) {
+        showToast("清晰度由房主决定");
+        return;
+      }
       if (Number.isFinite(nextQn) && nextQn !== currentQn) {
         currentQn = nextQn;
         localStorage.setItem(currentPlatform === "douyu" ? "mh_douyu_qn" : "mh_live_qn", String(currentQn));
         renderQualityMenu();
         showHud("切换画质: " + b.textContent);
+        reportLiveParams();
         startStream(true);
       }
     });
@@ -1344,12 +1395,17 @@
       if (!b) return;
       e.stopPropagation();
       closePopMenus();
+      if (watchRoomMode && window.WatchRoom?.active && !window.WatchRoom.canControl?.()) {
+        showToast("线路由房主决定");
+        return;
+      }
       if (currentPlatform === "douyu" && b.hasAttribute("data-cdn")) {
         const nextCdn = b.dataset.cdn || "";
         if (nextCdn !== currentCdn) {
           currentCdn = nextCdn;
           renderLineMenu();
           showHud("切换至 " + b.textContent);
+          reportLiveParams();
           startStream(true);
         }
         return;
@@ -1359,6 +1415,7 @@
         currentLine = nextLine;
         renderLineMenu();
         showHud("切换至线路 " + (currentLine + 1));
+        reportLiveParams();
         startStream(false);
       }
     });
@@ -1684,10 +1741,15 @@
     if (!currentRoom) return false;
     const video = q("blive-video");
     if (!video) return false;
-    const wantPlay = video.paused;
+    const wantPlay = currentRoom.retryNow || engine?.retryNow ? !currentRoom.wantPlay : video.paused;
     const localToggle = () => {
-      if (engine) engine.wantPlay = wantPlay;
+      currentRoom.wantPlay = wantPlay;
+      if (engine) {
+        engine.wantPlay = wantPlay;
+        engine.autoBlocked = false;
+      }
       if (wantPlay) {
+        if (currentRoom.retryNow || engine?.retryNow) return recoverConnection();
         catchUpLive(video);
         video.play().catch(() => {});
       } else {
@@ -1840,6 +1902,38 @@
     }
   }
 
+  // 一起看: 房主把当前清晰度/线路回传给房间, 成员端据此本地取流(不共享流地址)
+  function reportLiveParams() {
+    if (!watchRoomMode || !onLiveParamsCb) return;
+    try {
+      onLiveParamsCb({ qn: currentQn, cdn: currentCdn || "", line: currentLine || 0 });
+    } catch (e) {}
+  }
+
+  // 一起看: 成员端收到房主下发的参数后, 用同一套参数本地重新取流
+  function applyWatchParams(params) {
+    if (!watchRoomMode || !currentRoom || !params || !engine) return false;
+    let changed = false;
+    if (params.qn != null && params.qn !== "" && Number.isFinite(Number(params.qn))) {
+      const qn = Number(params.qn);
+      if (qn !== Number(currentQn)) { currentQn = qn; changed = true; }
+    }
+    if (typeof params.cdn === "string" && params.cdn !== (currentCdn || "")) {
+      currentCdn = params.cdn;
+      changed = true;
+    }
+    const line = Number(params.line);
+    if (Number.isFinite(line) && line !== (currentLine || 0)) {
+      currentLine = line;
+      changed = true;
+    }
+    if (!changed) return false;
+    renderQualityMenu();
+    renderLineMenu();
+    startStream(true);
+    return true;
+  }
+
   async function openRoom(roomOrId, opts) {
     opts = opts || {};
     const platform = (opts.platform || (typeof roomOrId === "object" && roomOrId && roomOrId.platform) || "bilibili");
@@ -1870,14 +1964,23 @@
       return;
     }
     // 同一房间已处于后台收起态时直接展开, 不重连断流
-    if (currentRoom && currentRoom.room_id === rid && currentPlatform === platform && engine && !engine.destroyed) {
+    if (currentRoom && currentRoom.room_id === rid && currentPlatform === platform && engine && !engine.destroyed &&
+        (!opts.watchRoomSession || opts.watchRoomSession === engine.watchRoomSession)) {
       watchRoomMode = !!opts.fromWatchRoom;
+      engine.fromWatchRoom = watchRoomMode;
       watchRoomSession = opts.watchRoomSession || watchRoomSession;
+      onLiveParamsCb = typeof opts.onLiveParams === "function" ? opts.onLiveParams : onLiveParamsCb;
+      if (typeof opts.onClose === "function") onCloseCallback = opts.onClose;
+      if (opts.qn != null || opts.cdn != null || opts.line != null) {
+        applyWatchParams({ qn: opts.qn, cdn: opts.cdn, line: opts.line });
+      }
       if (!opts.minimized) expand();
       return;
     }
     watchRoomMode = !!opts.fromWatchRoom;
     watchRoomSession = opts.watchRoomSession || "";
+    // 一起看: 房主的清晰度/线路由 onLiveParams 回传, 成员端只负责按这些参数本地取流
+    onLiveParamsCb = typeof opts.onLiveParams === "function" ? opts.onLiveParams : null;
     pauseMainAudio();
     onCloseCallback = opts && typeof opts.onClose === "function" ? opts.onClose : null;
     ensureOverlay();
@@ -1885,6 +1988,7 @@
     q("watch-room-open-live")?.classList.toggle("hidden", !inWatch);
     q("watch-room-open-live-fs")?.classList.toggle("hidden", !inWatch);
     closePopMenus();
+    cancelLiveInfo();
     if (engine) { engine.destroy(); engine = null; }
     stopDanmakuPoll(true);
 
@@ -1892,12 +1996,16 @@
     q("blive-qn-btn").title = "";
     q("blive-hud").classList.remove("show");
     const isDouyu = platform === "douyu";
-    currentQn = isDouyu
-      ? (Number(localStorage.getItem("mh_douyu_qn") || 0) || 0)
-      : (Number(localStorage.getItem("mh_live_qn") || 10000) || 10000);
+    const seedQn = (watchRoomMode && opts.qn != null && opts.qn !== "" && Number.isFinite(Number(opts.qn)))
+      ? Number(opts.qn) : null;
+    currentQn = seedQn != null
+      ? seedQn
+      : (isDouyu
+        ? (Number(localStorage.getItem("mh_douyu_qn") || 0) || 0)
+        : (Number(localStorage.getItem("mh_live_qn") || 10000) || 10000));
     mediaRev++;
-    currentLine = 0;
-    currentCdn = "";
+    currentLine = (watchRoomMode && Number.isFinite(Number(opts.line))) ? Number(opts.line) : 0;
+    currentCdn = (watchRoomMode && typeof opts.cdn === "string") ? opts.cdn : "";
     qualities = [];
     linesCount = 1;
     clearDanmakuQueue();
@@ -1916,6 +2024,8 @@
     const seed = (typeof roomOrId === "object" && roomOrId) ? roomOrId : { room_id: rid };
     currentRoom = {
       platform,
+      wantPlay: true,
+      infoAttempts: 0,
       room_id: rid,
       uid: Number(seed.uid) || 0,
       title: seed.title || ("直播间 " + rid),
@@ -1971,14 +2081,32 @@
       try { window.MHNative.setBackAvailable(true); } catch (e) {}
     }
 
-    // 拉取真实房间信息(支持短号转真实房号)
+    return loadLiveInfo(currentRoom, opts.fromFeed);
+  }
+
+  function cancelLiveInfo() {
+    if (!currentRoom) return;
+    cancelRetry(currentRoom);
+    currentRoom.infoAbort?.abort();
+  }
+
+  // 首次拉取房间信息就断网时，还没有直播引擎。单独重试，不重新展开页面或重复加入播放列表。
+  async function loadLiveInfo(room, fromFeed = room.fromFeed) {
+    cancelLiveInfo();
+    room.fromFeed = fromFeed;
+    const request = room.infoAbort = new AbortController();
+    const {room_id: rid, platform} = room;
+    const pref = apiPrefix(platform);
+    const bgEl = q("blive-bg");
+    setTip("正在获取直播间信息…", false);
     try {
       const infoUrl = pref + "/info?room_id=" + encodeURIComponent(rid) +
         (watchRoomSession ? "&watch_room_session=" + encodeURIComponent(watchRoomSession) : "");
-      const info = await apiGet(infoUrl);
-      if (!currentRoom || currentRoom.room_id !== rid || currentPlatform !== platform) return;
+      const info = await liveRequest(infoUrl, request.signal);
+      if (request.signal.aborted || currentRoom !== room) return;
       if (info && info.ok) {
         currentRoom = Object.assign(currentRoom, info, { platform });
+        room.infoReady = true;
         q("blive-title").textContent = currentRoom.title;
         q("blive-fs-title").textContent = currentRoom.title;
         const unameStr = currentRoom.uname || ("房间 " + currentRoom.room_id);
@@ -1998,18 +2126,24 @@
         pill.lastElementChild.textContent = isLive ? "直播中" : (currentRoom.live_status === 2 ? "轮播中" : "未开播");
         updateOnlineUi(currentRoom.online, currentRoom.watched_text);
         updateFollowBtn();
-        if (!opts.fromFeed && window.MusicHubPlayer?.updateLiveFeedItem) {
+        if (!fromFeed && window.MusicHubPlayer?.updateLiveFeedItem) {
           window.MusicHubPlayer.updateLiveFeedItem(roomToFeedSong(currentRoom));
         }
         syncPlayerBar();
         const v = q("blive-video");
         pushNativeMedia(v ? !v.paused : (currentRoom.live_status === 1));
       } else {
-        setTip((info && info.error) || "未找到该直播间", false);
-        return;
+        const reason = info?.error || "获取直播间信息失败";
+        if (info?.live_status === 0 || /房间号无效|房间不存在|直播间不存在/.test(reason)) {
+          setTip(reason, true);
+          return;
+        }
+        throw new Error(reason);
       }
     } catch (e) {
-      setTip("获取直播间信息失败", true);
+      if (currentRoom !== room || request.signal.aborted) return;
+      setTip("获取直播间信息失败，正在重连…", true);
+      scheduleRetry(room, () => loadLiveInfo(room), ++room.infoAttempts);
       return;
     }
 
@@ -2021,18 +2155,39 @@
     }
   }
 
+  function recoverConnection() {
+    if (!currentRoom?.wantPlay) return;
+    if (currentRoom.retryNow) return currentRoom.retryNow();
+    if (engine?.retryNow) return engine.retryNow();
+    if (engine?.started && (engine.video.error || engine.video.ended)) startStream(true);
+  }
+
+  window.addEventListener?.("online", recoverConnection);
+  document.addEventListener?.("visibilitychange", () => {
+    if (!document.hidden) recoverConnection();
+  });
+
   function setWatchPlaying(wantPlay) {
     if (!currentRoom || !overlayEl) return;
+    const resumed = wantPlay && !currentRoom.wantPlay;
+    currentRoom.wantPlay = !!wantPlay;
     if (engine) engine.wantPlay = wantPlay;
+    if (resumed) recoverConnection();
     const video = q("blive-video");
     if (!video) return;
     if (!wantPlay) {
       if (!video.paused) {
         try { video.pause(); } catch (e) {}
       }
-    } else if (video.paused && engine && engine.started) {
+    } else if (video.paused && engine?.started && !engine.autoBlocked && !video.error && !video.ended) {
       catchUpLive(video);
-      video.play().catch(() => {});
+      const active = engine;
+      video.play().catch((e) => {
+        if (engine === active && e.name === "NotAllowedError") {
+          active.autoBlocked = true;
+          active.onStatus("点击画面开始播放");
+        }
+      });
     }
     syncPlayerBar();
   }
@@ -2046,7 +2201,8 @@
       document.body.classList.remove("lo-open");
     }
     syncPlayerBar();
-    if (onCloseCallback) {
+    // 一起看房主收起播放器仍在分享直播。只有停止直播才通知房间清空播放状态。
+    if (!watchRoomMode && onCloseCallback) {
       try { onCloseCallback(); } catch (e) {}
     }
     return true;
@@ -2072,6 +2228,7 @@
   }
 
   function closeRoom(fromExternal) {
+    cancelLiveInfo();
     const wasActive = !!currentRoom;
     if (!overlayEl && !wasActive) return false;
     if (fullscreen) setFullscreen(false);
@@ -2087,6 +2244,7 @@
     lastArtworkUrl = "";
     watchRoomMode = false;
     watchRoomSession = "";
+    onLiveParamsCb = null;
     if (!fromExternal && window.MusicHubMedia?.clearLive) {
       try { window.MusicHubMedia.clearLive(); } catch (e) {}
     }
@@ -2102,7 +2260,8 @@
     const cb = onCloseCallback;
     onCloseCallback = null;
     if (cb) {
-      try { cb(); } catch (e) {}
+      // 把"是用户点了停止直播, 还是程序自己关的"告诉调用方: 一起看只同步前者
+      try { cb(!!fromExternal); } catch (e) {}
     }
     return wasActive;
   }
@@ -2343,7 +2502,9 @@
   }
 
   window.BiliLive = {
+    recoverConnection,
     openRoom,
+    applyWatchParams,
     minimizeRoom,
     expand,
     closeRoom,

@@ -23,8 +23,11 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import netease, qq, migu, bilibili, douyin, douyu, asr, common, discovery, watch, watch_relay, media_cache, secure_store
+from . import netease, qq, migu, bilibili, douyin, douyu, asr, common, discovery, watch, watch_relay, media_cache, secure_store, updater
 from .common import UA
+
+# 一起看中继/持久房客户端连接统一接入应用内代理设置
+watch_relay.CONNECTION_FACTORY = common.open_http_connection
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB_DIR = os.path.join(BASE_DIR, "web")
@@ -118,8 +121,22 @@ _PEER_DIRECT_LOCK = threading.Lock()
 _PEER_DIRECT_CACHE = {}   # cache_key -> (ts, {"urls": [...], "headers": {...}, "failed": bool, "fails": int})
 _PEER_DIRECT_TTL = 240
 _PEER_DIRECT_FAIL_TTL = 45
+_WATCH_RETRIES = {}
 _SLOW_CDN_LOCK = threading.Lock()
 _SLOW_CDN = {}              # hostname -> expire_monotonic
+
+
+def _new_watch_retry(stamp, key):
+    """同一次播放器重载可能触发多次 Range 请求，只刷新一次播放地址。"""
+    if not stamp or len(stamp) > 16 or not stamp.isdigit():
+        return False
+    with _PEER_DIRECT_LOCK:
+        if (key, stamp) in _WATCH_RETRIES:
+            return False
+        if len(_WATCH_RETRIES) >= 128:
+            _WATCH_RETRIES.pop(next(iter(_WATCH_RETRIES)))
+        _WATCH_RETRIES[key, stamp] = None
+        return True
 
 
 def reclaim_backend_caches(aggressive=False):
@@ -543,6 +560,238 @@ def _collect_shareable_cookies():
     return out
 
 
+def _probe_cookie(platform, ck):
+    """探测 Cookie 的有效性 / 会员 / 账号标识.
+
+    返回 (valid, vip, uid); valid=None 表示无法判断(网络异常等).
+    uid 只用于判断"是不是同一个账号", 便于同账号刷新登录态。
+    """
+    if not isinstance(ck, dict) or not ck:
+        return False, False, ""
+    try:
+        if platform == "bilibili":
+            with bilibili.use_cookie(ck):
+                st = bilibili.status()
+            if st.get("logged_in"):
+                return True, bool(st.get("vip")), str(st.get("mid") or "")
+            # 有登录字段但接口报错(风控/网络)时不算失效, 避免把有效 Cookie 拦在上传之外
+            if ck.get("SESSDATA"):
+                return None, False, str(st.get("mid") or "")
+            return False, False, ""
+        if platform == "netease":
+            j = netease._get("https://music.163.com/api/nuser/account/get",
+                             cookie=ck, timeout=5, attempts=1)
+            acc = j.get("account") or {}
+            prof = j.get("profile") or {}
+            uid = str(acc.get("id") or "")
+            if not uid:
+                return False, False, ""
+            try:
+                return True, int(prof.get("vipType") or acc.get("vipType") or 0) > 0, uid
+            except (TypeError, ValueError):
+                return True, False, uid
+        if platform == "qq":
+            with qq.use_cookie(ck):
+                uin = str(qq._uin() or "").lstrip("0")
+                if not uin or not qq._cookie_str():
+                    return False, False, ""
+                out = qq.list_my_playlists()
+                if "error" in out:
+                    # 歌单接口失败多为风控/网络, 有取流密钥就当作可用
+                    return None, False, uin
+                return True, _qq_vip_by_song(), uin
+        if platform == "douyu":
+            uid = str(ck.get("acf_uid") or "")
+            has_auth = bool(ck.get("acf_auth") or ck.get("acf_ltkid") or ck.get("acf_stk"))
+            if not uid or not has_auth:
+                return False, False, uid
+            with douyu.use_cookie(ck):
+                st = douyu.status()
+            if st.get("logged_in"):
+                return True, False, str(st.get("uid") or uid)
+            # 状态接口报错(限流/网络)不等于 Cookie 失效: 保留上传, 否则会"同步漏掉斗鱼"
+            return None, False, uid
+        if platform == "douyin":
+            if not (ck.get("sessionid") or ck.get("sessionid_ss") or ck.get("uid_tt")):
+                return False, False, ""
+            with douyin.use_cookie(ck):
+                st = douyin.status()
+            return bool(st.get("logged_in")), False, str(st.get("uin") or "")
+    except Exception:
+        return None, False, ""
+    return None, False, ""
+
+
+# 探测用的会员曲目: 均为 2003-2008 年的老专辑, 当年不存在"数字专辑"售卖,
+# 不会因为账号买过数字专辑而被误判成会员; 正常会员账号才能取到 320k。
+_QQ_VIP_PROBE_MIDS = ("0027oMO61wWi55",  # 发如雪 · 十一月的萧邦(2005)
+                      "0039MnYb0qxYhV",  # 晴天 · 叶惠美(2003)
+                      "004Z8Ihr0JIu5s",  # 七里香 · 七里香(2004)
+                      "00128N3r2SYKMF")  # 兰亭序 · 魔杰座(2008)
+
+
+def _qq_vip_by_song():
+    """QQ 音乐会员判定: 用固定会员曲目的 320k 播放地址做"当前账号 vs 真匿名"对比.
+
+    只请求 vkey(不下载音频、不出声): 匿名也能取到说明这首当前限免, 换下一首;
+    只有"登录能取到、匿名取不到"才认定当前 Cookie 有会员权益。
+    """
+    for song_mid in _QQ_VIP_PROBE_MIDS:
+        try:
+            logged = qq.hq_purl(song_mid)
+            with qq.use_cookie({}):
+                anonymous = qq.hq_purl(song_mid)
+        except Exception:
+            continue
+        if anonymous:
+            continue
+        if logged:
+            return True
+    return False
+
+
+# 会员优先型音源: 只有"当前为 VIP 且原 Cookie 不是 VIP"时才替换
+_VIP_COOKIE_PLATFORMS = ("netease", "qq", "migu", "bilibili")
+# 基线超过这个时长就允许刷新一次, 避免房间里那份 Cookie 早已失效却因为"记录显示有效"永远不更新
+_COOKIE_META_MAX_AGE = 3 * 86400
+_WATCH_COOKIE_META_FILE = os.path.join(DATA_DIR, "watch_cookie_meta.json")
+BUNDLED_RELAYS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "relays.json")
+DATA_RELAYS_FILE = os.path.join(DATA_DIR, "relays.json")
+
+
+def _watch_cookie_meta_load():
+    data = secure_store.load_json(_WATCH_COOKIE_META_FILE)
+    return data if isinstance(data, dict) else {}
+
+
+def _watch_cookie_meta_save(room_id, meta):
+    all_meta = _watch_cookie_meta_load()
+    all_meta[str(room_id or "")] = meta
+    if len(all_meta) > 32:
+        for key in list(all_meta.keys())[:-32]:
+            all_meta.pop(key, None)
+    try:
+        secure_store.save_json(_WATCH_COOKIE_META_FILE, all_meta)
+    except Exception:
+        pass
+
+
+def _select_room_cookies(new_cookies, prev_meta, room_id=""):
+    """挑选要写进房间的 Cookie, 并返回最新元数据.
+
+    规则:
+    - 新 Cookie 自身失效 -> 不上传;
+    - 房间原本没有该平台 / 原 Cookie 已失效 -> 无条件覆盖;
+    - 同一账号(uid 相同)重新登录 -> 允许刷新登录态;
+    - 网易云/QQ/咪咕/哔哩哔哩: 仅当"当前 VIP 且原本不是 VIP"才覆盖;
+    - 基线超过 3 天 -> 允许刷新一次(房间那份可能已过期);
+    - 斗鱼/抖音: 除上面几条外不主动替换, 保留房间原账号身份.
+    """
+    out, meta = {}, {}
+    items = list((new_cookies or {}).items())
+    probes = {}
+    if items:
+        workers = min(4, len(items))
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(lambda kv: _probe_cookie(kv[0], kv[1]), items))
+            probes = {items[i][0]: results[i] for i in range(len(items))}
+        except Exception:
+            probes = {}
+    now = time.time()
+    for plat, ck in items:
+        prev = (prev_meta or {}).get(plat) or {}
+        valid, vip, uid = probes.get(plat, (None, False, ""))
+        if valid is False:
+            continue
+        prev_valid = bool(prev.get("valid"))
+        prev_vip = bool(prev.get("vip"))
+        prev_uid = str(prev.get("uid") or "")
+        try:
+            prev_ts = float(prev.get("ts") or 0)
+        except (TypeError, ValueError):
+            prev_ts = 0.0
+        keep = False
+        if not prev:
+            keep = True
+        elif not prev_valid:
+            keep = True  # 原 Cookie 已验证失效, 无条件覆盖
+        elif uid and prev_uid and uid == prev_uid:
+            keep = True  # 同一账号重新登录: 允许刷新登录态(斗鱼/抖音也适用)
+        elif plat in _VIP_COOKIE_PLATFORMS and vip and not prev_vip:
+            keep = True  # 仅 VIP 升级时才覆盖
+        elif now - prev_ts > _COOKIE_META_MAX_AGE:
+            keep = True  # 基线过旧, 房间里那份可能早已失效, 允许刷新
+        if keep:
+            # 探测失败(valid=None)不能记成"已失效", 否则下次会允许换掉房间原账号
+            stored_valid = bool(prev.get("valid", True)) if valid is None else bool(valid)
+            out[plat] = ck
+            meta[plat] = {"valid": stored_valid, "vip": bool(vip), "uid": uid, "ts": int(now)}
+        else:
+            meta[plat] = dict(prev)
+    return out, meta
+
+
+def _watch_attach_host_cookies(out):
+    """局域网/即时服务器房间: 把房主 Cookie 用信道加密信封塞进入房响应.
+
+    这类房间中继不落盘, 成员只在入房时拿一次, 之后本机取流(含直播)都用房主账号,
+    弹幕接口不读取该信封, 仍走各成员自己的账号。
+    """
+    sid = str((out or {}).get("sessionId") or "")
+    if not sid or out.get("persistent"):
+        return out
+    try:
+        cookies = _collect_shareable_cookies()
+        if not cookies:
+            return out
+        nonce = secrets.token_urlsafe(12)
+        out["cookieNonce"] = nonce
+        out["cookieEnvelope"] = watch_relay.seal_wire("host|%s|%s" % (sid, nonce), cookies)
+    except Exception:
+        pass
+    return out
+
+
+def _watch_log(msg):
+    """一起看账号/取流诊断日志, 写到 data/musichub.log, 便于定位"没用到房主账号"的问题."""
+    try:
+        with open(os.path.join(DATA_DIR, "musichub.log"), "a", encoding="utf-8") as f:
+            f.write("[watch] %s\n" % msg)
+    except Exception:
+        pass
+
+
+def _watch_cache_host_cookies(payload):
+    """成员端: 解开入房响应里的 Cookie 信封并缓存(仅内存), 供本机取流使用."""
+    if not isinstance(payload, dict):
+        return False
+    envelope = str(payload.pop("cookieEnvelope", "") or "")
+    nonce = str(payload.pop("cookieNonce", "") or "")
+    session = str(payload.get("sessionId") or "")
+    if not session:
+        return False
+    if not envelope or not nonce:
+        # 房主未登录或该房间不共享账号: 清掉旧缓存, 避免继续用失效 Cookie
+        with _watch_kook_lock:
+            _watch_kook_cookies.pop(session, None)
+        _watch_log("入房响应没有账号信封 session=%s" % session)
+        return False
+    try:
+        cookies = watch_relay.open_wire("host|%s|%s" % (session, nonce), envelope)
+    except Exception as e:
+        _watch_log("账号信封解开失败 session=%s err=%s" % (session, e))
+        return False
+    with _watch_kook_lock:
+        _watch_kook_cookies[session] = {
+            "code": "",
+            "roomId": str(payload.get("roomId") or ""),
+            "cookies": cookies,
+        }
+    _watch_log("已缓存房主账号 session=%s platforms=%s" % (session, ",".join(sorted(cookies)) or "-"))
+    return True
+
+
 @contextlib.contextmanager
 def _use_kook_cookies(sid):
     """为 KOOK 持久房间的媒体/元数据请求临时注入内存解密的房间 Cookie(仅覆盖房间有提供的平台)."""
@@ -571,8 +820,130 @@ def _kook_clear_session(sid):
         _watch_kook_cookies.pop(str(sid), None)
 
 
-def _relay_json_request(method, path, body=None, timeout=10):
-    parsed, connect = watch_relay.endpoint(watch_relay.DEFAULT_RELAY)
+_relays_lock = threading.Lock()
+_relays_state = {
+    "loaded": False,
+    "version": 0,
+    "nodes": [],
+    "probes": {},       # node_id -> {"ok": bool, "latencyMs": int|None, "at": float}
+}
+
+
+def _reload_relays():
+    ver, nodes = watch_relay.load_local_relays(BUNDLED_RELAYS_FILE, DATA_RELAYS_FILE)
+    with _relays_lock:
+        _relays_state["loaded"] = True
+        _relays_state["version"] = ver
+        _relays_state["nodes"] = list(nodes)
+    return ver, nodes
+
+
+def _get_relay_pool():
+    with _relays_lock:
+        if _relays_state["loaded"]:
+            return _relays_state["version"], list(_relays_state["nodes"])
+    return _reload_relays()
+
+
+def _find_relay_node(node_id):
+    _, nodes = _get_relay_pool()
+    nid = str(node_id or "").strip() or "default"
+    for n in nodes:
+        if n["id"] == nid:
+            return n
+    if nid == "default":
+        for n in nodes:
+            if n.get("enabled", True):
+                return n
+        if nodes:
+            return nodes[0]
+    return None
+
+
+def _is_allowed_relay_origin(scheme, netloc):
+    _, nodes = _get_relay_pool()
+    for n in nodes:
+        p = urllib.parse.urlsplit(n["url"])
+        if p.scheme == scheme and p.netloc == netloc:
+            return n
+    return None
+
+
+def _latency_status_level(ok, ms):
+    if ok is None:
+        return "unknown"
+    if not ok:
+        return "offline"
+    if ms is None or ms < 150:
+        return "good"
+    if ms < 400:
+        return "warn"
+    return "slow"
+
+
+def _get_relays_status(probe=False):
+    ver, nodes = _get_relay_pool()
+    if probe:
+        probed = watch_relay.probe_relays(nodes, timeout=2.0)
+        now = time.monotonic()
+        with _relays_lock:
+            for item in probed:
+                _relays_state["probes"][item["id"]] = {
+                    "ok": bool(item.get("ok")),
+                    "latencyMs": item.get("latencyMs"),
+                    "at": now,
+                }
+    with _relays_lock:
+        probes = dict(_relays_state["probes"])
+    out_nodes = []
+    for n in nodes:
+        if not n.get("enabled", True):
+            continue
+        p = probes.get(n["id"])
+        ok = p["ok"] if p is not None else None
+        ms = p["latencyMs"] if p is not None else None
+        # 严格剥离 url/IP, 前端仅展示友好名称、区域、状态颜色与延迟
+        out_nodes.append({
+            "id": n["id"],
+            "name": n["name"],
+            "region": n.get("region") or "",
+            "ok": ok,
+            "latencyMs": ms,
+            "status": _latency_status_level(ok, ms),
+        })
+    return {"ok": True, "version": ver, "nodes": out_nodes}
+
+
+def _select_register_relay():
+    """仅在注册/创建房间时测速并选择延迟最低的允许中继节点."""
+    _, nodes = _get_relay_pool()
+    enabled = [n for n in nodes if n.get("enabled", True)]
+    if not enabled:
+        raise ValueError("没有可用的中继服务器节点")
+    if len(enabled) == 1:
+        return enabled[0], None
+    probed = watch_relay.probe_relays(enabled, timeout=2.0)
+    now = time.monotonic()
+    with _relays_lock:
+        for item in probed:
+            _relays_state["probes"][item["id"]] = {
+                "ok": bool(item.get("ok")),
+                "latencyMs": item.get("latencyMs"),
+                "at": now,
+            }
+    healthy = [n for n in probed if n.get("ok") and isinstance(n.get("latencyMs"), int)]
+    if healthy:
+        healthy.sort(key=lambda x: x["latencyMs"])
+        return healthy[0], healthy[0]["latencyMs"]
+    return enabled[0], None
+
+
+def _relay_json_request(method, path, body=None, timeout=10, relay_url=None):
+    target_url = relay_url
+    if not target_url:
+        node = _find_relay_node("default")
+        target_url = node["url"] if node else watch_relay.DEFAULT_RELAY
+    parsed, connect = watch_relay.endpoint(target_url)
     conn = connect()
     conn.timeout = timeout
     try:
@@ -593,7 +964,7 @@ def _relay_json_request(method, path, body=None, timeout=10):
         conn.close()
 
 
-def _kook_fetch_and_cache_cookies(code, sid, media_key, room_id=""):
+def _kook_fetch_and_cache_cookies(code, sid, media_key, room_id="", relay_url=None):
     """从服务器拉取信道加密的房间 Cookie 并仅解密保存在本地内存 RAM."""
     if not code or not sid or not media_key:
         return False
@@ -604,6 +975,7 @@ def _kook_fetch_and_cache_cookies(code, sid, media_key, room_id=""):
             "/w/%s/api/watch/cookie-grant" % code,
             {"session": sid, "mediaKey": media_key, "nonce": nonce},
             timeout=8,
+            relay_url=relay_url,
         )
     except Exception:
         return False
@@ -623,6 +995,8 @@ def _kook_fetch_and_cache_cookies(code, sid, media_key, room_id=""):
             "roomId": str(room_id or ""),
             "cookies": cookies if isinstance(cookies, dict) else {},
         }
+    _watch_log("持久房间账号缓存 sid=%s platforms=%s"
+               % (sid, ",".join(sorted(cookies)) if isinstance(cookies, dict) else "-"))
     return bool(cookies)
 
 
@@ -638,11 +1012,20 @@ def _kook_confirmed_cookies(response, uploaded):
     return saved
 
 
-def _kook_sync_cookies_to_room(code, sid, room_id):
-    """将当前客户端已登录的平台 Cookie 信道加密后上传至 KOOK 持久房间."""
+def _kook_sync_cookies_to_room(code, sid, room_id, relay_url=None):
+    """将当前客户端已登录的平台 Cookie 信道加密后上传至 KOOK 持久房间.
+
+    上传前按"仅 VIP 升级 / 原 Cookie 失效才替换"筛选, 避免把房间里的会员账号
+    覆盖成普通账号, 也避免斗鱼/抖音这类身份型 Cookie 被随意换掉。
+    """
     cookies = _collect_shareable_cookies()
     if not cookies:
         return 400, {"ok": False, "error": "本机尚未登录任何平台账号（如哔哩哔哩/网易云等），无法同步 Cookie"}
+    prev_meta = _watch_cookie_meta_load().get(str(room_id or "")) or {}
+    cookies, meta = _select_room_cookies(cookies, prev_meta, room_id)
+    if not cookies:
+        return 200, {"ok": False, "skipped": True,
+                     "error": "本机登录信息没有需要更新的项（仅 VIP 升级或原账号失效时才替换）"}
     nonce = secrets.token_urlsafe(16)
     try:
         envelope = watch_relay.seal_wire("upload|%s|%s" % (room_id, nonce), cookies)
@@ -651,6 +1034,7 @@ def _kook_sync_cookies_to_room(code, sid, room_id):
             "/w/%s/api/watch/cookie" % code,
             {"session": sid, "cookieEnvelope": envelope, "cookieNonce": nonce},
             timeout=10,
+            relay_url=relay_url,
         )
     except (OSError, http.client.HTTPException, ValueError) as e:
         return 502, {"ok": False, "error": "上传 Cookie 失败: %s" % e}
@@ -662,6 +1046,7 @@ def _kook_sync_cookies_to_room(code, sid, room_id):
                 "roomId": str(room_id or ""),
                 "cookies": cookies,
             }
+        _watch_cookie_meta_save(room_id, meta)
     return status, data
 
 
@@ -677,7 +1062,9 @@ def _watch_start_relay(sid):
     httpd.watch_bound_ips = ("127.0.0.1",)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
-        agent = watch_relay.RelayAgent(watch_relay.DEFAULT_RELAY, httpd.server_address[1], info["roomId"], info["name"])
+        node, latency_ms = _select_register_relay()
+        agent = watch_relay.RelayAgent(
+            node["url"], httpd.server_address[1], info["roomId"], info["name"], node_id=node["id"])
     except (OSError, http.client.HTTPException, ValueError) as error:
         httpd.shutdown()
         httpd.server_close()
@@ -686,7 +1073,13 @@ def _watch_start_relay(sid):
         with _watch_relay_lock:
             if sid == WATCH.host_id:
                 _watch_relays[sid] = (httpd, agent)
-                return {"ok": True, "relayUrl": agent.opaque_url}
+                return {
+                    "ok": True,
+                    "relayUrl": agent.opaque_url,
+                    "nodeId": node["id"],
+                    "nodeName": node["name"],
+                    "latencyMs": latency_ms,
+                }
     httpd.shutdown()
     httpd.server_close()
     threading.Thread(target=agent.close, daemon=True).start()
@@ -707,10 +1100,8 @@ def _watch_lan_beacon():
         time.sleep(discovery.BEACON_EVERY)
 
 
-def _watch_directory(source):
-    if source == "lan":
-        return {"ok": True, "rooms": [dict(room, source="lan") for room in discovery.watch_rooms()]}
-    parsed, connect = watch_relay.endpoint(watch_relay.DEFAULT_RELAY)
+def _fetch_node_directory(node):
+    parsed, connect = watch_relay.endpoint(node["url"])
     connection = connect()
     connection.timeout = 3
     try:
@@ -728,7 +1119,9 @@ def _watch_directory(source):
             item = {
                 "roomId": room["roomId"],
                 "name": room.get("name") or ("持久房间" if room.get("persistent") else "房主"),
-                "base": "relay://" + room["code"],
+                "base": "relay://%s/%s" % (node["id"], room["code"]),
+                "nodeId": node["id"],
+                "nodeName": node["name"],
                 "source": "server",
                 "persistent": bool(room.get("persistent")),
                 "roomType": room.get("roomType") or ("kook" if room.get("persistent") else "instant"),
@@ -743,11 +1136,43 @@ def _watch_directory(source):
                 item["hasCookie"] = bool(room.get("hasCookie"))
                 item["savedAccess"] = _kook_has_saved_access(room["roomId"])
             out_rooms.append(item)
-        return {"ok": True, "rooms": out_rooms}
+        return True, out_rooms
     except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError):
-        return {"ok": False, "error": "房间服务器未连接"}
+        return False, []
     finally:
         connection.close()
+
+
+def _watch_directory(source):
+    if source == "lan":
+        return {"ok": True, "rooms": [dict(room, source="lan") for room in discovery.watch_rooms()]}
+    _, nodes = _get_relay_pool()
+    enabled = [n for n in nodes if n.get("enabled", True)]
+    if not enabled:
+        return {"ok": False, "error": "房间服务器未配置"}
+    if len(enabled) == 1:
+        ok, rooms = _fetch_node_directory(enabled[0])
+        return {"ok": True, "rooms": rooms} if ok else {"ok": False, "error": "房间服务器未连接"}
+    any_ok = False
+    merged = []
+    seen = set()
+    with ThreadPoolExecutor(max_workers=min(8, len(enabled))) as pool:
+        futs = [pool.submit(_fetch_node_directory, n) for n in enabled]
+        for fut in futs:
+            try:
+                ok, rooms = fut.result(timeout=4.0)
+            except Exception:
+                ok, rooms = False, []
+            if ok:
+                any_ok = True
+                for item in rooms:
+                    key = (item["nodeId"], item["base"])
+                    if key not in seen:
+                        seen.add(key)
+                        merged.append(item)
+    if not any_ok:
+        return {"ok": False, "error": "房间服务器未连接"}
+    return {"ok": True, "rooms": merged}
 
 
 def _watch_public_id(sid, create=False):
@@ -1154,6 +1579,29 @@ def _validate_proxy(v):
     if v.get("mode") == "custom" and not (v.get("http") or "").strip():
         return "proxy:proxy_missing"
     return None
+
+
+def _normalize_proxy_out(v):
+    if not isinstance(v, dict):
+        return {"mode": "system", "http": "", "https": ""}
+    mode = v.get("mode") if v.get("mode") in ("system", "none", "custom") else "system"
+    return {
+        "mode": mode,
+        "http": str(v.get("http") or "").strip(),
+        "https": str(v.get("https") or "").strip(),
+    }
+
+
+def _proxy_error_text(err):
+    mapping = {
+        "proxy:proxy_missing": "自定义代理须填写 HTTP 代理地址",
+        "proxy:http_url": "HTTP 代理地址格式无效（例：http://127.0.0.1:7890）",
+        "proxy:https_url": "HTTPS 代理地址格式无效（例：http://127.0.0.1:7890）",
+        "proxy:http_length": "HTTP 代理地址过长",
+        "proxy:https_length": "HTTPS 代理地址过长",
+        "proxy:proxy_mode": "代理模式无效",
+    }
+    return mapping.get(err, "代理配置无效: " + str(err))
 
 
 def _validate_font(v):
@@ -3194,7 +3642,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"sources": list(SRC.keys())})
         if path == "/api/version":
             from .version import VERSION
-            return self._send(200, {"version": VERSION})
+            return self._send(200, {"version": VERSION, "platform": "android" if MOBILE_UI else "desktop"})
+        if path == "/api/watch/relays/status":
+            return self._send(200, _get_relays_status(probe=(g("probe") == "1")))
+        if path == "/api/update/check":
+            from .version import VERSION
+            plat = "android" if MOBILE_UI else "desktop"
+            return self._send(200, updater.check_update(VERSION, platform_name=plat, force=(g("force") == "1")))
+        if path == "/api/update/progress":
+            return self._send(200, updater.get_download_progress())
         if path == "/api/room/discovery":
             try:
                 since = int(g("since", "0") or 0)
@@ -3242,6 +3698,10 @@ class Handler(BaseHTTPRequestHandler):
                 "appearance": st.get("appearance", "classic"),
                 "biliAnonymous": bool(st.get("biliAnonymous", False)),
                 "biliFeedCols": cols,
+                "proxy": _normalize_proxy_out(st.get("proxy")),
+                "skin": st.get("skin") if isinstance(st.get("skin"), dict) else {
+                    "enabled": False, "type": "", "url": "", "data": "", "fit": "cover", "name": "", "size": 0
+                },
             })
         if path == "/api/locallists":
             with _pl_lock:
@@ -3567,6 +4027,8 @@ class Handler(BaseHTTPRequestHandler):
                         rec = _watch_kook_cookies.get(ksid)
                         if rec:
                             kook_ck = (rec.get("cookies") or {}).get("douyu")
+                if ksid:
+                    _watch_log("斗鱼取流 session=%s 房间账号=%s" % (ksid, "有" if kook_ck else "无"))
                 if kook_ck:
                     with douyu.use_cookie(kook_ck):
                         res = douyu.live_stream_info(
@@ -3655,29 +4117,60 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True})
             except OSError:
                 return self._send(500, {"error": "无法保存房间连接"})
+        if path == "/api/update/relays":
+            cur_ver, _ = _get_relay_pool()
+            out = updater.update_relays_from_github(
+                DATA_RELAYS_FILE, current_relays_version=cur_ver, force=bool(body.get("force")))
+            if out.get("ok"):
+                _reload_relays()
+                out["relays"] = _get_relays_status(probe=True)
+            return self._send(200 if out.get("ok") else 502, out)
+        if path == "/api/update/download":
+            out = updater.start_download(
+                body.get("assetUrl"), body.get("assetName"),
+                body.get("version"), body.get("sha256"), DATA_DIR)
+            return self._send(200 if out.get("ok") else 400, out)
+        if path == "/api/update/install":
+            fp = str(body.get("filePath") or "")
+            if MOBILE_UI:
+                updates_dir = os.path.abspath(os.path.join(DATA_DIR, "updates"))
+                ap = os.path.abspath(fp)
+                if not ap.startswith(updates_dir + os.sep) or not os.path.isfile(ap):
+                    return self._send(400, {"ok": False, "error": "安装包不存在，请重新下载"})
+                return self._send(200, {"ok": True, "nativeInstall": True, "filePath": ap})
+            out = updater.install_desktop_update(fp, DATA_DIR)
+            if out.get("ok") and out.get("shouldExit"):
+                threading.Timer(1.2, os._exit, args=(0,)).start()
+            return self._send(200 if out.get("ok") else 400, out)
         if path == "/api/watch/kook/cookie-sync":
             raw_base = str(body.get("base") or "").strip()
-            m_code = re.fullmatch(r"relay://([A-Za-z0-9_-]{32})", raw_base)
+            parsed_opaque = watch_relay.parse_opaque_relay(raw_base)
             ksid = str(body.get("session") or "").strip()
             room_id = str(body.get("roomId") or "").strip()
-            if not m_code or not ksid or not room_id:
+            if not parsed_opaque or not ksid or not room_id:
                 return self._send(400, {"ok": False, "error": "持久房间参数无效"})
-            status, out = _kook_sync_cookies_to_room(m_code.group(1), ksid, room_id)
+            node = _find_relay_node(parsed_opaque[0])
+            if not node:
+                return self._send(400, {"ok": False, "error": "房间所属节点不在允许列表中"})
+            status, out = _kook_sync_cookies_to_room(parsed_opaque[1], ksid, room_id, relay_url=node["url"])
             return self._send(status, out)
         if path == "/api/watch/kook/cookie-refresh":
             raw_base = str(body.get("base") or "").strip()
-            m_code = re.fullmatch(r"relay://([A-Za-z0-9_-]{32})", raw_base)
+            parsed_opaque = watch_relay.parse_opaque_relay(raw_base)
             ksid = str(body.get("session") or "").strip()
             mkey = str(body.get("mediaKey") or "").strip()
             room_id = str(body.get("roomId") or "").strip()
-            if not m_code or not ksid or not mkey:
+            if not parsed_opaque or not ksid or not mkey:
                 return self._send(400, {"ok": False, "error": "持久房间参数无效"})
-            ok = _kook_fetch_and_cache_cookies(m_code.group(1), ksid, mkey, room_id)
+            node = _find_relay_node(parsed_opaque[0])
+            if not node:
+                return self._send(400, {"ok": False, "error": "房间所属节点不在允许列表中"})
+            ok = _kook_fetch_and_cache_cookies(parsed_opaque[1], ksid, mkey, room_id, relay_url=node["url"])
             return self._send(200, {"ok": True, "hasCookie": bool(ok)})
         if path == "/api/watch/create":
             scope = body.get("scope")
             if scope == "kook":
-                # KOOK 持久房间: 直接在服务器创建并持久化, 可选加密上传本机已登录平台 Cookie
+                # KOOK 持久房间: 仅在注册时选择延迟最低的允许节点创建并持久化
                 payload = {
                     "nickname": body.get("nickname") or "",
                     "roomName": body.get("roomName") or body.get("nickname") or "",
@@ -3686,6 +4179,7 @@ class Handler(BaseHTTPRequestHandler):
                     "memberLimit": body.get("memberLimit", 0),
                 }
                 cookies = _collect_shareable_cookies()
+                cookies, cookie_meta = _select_room_cookies(cookies, {})
                 if cookies:
                     nonce = secrets.token_urlsafe(16)
                     try:
@@ -3694,7 +4188,9 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError:
                         cookies = {}
                 try:
-                    status, out = _relay_json_request("POST", "/api/watch/kook/create", payload, timeout=10)
+                    node, latency_ms = _select_register_relay()
+                    status, out = _relay_json_request(
+                        "POST", "/api/watch/kook/create", payload, timeout=10, relay_url=node["url"])
                 except (ConnectionResetError, http.client.RemoteDisconnected) as e:
                     return self._send(502, {
                         "ok": False,
@@ -3722,7 +4218,11 @@ class Handler(BaseHTTPRequestHandler):
                             "roomId": str(out.get("roomId") or ""),
                             "cookies": cookies,
                         }
-                    out["relayUrl"] = "relay://" + code
+                    out["relayUrl"] = "relay://%s/%s" % (node["id"], code)
+                    out["nodeId"] = node["id"]
+                    out["nodeName"] = node["name"]
+                    out["latencyMs"] = latency_ms
+                    _watch_cookie_meta_save(out.get("roomId"), cookie_meta)
                 return self._send(200, out)
             native_ips = body.get("lanIps") if MOBILE_UI else None
             server_room = scope == "server"
@@ -3846,7 +4346,22 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(cols, bool) or not isinstance(cols, int) or cols not in (1, 2, 3, 4, 5):
                     return self._send(400, {"error": "视频卡片列数须为 1–5"})
                 patch["biliFeedCols"] = cols
+            if "proxy" in body:
+                err = _validate_proxy(body["proxy"])
+                if err:
+                    return self._send(400, {"error": _proxy_error_text(err)})
+                patch["proxy"] = _normalize_proxy_out(body["proxy"])
+            if "skin" in body:
+                err = _validate_skin(body["skin"])
+                if err:
+                    return self._send(400, {"error": "皮肤配置无效: " + err})
+                patch["skin"] = body["skin"]
             _save_settings(patch, merge=True)
+            if "proxy" in patch:
+                try:
+                    common.configure_proxy(patch["proxy"])
+                except Exception as e:
+                    return self._send(400, {"error": "代理配置失败: %s" % e})
             st = _load_settings()
             saved_cols = st.get("biliFeedCols")
             if not isinstance(saved_cols, int) or isinstance(saved_cols, bool) or saved_cols not in (1, 2, 3, 4, 5):
@@ -3856,6 +4371,10 @@ class Handler(BaseHTTPRequestHandler):
                 "appearance": st.get("appearance", appearance),
                 "biliAnonymous": bool(st.get("biliAnonymous", False)),
                 "biliFeedCols": saved_cols,
+                "proxy": _normalize_proxy_out(st.get("proxy")),
+                "skin": st.get("skin") if isinstance(st.get("skin"), dict) else {
+                    "enabled": False, "type": "", "url": "", "data": "", "fit": "cover", "name": "", "size": 0
+                },
             })
         if path == "/api/netease/manual":
             return self._send(200, netease.manual_cookie(body.get("cookie", "")))
@@ -4035,11 +4554,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, {"error": "不支持的一起看请求"})
         try:
             raw_host = (qs.get("host") or [""])[0].strip()
-            opaque = re.fullmatch(r"relay://([A-Za-z0-9_-]{32})", raw_host)
-            if opaque:
-                # 不透明中继地址由后端内部映射为真实中继, 前端与网络面板不暴露服务器 IP
-                configured = urllib.parse.urlsplit(watch_relay.DEFAULT_RELAY)
-                target = urllib.parse.urlsplit("%s://%s/w/%s" % (configured.scheme, configured.netloc, opaque.group(1)))
+            parsed_opaque = watch_relay.parse_opaque_relay(raw_host)
+            if parsed_opaque:
+                # 不透明中继地址由后端内部按加密白名单映射为真实中继, 前端与网络面板不暴露服务器 IP
+                node = _find_relay_node(parsed_opaque[0])
+                if not node:
+                    raise ValueError
+                configured = urllib.parse.urlsplit(node["url"])
+                target = urllib.parse.urlsplit("%s://%s/w/%s" % (configured.scheme, configured.netloc, parsed_opaque[1]))
                 relayed = True
                 hostname = target.hostname
                 port = target.port or (443 if target.scheme == "https" else 80)
@@ -4056,8 +4578,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not target.port or not any(ip in network for network in _ROOM_RFC1918):
                         raise ValueError
                 else:
-                    configured = urllib.parse.urlsplit(watch_relay.DEFAULT_RELAY)
-                    if target.scheme != configured.scheme or target.netloc != configured.netloc:
+                    if not _is_allowed_relay_origin(target.scheme, target.netloc):
                         raise ValueError
         except (TypeError, ValueError):
             return self._send(400, {"error": "请填写房主分享的完整地址"})
@@ -4090,7 +4611,9 @@ class Handler(BaseHTTPRequestHandler):
             headers["Content-Type"] = "application/json"
         elif endpoint == "proxy" and self.headers.get("Range"):
             headers["Range"] = self.headers["Range"]
-        connection_type = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+        def open_peer_conn(conn_timeout):
+            return common.open_http_connection(target.scheme, hostname, port,
+                                               timeout=conn_timeout, use_proxy=relayed)
         if endpoint == "proxy":
             cache_key = (
                 "peer",
@@ -4113,7 +4636,7 @@ class Handler(BaseHTTPRequestHandler):
             ep_id_q = (qs.get("ep_id") or [""])[0]
             qn_q = (qs.get("qn") or [""])[0]
 
-            def _resolve_local_fallback():
+            def _resolve_local_fallback(refresh=False):
                 """当房主无法给出直链时, 尝试由成员本机音源直接解析公网流."""
                 src_mod = SRC.get(source_q)
                 allowed_mods = (bilibili, douyin) if kind_str == "video" else (netease, qq, migu, bilibili, douyin)
@@ -4134,6 +4657,8 @@ class Handler(BaseHTTPRequestHandler):
                     extra_local["ep_id"] = int(ep_id_q) if ep_id_q.isdigit() else ep_id_q
                 song_local = {"id": id_q, "extra": extra_local}
                 try:
+                    if refresh and hasattr(src_mod, "invalidate_stream_cache"):
+                        src_mod.invalidate_stream_cache(id_q)
                     if kind_str == "video":
                         info = src_mod.get_video(song_local, qn=qn_q or 127)
                     else:
@@ -4171,7 +4696,7 @@ class Handler(BaseHTTPRequestHandler):
                             return None if rec[1].get("failed") else rec[1]
                 entry_val = None
                 if force_local:
-                    entry_val = _resolve_local_fallback()
+                    entry_val = _resolve_local_fallback(refresh)
                 else:
                     params = {
                         "session": watch_sid,
@@ -4187,7 +4712,7 @@ class Handler(BaseHTTPRequestHandler):
                     info = None
                     host_unsupported = False
                     for attempt in range(2):
-                        conn = connection_type(hostname, port, timeout=8)
+                        conn = open_peer_conn(8)
                         try:
                             conn.request("GET", meta_route + "?" + urllib.parse.urlencode(params))
                             resp = conn.getresponse()
@@ -4223,7 +4748,7 @@ class Handler(BaseHTTPRequestHandler):
                     if entry_val is None and (relayed or host_unsupported or
                                               (isinstance(info, dict) and info.get("direct") is False)):
                         # 服务器开房或旧版/安卓房主无法给出直链时, 用成员本机音源解析直连 CDN(不消耗中继流量)
-                        entry_val = _resolve_local_fallback()
+                        entry_val = _resolve_local_fallback(refresh)
                 if entry_val is None:
                     with _PEER_DIRECT_LOCK:
                         _PEER_DIRECT_CACHE[cache_key] = (now, {"failed": True, "fails": 2})
@@ -4363,7 +4888,8 @@ class Handler(BaseHTTPRequestHandler):
                 return last
 
             # 多分片旧版流直接由成员本机直连 CDN 接力, 不走磁盘分块缓存也不走中继
-            direct_meta = _resolve_direct_from_host(False)
+            refresh = _new_watch_retry((qs.get("watch_retry") or [""])[0], cache_key)
+            direct_meta = _resolve_direct_from_host(refresh)
             if direct_meta and direct_meta.get("segments"):
                 return _stream_direct_fallback(direct_meta)
 
@@ -4378,13 +4904,26 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(502, {"error": "无法直连视频源（中继服务器不转发音视频流）"})
 
         timeout = 8 if endpoint in ("join", "resume", "media-grant", "chat", "leave", "command", "permissions", "delete") else 27
-        connection = connection_type(hostname, port, timeout=timeout)
+        connection = open_peer_conn(timeout)
         try:
             try:
                 connection.request(self.command, route + ("?" + query if query else ""), body=data, headers=headers)
                 response = connection.getresponse()
             except (OSError, http.client.HTTPException):
                 return self._send(502, {"error": "无法连接中继服务器" if relayed else "无法连接房主，请确认在同一局域网"})
+            if not relayed and endpoint in ("join", "resume") and response.status == 200:
+                # 局域网房间: 直接从房主入房响应里取账号信封, 无需额外监听服务
+                raw_resp = response.read(watch_relay.MAX_BODY)
+                try:
+                    parsed_resp = json.loads(raw_resp.decode("utf-8", "replace"))
+                except Exception:
+                    parsed_resp = None
+                if isinstance(parsed_resp, dict):
+                    _watch_cache_host_cookies(parsed_resp)
+                    raw_resp = json.dumps(parsed_resp, ensure_ascii=False).encode("utf-8")
+                connection.close()
+                return self._send(200, raw_resp, response.getheader("Content-Type") or "application/json",
+                                  {"Cache-Control": "no-store"})
             if relayed and endpoint in ("join", "resume") and response.status == 403:
                 raw_error = response.read(watch_relay.MAX_BODY)
                 try:
@@ -4418,10 +4957,16 @@ class Handler(BaseHTTPRequestHandler):
                             raw_resp = json.dumps(parsed_resp, ensure_ascii=False).encode("utf-8")
                         if ksid and mkey and rcode:
                             if parsed_resp.get("hasCookie"):
-                                _kook_fetch_and_cache_cookies(rcode, ksid, mkey, rid)
+                                _kook_fetch_and_cache_cookies(
+                                    rcode, ksid, mkey, rid,
+                                    relay_url="%s://%s" % (target.scheme, target.netloc))
                             else:
                                 with _watch_kook_lock:
                                     _watch_kook_cookies[ksid] = {"code": rcode, "roomId": rid, "cookies": {}}
+                    elif endpoint in ("join", "resume"):
+                        # 即时服务器房间(非持久): 房主把账号信封随入房响应带回来, 解开后本机取流
+                        _watch_cache_host_cookies(parsed_resp)
+                        raw_resp = json.dumps(parsed_resp, ensure_ascii=False).encode("utf-8")
                     elif endpoint == "delete" and parsed_resp.get("ok") and isinstance(post_body, dict):
                         _kook_del_owner_token(post_body.get("roomId"))
                         _kook_del_member_token(post_body.get("roomId"))
@@ -4587,6 +5132,8 @@ class Handler(BaseHTTPRequestHandler):
         sid = out.get("sessionId")
         if sid:
             out["sessionId"] = _watch_public_id(sid, create=True)
+            # 局域网/即时服务器房间没有中继落盘, 入房时直接把房主账号信封交给成员本机
+            _watch_attach_host_cookies(out)
         return self._send(200, out)
 
     def do_OPTIONS(self):
@@ -5174,7 +5721,9 @@ class Handler(BaseHTTPRequestHandler):
                 return src.get_stream(s)
 
         try:
-            info = _resolve_fresh(False)
+            refresh = _new_watch_retry(g("watch_retry"), (
+                source_name, song_id, cid_key, kind, qn_val, kook_sid, g("watch_session")))
+            info = _resolve_fresh(refresh)
         except Exception as e:
             return self._send(502, {"error": str(e)})
         if "error" in info or not info.get("url"):

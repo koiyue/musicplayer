@@ -4,11 +4,17 @@
 <meta charset="utf-8">
 <title>Galaxveil</title>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
-<link rel="stylesheet" href="/m/style.css?v=1.0.2.25">
-<link rel="stylesheet" href="/web/ui-controls.css?v=1.0.2.20">
+<link rel="stylesheet" href="/m/style.css?v=1.0.2.28">
+<link rel="stylesheet" href="/web/ui-controls.css?v=1.0.2.28">
 <link rel="stylesheet" href="/web/bili-live.css?v=1.0.2.25">
 </head>
 <body>
+
+<div id="skin-bg" aria-hidden="true">
+  <img id="skin-bg-image" alt="">
+  <video id="skin-bg-video" muted autoplay loop playsinline webkit-playsinline preload="metadata"></video>
+  <div class="skin-bg-shade"></div>
+</div>
 
 <header id="top">
   <div id="brand">Galaxveil<span id="ver"></span></div>
@@ -469,6 +475,19 @@
       <button id="watch-room-create" type="button">创建房间</button>
       <button id="watch-room-list" type="button">查看房间列表</button>
     </div>
+    <div id="watch-room-lobby-extras" class="watch-relay-card">
+      <div class="watch-relay-head">
+        <span class="watch-relay-title">服务器节点 <small id="watch-relay-ver"></small></span>
+        <div class="watch-relay-tools">
+          <button type="button" class="watch-mini-btn" id="watch-relay-refresh">测速</button>
+          <button type="button" class="watch-mini-btn" id="watch-relay-update">更新节点</button>
+          <button type="button" class="watch-mini-btn primary" id="watch-app-update">检查更新</button>
+        </div>
+      </div>
+      <div id="watch-relay-list" class="watch-relay-list"></div>
+      <div class="watch-relay-foot">创建房间时自动选择延迟最低的节点中转</div>
+      <div id="watch-update-banner" class="watch-update-banner hidden"></div>
+    </div>
     <label id="watch-room-nickname-field" class="watch-field hidden">客户端昵称
       <input id="watch-room-nickname" maxlength="20" autocomplete="nickname" placeholder="留空自动生成并保存">
     </label>
@@ -668,6 +687,44 @@
       <input type="checkbox" id="set-bili-anon" class="mob-switch">
     </div>
     <p class="mobile-settings-hint">关闭（默认）时自动计入 B 站历史记录；开启后不上报观看进度。</p>
+    <div class="mobile-settings-sep">网络代理</div>
+    <div class="mobile-settings-row">
+      <label for="set-proxy-mode">代理模式</label>
+      <select id="set-proxy-mode" data-ui-select>
+        <option value="system">跟随系统</option>
+        <option value="none">不使用代理</option>
+        <option value="custom">自定义代理</option>
+      </select>
+    </div>
+    <div class="mobile-settings-row mobile-proxy-field hidden" id="row-proxy-http">
+      <label for="set-proxy-http">HTTP 代理</label>
+      <input type="text" id="set-proxy-http" placeholder="http://127.0.0.1:7890" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url">
+    </div>
+    <div class="mobile-settings-row mobile-proxy-field hidden" id="row-proxy-https">
+      <label for="set-proxy-https">HTTPS 代理</label>
+      <input type="text" id="set-proxy-https" placeholder="留空则使用 HTTP 代理" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url">
+    </div>
+    <p class="mobile-settings-hint">支持 http/https 代理地址及账号密码，本机服务地址始终直连。</p>
+    <div class="mobile-settings-sep">程序皮肤</div>
+    <div class="mobile-settings-row">
+      <label for="set-skin-fit">显示方式</label>
+      <select id="set-skin-fit" data-ui-select>
+        <option value="fill">拉伸（铺满）</option>
+        <option value="contain">填充（完整显示）</option>
+        <option value="cover" selected>覆盖（等比裁剪）</option>
+      </select>
+    </div>
+    <div class="mobile-skin-picker">
+      <div class="mobile-skin-preview" id="set-skin-preview">
+        <span class="skin-preview-empty">未选择皮肤</span>
+      </div>
+      <div class="mobile-skin-actions">
+        <label class="mobile-skin-btn primary" for="set-skin-file">选择图片 / 动图 / 视频</label>
+        <input id="set-skin-file" type="file" accept="image/*,video/*" class="hidden">
+        <button class="mobile-skin-btn" id="set-skin-clear" type="button">清除皮肤</button>
+      </div>
+      <p class="mobile-settings-hint mobile-skin-name" id="set-skin-file-name">支持 JPG、PNG、GIF、WebP、MP4、WebM，单个文件不超过 200 MB。</p>
+    </div>
     <div id="settings-status" role="status"></div>
     <div class="login-actions"><button id="settings-save" type="button" class="primary">保存</button></div>
   </div>
@@ -677,8 +734,9 @@
 <script src="/web/ui-controls.js?v=1.0.2.20"></script>
 <script src="/web/bangumi.js?v=1.0.2.20"></script>
 <script src="/web/mpegts.min.js"></script>
-<script src="/web/bili-live.js?v=1.0.2.25"></script>
-<script src="/m/app.js?v=1.0.2.21"></script>
-<script src="/web/watch-room.js?v=1.0.2.25"></script>
+<script src="/web/playback-retry.js?v=1.0.2.26-r2"></script>
+<script src="/web/bili-live.js?v=1.0.2.26-r2"></script>
+<script src="/m/app.js?v=1.0.2.28"></script>
+<script src="/web/watch-room.js?v=1.0.2.28"></script>
 </body>
 </html>

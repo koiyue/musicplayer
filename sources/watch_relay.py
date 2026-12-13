@@ -28,9 +28,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 PUBLIC_PATH = re.compile(r"^/w/([A-Za-z0-9_-]{32})(/.*)$")
+NODE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,16}$")
+OPAQUE_RELAY_V2_RE = re.compile(r"^relay://([A-Za-z0-9_-]{1,16})/([A-Za-z0-9_-]{32})$")
+OPAQUE_RELAY_V1_RE = re.compile(r"^relay://([A-Za-z0-9_-]{32})$")
 EMOTE_ID_RE = re.compile(r"^bili:[0-9]{1,12}(?::[0-9]{1,12})?$")
 _RELAY_SEED = b"MusicHub.WatchRelay.v1"
 _RELAY_BLOB = "F@8@lt{K!G^ln7OPlDG?$Fcg}x&M-5Yy"
+_MANIFEST_FORMAT = "galaxveil-relays-v1"
+_MANIFEST_ENC_KEY = hashlib.sha256(_RELAY_SEED + b":relays.json:enc:v1").digest()
+_MANIFEST_MAC_KEY = hashlib.sha256(_RELAY_SEED + b":relays.json:mac:v1").digest()
 
 SHARED_SOURCES = ("netease", "qq", "migu", "bilibili", "bilibili_live", "douyin")
 SECRET_KEYS = (
@@ -69,6 +75,202 @@ def get_default_relay():
 
 
 DEFAULT_RELAY = get_default_relay()
+
+
+def _manifest_keystream(salt_bytes, n):
+    out, ctr = bytearray(), 0
+    while len(out) < n:
+        out.extend(hashlib.sha256(_MANIFEST_ENC_KEY + salt_bytes + ctr.to_bytes(4, "big")).digest())
+        ctr += 1
+    return bytes(out[:n])
+
+
+def _normalize_relay_nodes(nodes):
+    if not isinstance(nodes, list) or not nodes:
+        raise ValueError("节点列表不能为空")
+    out = []
+    seen_ids = set()
+    for idx, item in enumerate(nodes[:32]):
+        if not isinstance(item, dict):
+            raise ValueError("第 %d 个节点格式无效" % (idx + 1))
+        nid = str(item.get("id") or "").strip()
+        if not NODE_ID_RE.fullmatch(nid):
+            raise ValueError("节点 id 无效: %r" % (nid,))
+        if nid in seen_ids:
+            raise ValueError("节点 id 重复: %s" % nid)
+        url = str(item.get("url") or "").strip().rstrip("/")
+        endpoint(url)
+        seen_ids.add(nid)
+        out.append({
+            "id": nid,
+            "url": url,
+            "name": str(item.get("name") or nid).strip()[:40] or nid,
+            "region": str(item.get("region") or "").strip()[:24],
+            "enabled": bool(item.get("enabled", True)),
+        })
+    return out
+
+
+def pack_relays_manifest(nodes, version=None):
+    """将允许的中继节点列表加密并用 HMAC-SHA256 签名, 生成可安全落盘/分发的 relays.json."""
+    cleaned = _normalize_relay_nodes(nodes)
+    ver = int(version) if version is not None else int(time.strftime("%Y%m%d%H%M%S"))
+    if ver <= 0:
+        raise ValueError("version 必须为正整数")
+    salt = secrets.token_hex(16)
+    raw = json.dumps({"nodes": cleaned}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ks = _manifest_keystream(bytes.fromhex(salt), len(raw))
+    payload = base64.b85encode(bytes(a ^ b for a, b in zip(raw, ks))).decode("ascii")
+    sig_input = ("v1|%d|%s|%s" % (ver, salt, payload)).encode("ascii")
+    sig = hmac.new(_MANIFEST_MAC_KEY, sig_input, hashlib.sha256).hexdigest()
+    return {
+        "format": _MANIFEST_FORMAT,
+        "version": ver,
+        "salt": salt,
+        "payload": payload,
+        "sig": sig,
+    }
+
+
+def unpack_relays_manifest(obj):
+    """验签并解密 relays.json, 返回 (version, nodes); 任意篡改均抛出 ValueError."""
+    if isinstance(obj, (bytes, bytearray)):
+        obj = json.loads(obj.decode("utf-8"))
+    elif isinstance(obj, str):
+        obj = json.loads(obj)
+    if not isinstance(obj, dict) or obj.get("format") != _MANIFEST_FORMAT:
+        raise ValueError("节点配置格式不受支持")
+    ver = obj.get("version")
+    if isinstance(ver, bool) or not isinstance(ver, int) or ver <= 0:
+        raise ValueError("节点配置版本号无效")
+    salt = str(obj.get("salt") or "").strip()
+    payload = str(obj.get("payload") or "").strip()
+    sig = str(obj.get("sig") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{32}", salt) or not payload or not re.fullmatch(r"[0-9a-f]{64}", sig):
+        raise ValueError("节点配置结构不完整")
+    sig_input = ("v1|%d|%s|%s" % (ver, salt, payload)).encode("ascii")
+    expected = hmac.new(_MANIFEST_MAC_KEY, sig_input, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        raise ValueError("节点配置签名校验失败")
+    enc = base64.b85decode(payload.encode("ascii"))
+    ks = _manifest_keystream(bytes.fromhex(salt), len(enc))
+    raw = bytes(a ^ b for a, b in zip(enc, ks))
+    body = json.loads(raw.decode("utf-8"))
+    nodes = _normalize_relay_nodes(body.get("nodes") if isinstance(body, dict) else None)
+    return ver, nodes
+
+
+def default_relay_nodes():
+    return [{
+        "id": "default",
+        "url": get_default_relay().rstrip("/"),
+        "name": "默认节点",
+        "region": "默认",
+        "enabled": True,
+    }]
+
+
+def load_local_relays(bundled_path, data_path=None):
+    """加载本地加密 relays.json(在随包默认与数据目录更新版之间取最高合法版本)."""
+    best_ver = 0
+    best_nodes = None
+    for fp in (bundled_path, data_path):
+        if not fp or not os.path.isfile(fp):
+            continue
+        try:
+            with open(fp, "rb") as f:
+                ver, nodes = unpack_relays_manifest(f.read())
+            if ver > best_ver:
+                best_ver = ver
+                best_nodes = nodes
+        except Exception:
+            continue
+    if best_nodes:
+        return best_ver, best_nodes
+    return 1, default_relay_nodes()
+
+
+def parse_opaque_relay(raw_host):
+    """解析不透明中继地址, 兼容 relay://<nodeId>/<code32> 与旧版 relay://<code32>."""
+    s = str(raw_host or "").strip()
+    m2 = OPAQUE_RELAY_V2_RE.fullmatch(s)
+    if m2:
+        return m2.group(1), m2.group(2)
+    m1 = OPAQUE_RELAY_V1_RE.fullmatch(s)
+    if m1:
+        return "default", m1.group(1)
+    return None
+
+
+def probe_relay_latency(url, timeout=2.0):
+    """探测单个中继节点 RTT 延迟(ms), 自动走当前应用内代理; 兼容旧版无 /ping 服务端."""
+    try:
+        _, connect = endpoint(url)
+    except ValueError:
+        return False, None
+    t0 = time.monotonic()
+    conn = connect()
+    conn.timeout = timeout
+    try:
+        conn.request("GET", "/ping")
+        resp = conn.getresponse()
+        resp.read(4096)
+        if resp.status == 200:
+            return True, max(1, int(round((time.monotonic() - t0) * 1000)))
+        if resp.status == 404:
+            # 兼容尚未升级 /ping 的老版本服务端: 回退探测 /rooms
+            conn.close()
+            t0 = time.monotonic()
+            conn = connect()
+            conn.timeout = timeout
+            conn.request("GET", "/rooms")
+            resp2 = conn.getresponse()
+            resp2.read(MAX_BODY)
+            if resp2.status == 200:
+                return True, max(1, int(round((time.monotonic() - t0) * 1000)))
+        return False, None
+    except (OSError, http.client.HTTPException, ValueError):
+        return False, None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def probe_relays(nodes, timeout=2.0):
+    """并发探测所有节点状态与延迟, 返回带 ok/latencyMs 的结果列表(不改原对象)."""
+    enabled = [dict(n) for n in (nodes or []) if isinstance(n, dict) and n.get("enabled", True)]
+    if not enabled:
+        return []
+    results = [None] * len(enabled)
+
+    def _one(idx, node):
+        ok, ms = probe_relay_latency(node["url"], timeout=timeout)
+        item = dict(node)
+        item["ok"] = ok
+        item["latencyMs"] = ms
+        results[idx] = item
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(enabled))) as pool:
+        futs = [pool.submit(_one, i, n) for i, n in enumerate(enabled)]
+        concurrent.futures.wait(futs, timeout=timeout + 1.0)
+    return [r for r in results if r is not None]
+
+
+def select_fastest_relay(nodes, timeout=2.0):
+    """仅在注册/创建房间时调用: 并发测速并选择延迟最低的可用中继节点."""
+    enabled = [n for n in (nodes or []) if isinstance(n, dict) and n.get("enabled", True)]
+    if not enabled:
+        raise ValueError("没有可用的中继服务器节点")
+    if len(enabled) == 1:
+        return enabled[0], None
+    probed = probe_relays(enabled, timeout=timeout)
+    healthy = [n for n in probed if n.get("ok") and isinstance(n.get("latencyMs"), int)]
+    if healthy:
+        healthy.sort(key=lambda x: x["latencyMs"])
+        return healthy[0], healthy[0]["latencyMs"]
+    return enabled[0], None
 
 # 中继服务器仅转发轻量级房间信令与元数据, 严禁转发 /proxy 音视频流, 彻底避免服务器流量消耗
 METHODS = {
@@ -1185,14 +1387,26 @@ class PersistentRoom:
 
 # ---------- 即时服务器房间 (原逆向中继模式, 纯内存不持久化) ----------
 
+# 可选出站连接工厂(由客户端 server.py 注入 common.open_http_connection 以统一走应用内代理; 独立部署服务端时为 None)
+CONNECTION_FACTORY = None
+
+
 def endpoint(url):
     parsed = urllib.parse.urlsplit(url)
     if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None or
             parsed.path not in ("", "/") or parsed.query or parsed.fragment):
         raise ValueError("中继地址格式应为 http://服务器:端口 或 https://服务器")
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    constructor = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-    return parsed, lambda: constructor(parsed.hostname, port, timeout=32)
+    scheme = parsed.scheme
+    host = parsed.hostname
+
+    def _connect():
+        if CONNECTION_FACTORY is not None:
+            return CONNECTION_FACTORY(scheme, host, port, timeout=32)
+        constructor = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        return constructor(host, port, timeout=32)
+
+    return parsed, _connect
 
 
 class Transfer:
@@ -1466,6 +1680,8 @@ class RelayHandler(BaseHTTPRequestHandler):
     def dispatch(self):
         try:
             path = urllib.parse.urlsplit(self.path).path
+            if self.command == "GET" and path == "/ping":
+                return self.result(200, {"ok": True, "ts": int(time.time() * 1000)})
             if self.command == "GET" and path == "/rooms":
                 return self.result(200, {"rooms": self.server.directory()})
             if path == "/api/watch/kook/create" and self.command == "POST":
@@ -1671,10 +1887,11 @@ class RelayHandler(BaseHTTPRequestHandler):
 
 
 class RelayAgent:
-    def __init__(self, url, origin_port, room_id, name):
+    def __init__(self, url, origin_port, room_id, name, node_id="default"):
         parsed, self.connect = endpoint(url)
         self.closed = threading.Event()
         self.origin_port = origin_port
+        self.node_id = node_id if NODE_ID_RE.fullmatch(str(node_id or "")) else "default"
         auth = self.json_request("/agent/register", {"roomId": room_id, "name": name}, {}, timeout=5)
         if (not re.fullmatch(r"[A-Za-z0-9_-]{32}", auth.get("room", "")) or
                 not re.fullmatch(r"[A-Za-z0-9_-]{32}", auth.get("agent", ""))):
@@ -1683,7 +1900,7 @@ class RelayAgent:
         self.agent_path = "/agent/" + auth["room"]
         self.headers = {"Authorization": "Bearer " + auth["agent"]}
         self.public_url = "%s://%s/w/%s" % (parsed.scheme, parsed.netloc, auth["room"])
-        self.opaque_url = "relay://" + auth["room"]
+        self.opaque_url = "relay://%s/%s" % (self.node_id, auth["room"])
         threading.Thread(target=self.run, daemon=True).start()
 
     def json_request(self, path, body, headers, timeout=32):
@@ -1768,7 +1985,30 @@ def main():
     parser.add_argument("--bind", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8890)
     parser.add_argument("--db", default=default_db_path(), help="KOOK 持久房间 SQLite 数据库路径")
+    parser.add_argument("--pack-relays", default="", help="将明文节点 JSON 加密签名为 relays.json")
+    parser.add_argument("--out", default="", help="配合 --pack-relays 指定输出文件路径")
+    parser.add_argument("--version", type=int, default=None, help="配合 --pack-relays 指定整数版本号")
+    parser.add_argument("--verify-relays", default="", help="校验并查看加密 relays.json 内容")
     args = parser.parse_args()
+    if args.pack_relays:
+        with open(args.pack_relays, "r", encoding="utf-8") as f:
+            src = json.load(f)
+        nodes = src.get("nodes") if isinstance(src, dict) else src
+        ver = args.version if args.version is not None else (src.get("version") if isinstance(src, dict) else None)
+        packed = pack_relays_manifest(nodes, version=ver)
+        out_path = args.out or "relays.json"
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(packed, f, ensure_ascii=False, indent=2)
+        print("已生成加密节点配置: %s (version=%d, nodes=%d)" % (out_path, packed["version"], len(nodes)))
+        return
+    if args.verify_relays:
+        with open(args.verify_relays, "rb") as f:
+            ver, nodes = unpack_relays_manifest(f.read())
+        print("校验通过: version=%d, nodes=%d" % (ver, len(nodes)))
+        for n in nodes:
+            print("  - [%s] %s (%s) enabled=%s -> %s" % (
+                n["id"], n["name"], n.get("region") or "-", n["enabled"], n["url"]))
+        return
     with RelayServer((args.bind, args.port), db_path=args.db) as server:
         print("MusicHub relay: %s:%d (db=%s)" % (server.server_address[0], server.server_address[1], args.db), flush=True)
         server.serve_forever()

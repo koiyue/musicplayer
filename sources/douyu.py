@@ -18,7 +18,7 @@ import time
 import urllib.parse
 
 from . import secure_store
-from .common import http_get, http_post, UA, data_dir
+from .common import http_get, http_post, UA, data_dir, open_tcp
 
 DATA_DIR = data_dir()
 COOKIE_FILE = os.path.join(DATA_DIR, "douyu_cookie.json")
@@ -611,7 +611,7 @@ def live_stream_info(room_id, rate=0, cdn=""):
             last_err = str(e)
         if headers.get("Cookie") and (err_code in ("401", "403", "-403") or
                                       re.search(r"401|403|未登录|登录失效|登录已过期", last_err)):
-            notices.append(source + "斗鱼登录态已失效，已切换到游客画质，请重新登录斗鱼账号")
+            notices.append(source + "未通过斗鱼验证，已切换到游客画质，请检查登录状态并重新同步账号")
             source, did, headers = "游客", DEFAULT_DID, _headers(with_cookie=False)
         elif cdn_s:
             # 某条线路不提供所选画质时，先保留画质，让平台重新分配线路。
@@ -763,7 +763,7 @@ class _DouyuDanmakuRoom:
 
     def _connect_once(self, port):
         host = "danmuproxy.douyu.com"
-        raw = socket.create_connection((host, port), timeout=7)
+        raw = open_tcp(host, port, timeout=7, scheme="https")
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
@@ -1115,7 +1115,7 @@ class _DouyuDanmakuSender:
         last_err = "连接斗鱼弹幕发送服务失败"
         for port in self.PORTS[:3]:
             try:
-                raw = socket.create_connection(("wsproxy.douyu.com", port), timeout=6)
+                raw = open_tcp("wsproxy.douyu.com", port, timeout=6, scheme="https")
                 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE

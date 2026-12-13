@@ -31,8 +31,11 @@ def _load_model():
     global _model
     if _model is not None:
         return _model
-    import torch
-    from funasr import AutoModel
+    # 动态导入: 打包时不要把 torch/funasr 这类几百 MB 的可选依赖一起塞进安装包
+    import importlib
+
+    torch = importlib.import_module("torch")
+    AutoModel = getattr(importlib.import_module("funasr"), "AutoModel")
     torch.set_num_threads(8)
     _model = AutoModel(model="paraformer-zh-streaming", device="cpu",
                        disable_update=True)
