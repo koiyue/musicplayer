@@ -284,7 +284,8 @@ METHODS = {
 KOOK_METHODS = {
     "GET": {"/api/watch/events", "/api/watch/session", "/api/watch/media-grant", "/api/watch/chat-history"},
     "POST": {"/api/watch/join", "/api/watch/resume", "/api/watch/chat", "/api/watch/leave", "/api/watch/command",
-             "/api/watch/permissions", "/api/watch/cookie", "/api/watch/cookie-grant", "/api/watch/delete"},
+             "/api/watch/permissions", "/api/watch/cookie", "/api/watch/cookie-grant", "/api/watch/delete",
+             "/api/watch/export", "/api/watch/migrate-done"},
 }
 RESPONSE_HEADERS = ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag")
 CHUNK_SIZE = 64 * 1024
@@ -714,6 +715,51 @@ class KookStore:
                 (room_id,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def list_members_full(self, room_id):
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT member_token_hash, member_id, name, is_owner, joined_at, last_seen
+                   FROM kook_members WHERE room_id = ?
+                   ORDER BY is_owner DESC, joined_at ASC""",
+                (room_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def import_room_extras(self, room_id, members, chats):
+        now = time.time()
+        with self._lock:
+            for m in (members or [])[:MAX_MEMBERS * 4]:
+                if not isinstance(m, dict):
+                    continue
+                th = str(m.get("member_token_hash") or "").strip()
+                mid = str(m.get("member_id") or "").strip()
+                if not th or not mid:
+                    continue
+                clean_name = str(m.get("name") or "观众").strip()[:20] or "观众"
+                is_owner = 1 if m.get("is_owner") else 0
+                joined_at = float(m.get("joined_at") or now)
+                last_seen = float(m.get("last_seen") or now)
+                self._conn.execute(
+                    """INSERT OR REPLACE INTO kook_members
+                       (room_id, member_token_hash, member_id, name, is_owner, joined_at, last_seen)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (room_id, th, mid, clean_name, is_owner, joined_at, last_seen),
+                )
+            for c in (chats or [])[-MAX_CHAT_PER_ROOM:]:
+                if not isinstance(c, dict):
+                    continue
+                sender = str(c.get("name") or "观众").strip()[:20] or "观众"
+                text = str(c.get("text") or "").strip()[:200]
+                if not text:
+                    continue
+                eid = normalize_emote_id(c.get("emoteId") or "")
+                ts_val = int(c.get("ts") or now * 1000)
+                self._conn.execute(
+                    "INSERT INTO kook_chat (room_id, sender, text, emote_id, ts) VALUES (?, ?, ?, ?, ?)",
+                    (room_id, sender, text, eid, ts_val),
+                )
+            self._conn.commit()
 
     def count_members(self, room_id):
         with self._lock:
@@ -1380,6 +1426,44 @@ class PersistentRoom:
                 self.state = snap
                 self._persist_state_locked()
 
+    def export_snapshot(self, sid, body):
+        """仅房间创建者可导出持久房完整快照(含成员凭证哈希、聊天记录与信道重加密 Cookie), 用于无损切换节点."""
+        with self.cond:
+            rec = self._session_locked(sid)
+            authorized = bool(rec and rec["owner"]) or self._is_owner_token(body.get("ownerToken", ""))
+            if not authorized:
+                return 403, {"ok": False, "error": "仅房间创建者可更换服务器节点"}
+            self.state = advance_state(self.state)
+            snap_state = copy.deepcopy(self.state)
+            cookies = self.store.decrypt_cookies(self.room_id, self.cookie_enc) if self.cookie_enc else {}
+            nonce = secrets.token_urlsafe(16)
+            cookie_env = seal_wire("migrate|%s|%s" % (self.room_id, nonce), cookies) if cookies else ""
+            out = {
+                "ok": True,
+                "roomId": self.room_id,
+                "name": self.name,
+                "memberLimit": self.member_limit,
+                "passwordSalt": self.password_salt.hex(),
+                "passwordHash": self.password_hash.hex(),
+                "ownerTokenHash": self.owner_token_hash,
+                "state": snap_state,
+                "seq": self.seq,
+                "members": self.store.list_members_full(self.room_id),
+                "chat": self.store.list_chat(self.room_id, limit=MAX_CHAT_PER_ROOM),
+                "cookieEnvelope": cookie_env,
+                "cookieNonce": nonce if cookie_env else "",
+            }
+            return 200, out
+
+    def notify_migrated(self, new_base, new_node_id, new_node_name):
+        with self.cond:
+            self._event_locked("room-migrated", {
+                "roomId": self.room_id,
+                "newBase": str(new_base or ""),
+                "newNodeId": str(new_node_id or ""),
+                "newNodeName": str(new_node_name or ""),
+            })
+
     def mark_deleted(self):
         with self.cond:
             self.deleted = True
@@ -1599,6 +1683,115 @@ class RelayServer(ThreadingHTTPServer):
         joined["platforms"] = list(cookies)
         return 200, joined
 
+    def import_kook_room(self, body, peer):
+        """接收从另一中继节点导出的 KOOK 持久房快照, 完整重建房间并让创建者无缝接入."""
+        if not isinstance(body, dict):
+            return 400, {"ok": False, "error": "迁移请求格式无效"}
+        room_id = str(body.get("roomId") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,32}", room_id):
+            return 400, {"ok": False, "error": "房间码无效"}
+        name = str(body.get("name") or "持久房间").strip()[:32] or "持久房间"
+        member_limit = int(body.get("memberLimit") or 0)
+        if not 0 <= member_limit <= MAX_MEMBERS:
+            member_limit = 0
+        pw_salt_hex = str(body.get("passwordSalt") or "").strip()
+        pw_hash_hex = str(body.get("passwordHash") or "").strip()
+        owner_hash = str(body.get("ownerTokenHash") or "").strip()
+        owner_token = str(body.get("ownerToken") or "").strip()
+        if owner_token and owner_hash and _token_hash(owner_token) != owner_hash:
+            return 403, {"ok": False, "error": "创建者身份校验失败"}
+        if not owner_hash and owner_token:
+            owner_hash = _token_hash(owner_token)
+
+        raw_state = body.get("state")
+        if not isinstance(raw_state, dict) or "queue" not in raw_state:
+            raw_state = new_state()
+        else:
+            raw_state = copy.deepcopy(raw_state)
+            raw_state["hostOnline"] = True
+            raw_state["hostStatus"] = "online"
+            raw_state["hostBuffering"] = False
+
+        cookie_enc = ""
+        cookies = {}
+        envelope = body.get("cookieEnvelope") or ""
+        cookie_nonce = str(body.get("cookieNonce") or "").strip()
+        if envelope:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", cookie_nonce):
+                return 400, {"ok": False, "error": "Cookie 随机数无效"}
+            try:
+                cookies = sanitize_cookies(open_wire("migrate|%s|%s" % (room_id, cookie_nonce), envelope))
+                cookie_enc = self.store.encrypt_cookies(room_id, cookies)
+            except ValueError as e:
+                return 400, {"ok": False, "error": "Cookie 迁移解密失败: %s" % e}
+
+        with self.lock:
+            if len(self.kook_rooms) >= MAX_KOOK_ROOMS:
+                return 429, {"ok": False, "error": "目标服务器持久房间数量已达上限"}
+            # 若目标节点残留同 room_id 的旧副本且创建者身份一致, 先清理再导入
+            dup = next((c for c, r in self.kook_rooms.items() if r.room_id == room_id), None)
+            if dup is not None:
+                old_dup = self.kook_rooms[dup]
+                if not (owner_token and old_dup._is_owner_token(owner_token)):
+                    return 409, {"ok": False, "error": "目标服务器已存在相同房间码"}
+                self.kook_rooms.pop(dup, None)
+                old_dup.mark_deleted()
+                self.store.delete_room(room_id)
+            code = secrets.token_urlsafe(24)
+            try:
+                self.store.create_room(
+                    room_id, code, name, member_limit,
+                    pw_salt_hex, pw_hash_hex, owner_hash,
+                    raw_state, cookie_enc,
+                )
+            except sqlite3.IntegrityError:
+                return 409, {"ok": False, "error": "目标服务器已存在相同房间码"}
+            self.store.import_room_extras(room_id, body.get("members"), body.get("chat"))
+            row = {
+                "room_id": room_id, "code": code, "name": name,
+                "member_limit": member_limit,
+                "password_salt": pw_salt_hex, "password_hash": pw_hash_hex,
+                "owner_token_hash": owner_hash,
+                "state_json": json.dumps(raw_state, ensure_ascii=False, separators=(",", ":")),
+                "cookie_enc": cookie_enc, "seq": 0,
+            }
+            kroom = PersistentRoom(self.store, row)
+            # 迁移时保留原播放态(不强制暂停正在观看的房间)
+            kroom.state["isPlaying"] = bool(raw_state.get("isPlaying"))
+            self.kook_rooms[code] = kroom
+
+        joined = kroom.join(
+            {"nickname": body.get("nickname") or name, "ownerToken": owner_token},
+            force_owner=True,
+        )
+        joined["platforms"] = list(cookies)
+        return 200, joined
+
+    def finish_migrate_kook_room(self, code, sid, body):
+        """通知旧节点所有在线成员迁移至新节点, 并在 2 秒后删除旧房间避免列表重复."""
+        with self.lock:
+            kroom = self.kook_rooms.get(code)
+        if not kroom:
+            return 200, {"ok": True}
+        with kroom.cond:
+            rec = kroom._session_locked(sid)
+            authorized = bool(rec and rec["owner"]) or kroom._is_owner_token(body.get("ownerToken", ""))
+            if not authorized:
+                return 403, {"ok": False, "error": "仅房间创建者可完成迁移"}
+        kroom.notify_migrated(body.get("newBase"), body.get("newNodeId"), body.get("newNodeName"))
+
+        def _cleanup_later():
+            time.sleep(2.0)
+            with self.lock:
+                cur = self.kook_rooms.get(code)
+                if cur is kroom:
+                    self.kook_rooms.pop(code, None)
+            kroom.mark_deleted()
+            self.store.delete_room(kroom.room_id)
+
+        threading.Thread(target=_cleanup_later, daemon=True).start()
+        return 200, {"ok": True}
+
     def delete_kook_room(self, code, sid, body):
         with self.lock:
             kroom = self.kook_rooms.get(code)
@@ -1701,6 +1894,10 @@ class RelayHandler(BaseHTTPRequestHandler):
                 body = json.loads(self.read_body() or "{}")
                 status, out = self.server.create_kook_room(body, self.client_address[0])
                 return self.result(status, out)
+            if path == "/api/watch/kook/import" and self.command == "POST":
+                body = json.loads(self.read_body() or "{}")
+                status, out = self.server.import_kook_room(body, self.client_address[0])
+                return self.result(status, out)
             if path == "/agent/register" and self.command == "POST":
                 body = json.loads(self.read_body())
                 room = self.server.register(body, self.client_address[0]) if isinstance(body, dict) else None
@@ -1783,6 +1980,12 @@ class RelayHandler(BaseHTTPRequestHandler):
             return self.result(200, kroom.leave(sid))
         if sub == "/api/watch/delete":
             status, out = self.server.delete_kook_room(kroom.code, sid, body)
+            return self.result(status, out)
+        if sub == "/api/watch/export":
+            status, out = kroom.export_snapshot(sid, body)
+            return self.result(status, out)
+        if sub == "/api/watch/migrate-done":
+            status, out = self.server.finish_migrate_kook_room(kroom.code, sid, body)
             return self.result(status, out)
         return self.result(404, {"error": "not found"})
 

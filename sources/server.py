@@ -914,12 +914,20 @@ def _get_relays_status(probe=False):
     return {"ok": True, "version": ver, "nodes": out_nodes}
 
 
-def _select_register_relay():
-    """仅在注册/创建房间时测速并选择延迟最低的允许中继节点."""
+def _select_register_relay(preferred_node_id=None):
+    """在注册/创建房间时选择节点: 指定了 nodeId 时按白名单校验直连该节点, 否则测速选延迟最低节点."""
     _, nodes = _get_relay_pool()
     enabled = [n for n in nodes if n.get("enabled", True)]
     if not enabled:
         raise ValueError("没有可用的中继服务器节点")
+    pref = str(preferred_node_id or "").strip()
+    if pref and pref != "auto":
+        chosen = next((n for n in enabled if n["id"] == pref), None)
+        if not chosen:
+            raise ValueError("所选服务器节点不可用，请刷新节点列表后重试")
+        with _relays_lock:
+            probe = _relays_state["probes"].get(chosen["id"])
+        return chosen, (probe["latencyMs"] if probe and probe.get("ok") else None)
     if len(enabled) == 1:
         return enabled[0], None
     probed = watch_relay.probe_relays(enabled, timeout=2.0)
@@ -1050,7 +1058,7 @@ def _kook_sync_cookies_to_room(code, sid, room_id, relay_url=None):
     return status, data
 
 
-def _watch_start_relay(sid):
+def _watch_start_relay(sid, preferred_node_id=None):
     with WATCH.cond:
         if not sid or sid != WATCH.host_id:
             return {"ok": False, "error": "仅房主可以开启异地邀请"}
@@ -1062,7 +1070,7 @@ def _watch_start_relay(sid):
     httpd.watch_bound_ips = ("127.0.0.1",)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
-        node, latency_ms = _select_register_relay()
+        node, latency_ms = _select_register_relay(preferred_node_id)
         agent = watch_relay.RelayAgent(
             node["url"], httpd.server_address[1], info["roomId"], info["name"], node_id=node["id"])
     except (OSError, http.client.HTTPException, ValueError) as error:
@@ -4144,6 +4152,97 @@ class Handler(BaseHTTPRequestHandler):
             if out.get("ok") and out.get("shouldExit"):
                 threading.Timer(1.2, os._exit, args=(0,)).start()
             return self._send(200 if out.get("ok") else 400, out)
+        if path == "/api/watch/kook/switch-node":
+            raw_base = str(body.get("base") or "").strip()
+            parsed_opaque = watch_relay.parse_opaque_relay(raw_base)
+            ksid = str(body.get("session") or "").strip()
+            room_id = str(body.get("roomId") or "").strip()
+            target_id = str(body.get("targetNodeId") or "").strip()
+            nickname = str(body.get("nickname") or "").strip()
+            if not parsed_opaque or not ksid or not room_id or not target_id:
+                return self._send(400, {"ok": False, "error": "切换节点参数无效"})
+            old_node_id, old_code = parsed_opaque
+            old_node = _find_relay_node(old_node_id)
+            target_node = _find_relay_node(target_id)
+            if not old_node or not target_node or not target_node.get("enabled", True):
+                return self._send(400, {"ok": False, "error": "目标服务器节点不可用"})
+            if old_node["id"] == target_node["id"]:
+                return self._send(200, {
+                    "ok": True, "unchanged": True,
+                    "relayUrl": "relay://%s/%s" % (old_node["id"], old_code),
+                    "nodeId": old_node["id"], "nodeName": old_node["name"],
+                })
+            owner_tok = _kook_get_owner_token(room_id)
+            # 1) 从原节点导出完整快照(含成员凭证哈希、聊天记录、播放状态与信道重加密 Cookie)
+            try:
+                st_exp, snap = _relay_json_request(
+                    "POST",
+                    "/w/%s/api/watch/export" % old_code,
+                    {"session": ksid, "ownerToken": owner_tok},
+                    timeout=10,
+                    relay_url=old_node["url"],
+                )
+            except (OSError, http.client.HTTPException, ValueError) as e:
+                return self._send(502, {"ok": False, "error": "无法从原节点导出房间：" + str(e)})
+            if st_exp == 404:
+                return self._send(502, {"ok": False, "error": "原服务器暂不支持迁移接口，请上传最新版 watch_relay.py 并重启"})
+            if st_exp != 200 or not snap.get("ok"):
+                return self._send(st_exp if st_exp >= 400 else 400, snap)
+            # 2) 导入到目标节点并建立新创建者会话
+            import_payload = dict(snap)
+            import_payload["ownerToken"] = owner_tok
+            import_payload["nickname"] = nickname or snap.get("name") or ""
+            try:
+                st_imp, joined = _relay_json_request(
+                    "POST",
+                    "/api/watch/kook/import",
+                    import_payload,
+                    timeout=12,
+                    relay_url=target_node["url"],
+                )
+            except (OSError, http.client.HTTPException, ValueError) as e:
+                return self._send(502, {"ok": False, "error": "无法连接目标服务器节点：" + str(e)})
+            if st_imp == 404:
+                return self._send(502, {"ok": False, "error": "目标服务器暂不支持迁移接口，请上传最新版 watch_relay.py 并重启"})
+            if st_imp != 200 or not joined.get("ok"):
+                return self._send(st_imp if st_imp >= 400 else 400, joined)
+            new_code = str(joined.get("code") or "")
+            new_sid = str(joined.get("sessionId") or "")
+            new_base = "relay://%s/%s" % (target_node["id"], new_code)
+            # 3) 迁移本机内存中的房间 Cookie 缓存至新会话
+            with _watch_kook_lock:
+                prev_ck = _watch_kook_cookies.pop(ksid, None)
+                if new_sid:
+                    _watch_kook_cookies[new_sid] = {
+                        "code": new_code,
+                        "roomId": str(joined.get("roomId") or room_id),
+                        "cookies": (prev_ck.get("cookies") if isinstance(prev_ck, dict) else {}) or {},
+                    }
+            if new_sid and joined.get("hasCookie") and joined.get("mediaKey"):
+                if not (_watch_kook_cookies.get(new_sid) or {}).get("cookies"):
+                    _kook_fetch_and_cache_cookies(
+                        new_code, new_sid, joined.get("mediaKey"), room_id, relay_url=target_node["url"])
+            # 4) 通知旧节点向所有在线成员广播 room-migrated 并在 2 秒后清理旧房间
+            try:
+                _relay_json_request(
+                    "POST",
+                    "/w/%s/api/watch/migrate-done" % old_code,
+                    {
+                        "session": ksid,
+                        "ownerToken": owner_tok,
+                        "newBase": new_base,
+                        "newNodeId": target_node["id"],
+                        "newNodeName": target_node["name"],
+                    },
+                    timeout=6,
+                    relay_url=old_node["url"],
+                )
+            except Exception:
+                pass
+            joined["relayUrl"] = new_base
+            joined["nodeId"] = target_node["id"]
+            joined["nodeName"] = target_node["name"]
+            return self._send(200, joined)
         if path == "/api/watch/kook/cookie-sync":
             raw_base = str(body.get("base") or "").strip()
             parsed_opaque = watch_relay.parse_opaque_relay(raw_base)
@@ -4190,7 +4289,7 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError:
                         cookies = {}
                 try:
-                    node, latency_ms = _select_register_relay()
+                    node, latency_ms = _select_register_relay(body.get("nodeId"))
                     status, out = _relay_json_request(
                         "POST", "/api/watch/kook/create", payload, timeout=10, relay_url=node["url"])
                 except (ConnectionResetError, http.client.RemoteDisconnected) as e:
@@ -4249,7 +4348,7 @@ class Handler(BaseHTTPRequestHandler):
                     for listener in old_listeners:
                         listener.shutdown()
                         listener.server_close()
-                    relay = _watch_start_relay(sid)
+                    relay = _watch_start_relay(sid, preferred_node_id=body.get("nodeId"))
                     if not relay["ok"]:
                         WATCH.leave(sid)
                         return self._send(502, relay)

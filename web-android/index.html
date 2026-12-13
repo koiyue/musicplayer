@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <title>Galaxveil</title>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
-<link rel="stylesheet" href="/m/style.css?v=1.0.2.31">
-<link rel="stylesheet" href="/web/ui-controls.css?v=1.0.2.31">
+<link rel="stylesheet" href="/m/style.css?v=1.0.2.32">
+<link rel="stylesheet" href="/web/ui-controls.css?v=1.0.2.32">
 <link rel="stylesheet" href="/web/bili-live.css?v=1.0.2.25">
 </head>
 <body>
@@ -484,7 +484,6 @@
         </div>
       </div>
       <div id="watch-relay-list" class="watch-relay-list"></div>
-      <div class="watch-relay-foot">创建房间时自动选择延迟最低的节点中转</div>
     </div>
     <label id="watch-room-nickname-field" class="watch-field hidden">客户端昵称
       <input id="watch-room-nickname" maxlength="20" autocomplete="nickname" placeholder="留空自动生成并保存">
@@ -492,6 +491,9 @@
     <form id="watch-room-create-menu" class="watch-form hidden">
       <label class="watch-field">开房方式
         <select id="watch-room-scope" aria-label="开房方式" data-ui-select><option value="lan">局域网开房（即时）</option><option value="server">服务器开房（即时 · 需房主）</option><option value="kook">服务器持久房间（KOOK · 免房主）</option></select>
+      </label>
+      <label id="watch-room-node-field" class="watch-field hidden">中继服务器
+        <select id="watch-room-node" aria-label="中继服务器" data-ui-select><option value="auto">自动选择（延迟最低）</option></select>
       </label>
       <label id="watch-room-name-field" class="watch-field hidden">服务器名称
         <input id="watch-room-custom-name" maxlength="32" placeholder="选填，默认使用创建者昵称">
@@ -531,6 +533,11 @@
         <input id="watch-room-name-input" maxlength="32" required placeholder="输入服务器名称">
         <button type="submit">修改名称</button>
       </form>
+      <div id="watch-room-node-switch" class="watch-row hidden">
+        <label for="watch-room-active-node">中继节点</label>
+        <select id="watch-room-active-node" aria-label="中继节点" data-ui-select></select>
+        <button id="watch-room-switch-node-btn" type="button">切换节点</button>
+      </div>
       <div class="watch-row"><label for="watch-room-share-code">房间码</label><input id="watch-room-share-code" readonly><button id="watch-room-copy" type="button">复制房间码</button></div>
       <div id="watch-room-cookie-status" class="hidden"></div>
       <div id="watch-room-kook-actions" class="watch-lobby-actions hidden">
@@ -740,7 +747,7 @@
 <script src="/web/mpegts.min.js"></script>
 <script src="/web/playback-retry.js?v=1.0.2.26-r2"></script>
 <script src="/web/bili-live.js?v=1.0.2.26-r2"></script>
-<script src="/m/app.js?v=1.0.2.31"></script>
-<script src="/web/watch-room.js?v=1.0.2.31"></script>
+<script src="/m/app.js?v=1.0.2.32"></script>
+<script src="/web/watch-room.js?v=1.0.2.32"></script>
 </body>
 </html>

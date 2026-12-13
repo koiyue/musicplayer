@@ -732,6 +732,11 @@
           room.hasCookie = out.hasCookie;
           render();
         }
+        const migrated = (out.events || []).find((event) => event.type === "room-migrated" && event.payload?.newBase);
+        if (migrated) {
+          followRoomMigration(room, migrated.payload);
+          return;
+        }
         const ckUpdated = (out.events || []).some((event) => event.type === "cookie-updated");
         if (ckUpdated && room.key) {
           request("/api/watch/kook/cookie-refresh", {
@@ -1009,6 +1014,17 @@
         nameInput.value = room.roomName || "";
       }
     }
+    const nodeSwitchRow = $("watch-room-node-switch");
+    if (nodeSwitchRow) {
+      const canSwitchNode = !!(room?.persistent && room.isOwner);
+      nodeSwitchRow.classList.toggle("hidden", !canSwitchNode);
+      if (canSwitchNode) {
+        if (!relayState.nodes.length && !relayState.probing) refreshRelaysStatus(false);
+        populateNodeSelects(parseNodeIdFromBase(room.base));
+        const btn = $("watch-room-switch-node-btn");
+        if (btn) btn.disabled = !!room.switchingNode;
+      }
+    }
     $("watch-room-share-code").value = room?.roomId || "";
     $("watch-room-copy").disabled = !room?.roomId;
     const activeSong = room && (room.liveSong || (room.state && room.state.song));
@@ -1062,8 +1078,17 @@
   function updateCreateScopeUI() {
     const scope = $("watch-room-scope")?.value || "lan";
     const isKook = scope === "kook";
+    const usesRelay = scope === "server" || isKook;
     const nameField = $("watch-room-name-field");
     if (nameField) nameField.classList.toggle("hidden", !isKook);
+    const nodeField = $("watch-room-node-field");
+    if (nodeField) {
+      nodeField.classList.toggle("hidden", !usesRelay);
+      if (usesRelay) {
+        if (!relayState.nodes.length && !relayState.probing) refreshRelaysStatus(true);
+        else populateNodeSelects();
+      }
+    }
     const limitHint = $("watch-room-limit-hint");
     if (limitHint) {
       limitHint.textContent = isKook
@@ -1271,6 +1296,10 @@
         body.roomCode = $("watch-room-custom-code").value.trim();
         body.memberLimit = $("watch-room-member-limit").valueAsNumber;
         body.scope = $("watch-room-scope").value;
+        if (body.scope === "server" || body.scope === "kook") {
+          const pickedNode = $("watch-room-node")?.value || "auto";
+          if (pickedNode) body.nodeId = pickedNode;
+        }
         if (body.scope === "kook") {
           body.roomName = ($("watch-room-custom-name")?.value || "").trim();
         }
@@ -1600,10 +1629,155 @@
     return v + " B";
   }
 
+  function parseNodeIdFromBase(base) {
+    const s = String(base || "").trim();
+    const m = s.match(/^relay:\/\/([A-Za-z0-9_-]{1,16})\/[A-Za-z0-9_-]{32}$/);
+    return m ? m[1] : "default";
+  }
+
+  function formatNodeOptionText(n) {
+    const parts = [];
+    if (n.region) parts.push(n.region);
+    if (n.ok === true && Number.isFinite(n.latencyMs)) parts.push(n.latencyMs + " ms");
+    else if (n.ok === false) parts.push("不可用");
+    return (n.name || n.id) + (parts.length ? ("（" + parts.join(" · ") + "）") : "");
+  }
+
+  function populateNodeSelects(activeNodeId) {
+    const createSel = $("watch-room-node");
+    if (createSel) {
+      const prev = createSel.value || "auto";
+      createSel.textContent = "";
+      const autoOpt = document.createElement("option");
+      autoOpt.value = "auto";
+      autoOpt.textContent = "自动选择（延迟最低）";
+      createSel.appendChild(autoOpt);
+      for (const n of relayState.nodes) {
+        const opt = document.createElement("option");
+        opt.value = n.id;
+        opt.textContent = formatNodeOptionText(n);
+        createSel.appendChild(opt);
+      }
+      if ([...createSel.options].some((o) => o.value === prev)) createSel.value = prev;
+      else createSel.value = "auto";
+    }
+    const activeSel = $("watch-room-active-node");
+    if (activeSel) {
+      const curBase = W.room?.base || "";
+      const curId = activeNodeId || (curBase ? parseNodeIdFromBase(curBase) : "");
+      const prev = activeSel.value;
+      const baseChanged = activeSel.dataset.boundBase !== curBase;
+      activeSel.textContent = "";
+      for (const n of relayState.nodes) {
+        const opt = document.createElement("option");
+        opt.value = n.id;
+        opt.textContent = formatNodeOptionText(n);
+        activeSel.appendChild(opt);
+      }
+      if (!baseChanged && prev && [...activeSel.options].some((o) => o.value === prev)) {
+        activeSel.value = prev;
+      } else if (curId && [...activeSel.options].some((o) => o.value === curId)) {
+        activeSel.value = curId;
+        activeSel.dataset.boundBase = curBase;
+      }
+    }
+    window.MusicHubControls?.refreshSelects?.();
+  }
+
+  async function followRoomMigration(room, payload) {
+    const newBase = String(payload?.newBase || "").trim();
+    if (!newBase || W.room !== room || room.migrating) return;
+    room.migrating = true;
+    const nodeName = payload?.newNodeName || payload?.newNodeId || "新节点";
+    setNotice("房主已切换服务器，正在自动迁移至 " + nodeName + "…");
+    try {
+      const nick = ($("watch-room-nickname")?.value || "").trim() || room.nickname || "观众";
+      const out = await request("/api/watch/join", {
+        nickname: nick,
+        roomId: room.roomId,
+        password: "",
+      }, newBase, room.abort.signal);
+      if (W.room !== room) return;
+      if (!out?.sessionId || !out?.state) throw new Error("迁移后会话无效");
+      room.base = newBase;
+      room.session = out.sessionId;
+      room.key = out.mediaKey || room.key;
+      room.eventSeq = out.seq || 0;
+      room.hasCookie = !!out.hasCookie;
+      if (out.name) room.roomName = out.name;
+      rememberRoom(connectionInfo(room));
+      setNotice("");
+      toast("房间已切换至 " + nodeName);
+      render();
+      applyState(room, out.state);
+      poll(room, 0);
+    } catch (e) {
+      if (W.room === room) {
+        setNotice("自动迁移失败：" + (e.message || e) + "，请重新从房间列表进入");
+      }
+    } finally {
+      room.migrating = false;
+    }
+  }
+
+  async function switchActiveKookNode() {
+    const room = W.room;
+    const sel = $("watch-room-active-node");
+    const btn = $("watch-room-switch-node-btn");
+    if (!room || !room.persistent || !room.isOwner || !sel || room.switchingNode) return;
+    const targetNodeId = sel.value;
+    if (!targetNodeId) return;
+    const currentNodeId = parseNodeIdFromBase(room.base);
+    if (targetNodeId === currentNodeId) {
+      toast("当前已在该节点");
+      return;
+    }
+    room.switchingNode = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "切换中…";
+    }
+    setNotice("正在迁移持久房间至新节点…");
+    try {
+      const nick = ($("watch-room-nickname")?.value || "").trim() || room.roomName || "";
+      const out = await request("/api/watch/kook/switch-node", {
+        base: room.base,
+        session: room.session,
+        roomId: room.roomId,
+        targetNodeId,
+        nickname: nick,
+      }, "", room.abort.signal);
+      if (W.room !== room) return;
+      if (!out?.ok) throw new Error(out?.error || "切换节点失败");
+      if (!out.unchanged && out.relayUrl && out.sessionId) {
+        room.base = out.relayUrl;
+        room.session = out.sessionId;
+        room.key = out.mediaKey || room.key;
+        room.eventSeq = out.seq || 0;
+        room.hasCookie = !!out.hasCookie;
+        if (Array.isArray(out.chat)) room.chat = out.chat.slice(-100);
+        rememberRoom(connectionInfo(room));
+        poll(room, 0);
+      }
+      setNotice("");
+      toast("已切换至 " + (out.nodeName || targetNodeId));
+      render();
+    } catch (e) {
+      if (W.room === room) setNotice("切换节点失败：" + (e.message || e));
+    } finally {
+      room.switchingNode = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "切换节点";
+      }
+    }
+  }
+
   function renderRelaysList() {
     const list = $("watch-relay-list");
     const verEl = $("watch-relay-ver");
     if (verEl) verEl.textContent = relayState.version ? ("v" + relayState.version) : "";
+    populateNodeSelects();
     if (!list) return;
     list.textContent = "";
     if (!relayState.nodes.length) {
@@ -1994,6 +2168,7 @@
   function bindRelayAndUpdateUI() {
     $("watch-relay-refresh")?.addEventListener("click", () => refreshRelaysStatus(true, true));
     $("watch-relay-update")?.addEventListener("click", (e) => updateRelaysOnly(e.currentTarget));
+    $("watch-room-switch-node-btn")?.addEventListener("click", () => switchActiveKookNode());
     $("watch-app-update")?.addEventListener("click", () => openUpdateModal(true));
     $("watch-update-banner")?.addEventListener("click", () => openUpdateModal(false));
     // 启动后静默检查一次新版本(不强制打扰, 仅在首个一起看界面展示温和红点/横幅)
