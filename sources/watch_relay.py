@@ -164,8 +164,8 @@ def default_relay_nodes():
     return [{
         "id": "default",
         "url": get_default_relay().rstrip("/"),
-        "name": "默认节点",
-        "region": "默认",
+        "name": "香港节点",
+        "region": "香港",
         "enabled": True,
     }]
 
@@ -203,26 +203,29 @@ def parse_opaque_relay(raw_host):
 
 
 def probe_relay_latency(url, timeout=2.0):
-    """探测单个中继节点 RTT 延迟(ms), 自动走当前应用内代理; 兼容旧版无 /ping 服务端."""
+    """探测单个中继节点单次 RTT 延迟(ms), 自动走当前应用内代理; 兼容旧版无 /ping 服务端."""
     try:
         _, connect = endpoint(url)
     except ValueError:
         return False, None
-    t0 = time.monotonic()
     conn = connect()
     conn.timeout = timeout
     try:
+        # 先建立 TCP/代理连接，再计时单次 HTTP 往返(1×RTT)，避免把三次握手算进来导致延迟翻倍
+        conn.connect()
+        t0 = time.monotonic()
         conn.request("GET", "/ping")
         resp = conn.getresponse()
         resp.read(4096)
         if resp.status == 200:
             return True, max(1, int(round((time.monotonic() - t0) * 1000)))
         if resp.status == 404:
-            # 兼容尚未升级 /ping 的老版本服务端: 回退探测 /rooms
+            # 兼容尚未升级 /ping 的老版本服务端: 回退探测 /rooms (同样只计单次 HTTP RTT)
             conn.close()
-            t0 = time.monotonic()
             conn = connect()
             conn.timeout = timeout
+            conn.connect()
+            t0 = time.monotonic()
             conn.request("GET", "/rooms")
             resp2 = conn.getresponse()
             resp2.read(MAX_BODY)
