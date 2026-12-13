@@ -1,7 +1,7 @@
 {
   "format": "galaxveil-relays-v1",
-  "version": 20261213160954,
-  "salt": "2c6da579950f4c62c5da3beea80c9abe",
-  "payload": "0h<HH7H6KH%-c7*D2c9DZEKd8tev<jhB95+z8}rdDlrfhZMF&<#6L??cbf7GZvLdvwV9Mmrw_fs5$BP2*ug%Q6(U~7bD{8f3cm9h>v|Y??$k0v@fu{r;eh*Q@U*CP=s-S2dBQ<fw=PD|KyO^rWd",
-  "sig": "e70f43431ffee1ebd75c04943537a02dd8a33b12f59c0ad4b73e9fd85975ccdb"
+  "version": 20261213163000,
+  "salt": "d79860c4ee574b506ba580c515cb7d8b",
+  "payload": "9sumGOv3Z~jXHQYiEtMiE=Xl1c*G0%($xXwYQIET&hky?ImLigCkfuI+W(4R;`PaJhpYebF6x!du78pCZYd5_8%{Mp52`03&)sp6aC62NKS5eb-!GG6I#vMm7~D8`#S8<i+F|UNtXhfngRFj%PQZ)CDW`koDI_H",
+  "sig": "57b725df36d57c9ee97d14b942e9acce62ba75302ef08e9f928da3f6d734e83c"
 }
