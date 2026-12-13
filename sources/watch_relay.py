@@ -164,7 +164,7 @@ def default_relay_nodes():
     return [{
         "id": "default",
         "url": get_default_relay().rstrip("/"),
-        "name": "亚太1",
+        "name": "亚太-香港",
         "region": "中国香港",
         "enabled": True,
     }]
