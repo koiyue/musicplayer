@@ -5,10 +5,12 @@
 抖音网页接口可能需要 Cookie / a_bogus 等签名参数; 未配置或风控时返回明确错误,
 不把空结果伪装成可用。分享链接解析不依赖签名, 可作为最稳定的入口。
 """
+import contextlib
 import html
 import json
 import os
 import re
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -36,11 +38,52 @@ _HOME_TTL = 300
 _HOME_CACHE = {}
 _STREAM_TTL = 1800
 _STREAM_CACHE = {}
+_VIDEO_CACHE = {}
+_CACHE_LOCK = threading.Lock()
 _FEED_TTL = 180
 _FEED_CACHE = {"songs": [], "ts": 0.0}
 
 
+def invalidate_stream_cache(aid=None):
+    with _CACHE_LOCK:
+        if aid is None:
+            _STREAM_CACHE.clear()
+            _VIDEO_CACHE.clear()
+        else:
+            key = str(aid)
+            _STREAM_CACHE.pop(key, None)
+            _VIDEO_CACHE.pop(key, None)
+
+
+_cookie_override = threading.local()
+
+
+@contextlib.contextmanager
+def use_cookie(ck):
+    prev = getattr(_cookie_override, "value", None)
+    _cookie_override.value = dict(ck) if isinstance(ck, dict) else {}
+    try:
+        yield
+    finally:
+        if prev is None:
+            try:
+                delattr(_cookie_override, "value")
+            except AttributeError:
+                pass
+        else:
+            _cookie_override.value = prev
+
+
+def export_cookie():
+    ck = secure_store.load_json(COOKIE_FILE)
+    if not isinstance(ck, dict) or not ck:
+        return {}
+    return {str(k): str(v) for k, v in ck.items() if k and v}
+
+
 def _load_cookie():
+    if hasattr(_cookie_override, "value"):
+        return dict(_cookie_override.value)
     ck = secure_store.load_json(COOKIE_FILE)
     return ck if isinstance(ck, dict) else {}
 
@@ -623,7 +666,8 @@ def get_stream(s):
         url = "" if "douyinvod.com" in play else play
     key = aid or url
     now = time.time()
-    rec = _STREAM_CACHE.get(key)
+    with _CACHE_LOCK:
+        rec = _STREAM_CACHE.get(key)
     if rec and now - rec[0] < _STREAM_TTL and rec[1]:
         return {"url": rec[1], "headers": {"Referer": "https://www.douyin.com/", "User-Agent": UA}}
     if not url:
@@ -634,7 +678,11 @@ def get_stream(s):
                 url = (fresh.get("extra") or {}).get("audio_url") or ""
     if not url:
         return {"error": "未取得播放地址；请粘贴分享链接重试，或配置抖音 Cookie"}
-    _STREAM_CACHE[key] = (now, url)
+    with _CACHE_LOCK:
+        if len(_STREAM_CACHE) >= 256:
+            oldest = min(_STREAM_CACHE.items(), key=lambda kv: kv[1][0])[0]
+            _STREAM_CACHE.pop(oldest, None)
+        _STREAM_CACHE[key] = (now, url)
     return {"url": url, "headers": {"Referer": "https://www.douyin.com/", "User-Agent": UA}}
 
 
@@ -646,6 +694,13 @@ def get_video(s, qn=None):
     # 旧数据里可能是 douyinvod 直链(服务端 403), 需要重新解析
     if url and "douyinvod.com" in url:
         url = ""
+    key = aid or url
+    now = time.time()
+    with _CACHE_LOCK:
+        rec = _VIDEO_CACHE.get(key)
+    if rec and now - rec[0] < _STREAM_TTL and rec[1]:
+        return {"url": rec[1],
+                "headers": {"Referer": "https://www.douyin.com/", "User-Agent": UA}}
     if not url:
         detail = _fetch_detail(_extract_aweme_id(str(s.get("id") or "")) or aid)
         if detail:
@@ -654,6 +709,11 @@ def get_video(s, qn=None):
                 url = str((fresh.get("extra") or {}).get("video_url") or "")
     if not url:
         return {"error": "未取得视频地址"}
+    with _CACHE_LOCK:
+        if len(_VIDEO_CACHE) >= 256:
+            oldest = min(_VIDEO_CACHE.items(), key=lambda kv: kv[1][0])[0]
+            _VIDEO_CACHE.pop(oldest, None)
+        _VIDEO_CACHE[key] = (now, url)
     return {"url": url,
             "headers": {"Referer": "https://www.douyin.com/", "User-Agent": UA}}
 

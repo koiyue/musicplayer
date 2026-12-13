@@ -2,6 +2,7 @@
 """QQ音乐音源: 免登录搜索/歌单; 播放地址用 vkey.GetVkeyServer.CgiGetVkey(返回 purl).
 VIP/付费曲 purl 为空 -> 前端灰显.
 登录: 官方扫码接口(ptlogin2)已风控 403, 采用手动粘贴 Cookie(uin+qm36+music_key/skey)."""
+import contextlib
 import contextvars
 import gzip
 import hashlib
@@ -26,14 +27,45 @@ COOKIE_FILE = os.path.join(DATA_DIR, "qq_cookie.json")
 
 QQ_HEADERS = {"Referer": "https://y.qq.com/", "Origin": "https://y.qq.com"}
 # 登录后可携带的 cookie 键(y.qq.com 实际字段: uin + qm_keyst/qqmusic_key 为取流凭证)
-_CK_KEYS = ("uin", "euin", "qm_keyst", "qqmusic_key", "music_key", "qm36", "skey",
+_CK_KEYS = ("uin", "p_uin", "luin", "wxuin", "euin", "qm_keyst", "qqmusic_key",
+            "music_key", "qm36", "skey", "psrf_musickey_createtime",
             "RKD", "RK", "music_ignore_pskey", "psrf_qqaccess_token", "ptcz",
             "login_type", "tmeLoginType")
+# 微信登录只写 wxuin/p_uin/luin, 需要回退成 uin
+_UIN_ALIASES = ("p_uin", "luin", "wxuin")
 # 取流必需的密钥键(任一即可)
 _KEY_KEYS = ("qqmusic_key", "qm_keyst", "music_key", "skey", "qm36")
 
 
+_cookie_override = threading.local()
+
+
+@contextlib.contextmanager
+def use_cookie(ck):
+    prev = getattr(_cookie_override, "value", None)
+    _cookie_override.value = dict(ck) if isinstance(ck, dict) else {}
+    try:
+        yield
+    finally:
+        if prev is None:
+            try:
+                delattr(_cookie_override, "value")
+            except AttributeError:
+                pass
+        else:
+            _cookie_override.value = prev
+
+
+def export_cookie():
+    ck = secure_store.load_json(COOKIE_FILE)
+    if not isinstance(ck, dict) or not ck.get("uin"):
+        return {}
+    return {k: str(v) for k, v in ck.items() if k in _CK_KEYS and v}
+
+
 def _load_cookie():
+    if hasattr(_cookie_override, "value"):
+        return dict(_cookie_override.value)
     ck = secure_store.load_json(COOKIE_FILE)
     return ck if isinstance(ck, dict) else {}
 
@@ -51,10 +83,31 @@ def _headers(cookie=None):
 
 
 def _uin():
-    """登录 uin(数字, 去掉前导 u/0); 未登录返回 '0'."""
-    u = str(_load_cookie().get("uin") or "")
-    u = u.lstrip("u").lstrip("0")
+    """登录 uin(去掉 uin 前缀 u/o 与补位 0); 未登录返回 '0'.
+
+    微信登录的 uin 若缺失, 依次回退 p_uin/luin/wxuin。
+    """
+    ck = _load_cookie()
+    u = str(ck.get("uin") or "")
+    if not u:
+        for k in _UIN_ALIASES:
+            if ck.get(k):
+                u = str(ck[k])
+                break
+    m = re.match(r"^[ouOU]0*(\d+)$", u.strip())
+    u = m.group(1) if m else u.strip()
     return u or "0"
+
+
+def _with_uin(ck):
+    """补齐 uin: 微信登录态可能只有 wxuin/p_uin/luin."""
+    ck = dict(ck or {})
+    if not ck.get("uin"):
+        for k in _UIN_ALIASES:
+            if ck.get(k):
+                ck["uin"] = ck[k]
+                break
+    return ck
 
 
 def _gtk_from(skey):
@@ -89,6 +142,7 @@ def _parse_cookie(raw):
 
 
 def _save_cookie(ck):
+    ck = _with_uin(ck)
     if not (ck.get("uin") and any(ck.get(k) for k in _KEY_KEYS)):
         return False
     secure_store.save_json(COOKIE_FILE, ck)
@@ -105,9 +159,9 @@ def manual_cookie(raw):
     raw = (raw or "").strip()
     if not raw:
         return {"error": "cookie 为空"}
-    ck = _parse_cookie(raw)
+    ck = _with_uin(_parse_cookie(raw))
     if not ck.get("uin"):
-        return {"error": "未解析到 uin, 请粘贴完整 Cookie(含 uin= 与 qqmusic_key=/qm_keyst=)"}
+        return {"error": "未解析到 uin/wxuin, 请粘贴完整 Cookie(含 uin= 与 qqmusic_key=/qm_keyst=)"}
     if not any(ck.get(k) for k in _KEY_KEYS):
         return {"error": "未解析到 qqmusic_key/qm_keyst 等取流密钥, 登录信息不完整"}
     return {"ok": _save_cookie(ck), "logged_in": bool(_cookie_str())}
@@ -611,6 +665,36 @@ def get_stream(s):
         return {"error": "该曲目需要VIP或付费" + ("(Cookie 可能失效)" if ck else "")}
     except Exception as e:
         return {"error": "获取播放地址失败: %s" % e}
+
+
+def hq_purl(songmid, quality="M800"):
+    """只取指定音质的播放地址(不下载、不播放), 用于判定账号会员权益.
+
+    匿名通常取不到 320k/无损的 purl; 登录且有会员时才有值.
+    """
+    mid = str(songmid or "")
+    if not mid:
+        return ""
+    guid = _guid()
+    ck = _cookie_str()
+    uin = _uin()
+    gk = _gtk_login() if ck else _gtk()
+    name = "%s%s%s.%s" % (quality, mid, mid, "flac" if quality.startswith("F") else "mp3")
+    data = {"req_0": {"module": "vkey.GetVkeyServer", "method": "CgiGetVkey",
+                      "param": {"guid": guid, "songmid": [mid], "songtype": [0],
+                                "filename": [name], "uin": uin,
+                                "loginflag": 1, "platform": "20"}},
+            "comm": {"uin": uin, "format": "json", "ct": 24, "cv": 0}}
+    url = ("https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&g_tk=%d&loginUin=%s"
+           "&hostUin=0&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json"
+           "&needNewCode=0&data=%s" % (gk, uin, urllib.parse.quote(json.dumps(data))))
+    try:
+        j = http_get(url, headers=_headers(ck), timeout=6, attempts=1)
+        d = (j.get("req_0") or {}).get("data") or {}
+        items = d.get("midurlinfo") or []
+        return str(items[0].get("purl") or "") if items else ""
+    except Exception:
+        return ""
 
 
 def get_lyrics(s):

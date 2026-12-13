@@ -88,6 +88,12 @@ if ($apk) {
     Copy-Item $apk.FullName (Join-Path $dist $apk.Name) -Force
     Write-Host "构建成功: $($apk.FullName)" -ForegroundColor Green
     Write-Host "已复制到: $(Join-Path $dist $apk.Name)" -ForegroundColor Green
+    # 清理旧版产物: dist 下仅保留本次打包的这一个 APK
+    $oldApks = @(Get-ChildItem $dist -Filter *.apk -File | Where-Object { $_.Name -ne $apk.Name })
+    foreach ($old in $oldApks) {
+        Remove-Item -LiteralPath $old.FullName -Force
+        Write-Host "已清理旧版: $($old.Name)" -ForegroundColor DarkGray
+    }
 } else {
     Write-Host "构建结束，但未找到 APK，请检查上面的输出。" -ForegroundColor Yellow
 }

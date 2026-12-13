@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """MusicHub 入口: 起本地服务 + pywebview(Edge WebView2) 窗口.
 
-窗口约定: 无边框(frameless) + 前端自绘米哈游风格标题栏; 铺满工作区, 不可调整大小.
+窗口约定: 无边框(frameless) + 前端自绘米哈游风格标题栏; 居中窗口化启动, 支持拖动、缩放与最大化/还原.
 WebView2 原生继承 Edge 的 Windows 触控支持(惯性滚动、Pointer Events).
 """
 import base64
@@ -53,7 +53,7 @@ import ctypes.wintypes as wt
 
 import webview
 
-from sources import server, smtc
+from sources import desktop_glass, server, smtc
 
 try:
     # 系统媒体卡片显示 MusicHub 而非"未知应用"; 必须在窗口创建前设置。
@@ -70,8 +70,9 @@ except Exception as _desktop_lyrics_import_error:
     DesktopLyrics = None
 
 PORT = server.free_port(8787)
-URL = "http://127.0.0.1:%d/" % PORT
-TITLE = "MusicHub"
+URL = server.entry_url(PORT)
+URL_SAFE_LOG = "http://127.0.0.1:%d/app/<random>/" % PORT
+TITLE = "Galaxveil"
 
 _user32 = ctypes.windll.user32
 _hwnd_cache = {}
@@ -162,10 +163,100 @@ def _find_hwnd():
     return _hwnd_cache.get("h")
 
 
+_WIN_STATE = {"maximized": False, "restore_rect": None}
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("rcMonitor", wt.RECT),
+        ("rcWork", wt.RECT),
+        ("dwFlags", wt.DWORD),
+    ]
+
+
 def _work_area():
     rect = wt.RECT()
     _user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)  # SPI_GETWORKAREA
     return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+
+
+def _window_work_area(hwnd):
+    """获取窗口所在显示器的可用工作区(避开任务栏, 支持多显示器)."""
+    try:
+        _user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+        _user32.MonitorFromWindow.restype = wt.HANDLE
+        _user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.POINTER(_MONITORINFO)]
+        _user32.GetMonitorInfoW.restype = wt.BOOL
+        mon = _user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+        if mon:
+            mi = _MONITORINFO()
+            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+            if _user32.GetMonitorInfoW(mon, ctypes.byref(mi)):
+                r = mi.rcWork
+                return r.left, r.top, r.right - r.left, r.bottom - r.top
+    except Exception:
+        pass
+    return _work_area()
+
+
+def _default_window_rect(hwnd=None):
+    """计算居中窗口化默认尺寸(物理像素, 按当前 DPI 适配, 不铺满全屏)."""
+    wx, wy, ww, wh = _window_work_area(hwnd) if hwnd else _work_area()
+    scale = 1.0
+    if hwnd:
+        try:
+            dpi = _user32.GetDpiForWindow(hwnd)
+            if dpi:
+                scale = dpi / 96.0
+        except Exception:
+            pass
+    min_w = min(int(860 * scale), max(400, ww - 40))
+    min_h = min(int(580 * scale), max(320, wh - 40))
+    target_w = min(int(1280 * scale), int(ww * 0.82))
+    target_h = min(int(820 * scale), int(wh * 0.84))
+    w = max(min_w, target_w)
+    h = max(min_h, target_h)
+    x = wx + max(0, (ww - w) // 2)
+    y = wy + max(0, (wh - h) // 2)
+    return x, y, w, h
+
+
+def _apply_window_corner(hwnd, rounded=True):
+    """Win11 下给无边框窗口开启原生圆角与阴影; 最大化时切回直角."""
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        pref = ctypes.c_int(2 if rounded else 1)  # DWMWCP_ROUND=2, DWMWCP_DONOTROUND=1
+        dwmapi.DwmSetWindowAttribute(wt.HWND(hwnd), 33, ctypes.byref(pref), ctypes.sizeof(pref))
+    except Exception:
+        pass
+
+
+def _find_main_form():
+    """获取主窗口 WinForms Form 对象, 供 UI 线程调度 Win32 拖拽/缩放消息."""
+    try:
+        from webview.platforms.winforms import BrowserView
+        w = _main_window.get("win")
+        uid = getattr(w, "uid", None)
+        form = BrowserView.instances.get(uid) if uid is not None else None
+        if form is None and BrowserView.instances:
+            form = next(iter(BrowserView.instances.values()))
+        return form
+    except Exception:
+        return None
+
+
+def _ui_begin_invoke(fn):
+    """在 WinForms UI 线程异步执行 Win32 窗口操作; 失败时回退当前线程."""
+    form = _find_main_form()
+    if form is not None:
+        try:
+            from System import Action
+            form.BeginInvoke(Action(fn))
+            return
+        except Exception:
+            pass
+    fn()
 
 
 # ---------------- 任务托盘 ----------------
@@ -192,15 +283,19 @@ def _icon_path():
     return None
 
 
-def _load_app_icon():
-    """从 assets/app.ico 加载 HICON, 失败返回 None."""
+def _load_app_icon(cx=0, cy=0):
+    """从 assets/app.ico 加载 HICON, 失败返回 None.
+
+    cx/cy 为 0 时由系统按大图标尺寸取帧; 托盘这类小尺寸调用必须显式传
+    SM_CXSMICON/SM_CYSMICON, 否则会拿大帧再被系统缩一次, 显示发糊.
+    """
     p = _icon_path()
     if not p:
         return None
     _user32.LoadImageW.restype = wt.HICON
     _user32.LoadImageW.argtypes = [wt.HINSTANCE, ctypes.c_wchar_p, ctypes.c_uint,
                                    ctypes.c_int, ctypes.c_int, ctypes.c_uint]
-    return _user32.LoadImageW(0, p, IMAGE_ICON, 0, 0, LR_LOADFROMFILE) or None
+    return _user32.LoadImageW(0, p, IMAGE_ICON, int(cx), int(cy), LR_LOADFROMFILE) or None
 
 
 class _NID(ctypes.Structure):
@@ -266,8 +361,43 @@ ctypes.windll.kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
 ctypes.windll.kernel32.GetModuleHandleW.restype = wt.HINSTANCE
 ctypes.windll.kernel32.GetCurrentThreadId.restype = wt.DWORD
 
+# 托盘菜单必须先让 owner 成为前台窗口, 否则菜单能弹出来但鼠标点击会被当成"取消":
+# 表现就是菜单一闪而过、命令不下发(应用就表现为"点了没反应")。
+_user32.GetForegroundWindow.restype = wt.HWND
+_user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+_user32.GetWindowThreadProcessId.restype = wt.DWORD
+_user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
+_user32.AttachThreadInput.restype = wt.BOOL
+_user32.BringWindowToTop.argtypes = [wt.HWND]
+_user32.BringWindowToTop.restype = wt.BOOL
+
 _shell32.Shell_NotifyIconW.argtypes = [wt.DWORD, ctypes.POINTER(_NID)]
 _shell32.Shell_NotifyIconW.restype = wt.BOOL
+
+
+def _force_foreground(hwnd):
+    """把 hwnd 抢到前台.
+
+    跨进程直接 SetForegroundWindow 会被系统忽略(调用方不是前台进程),
+    必须先 AttachThreadInput 到当前前台窗口所在线程, 借用它的输入状态。
+    """
+    fg = _user32.GetForegroundWindow()
+    if fg == hwnd:
+        return True
+    tid_self = ctypes.windll.kernel32.GetCurrentThreadId()
+    tid_fg = 0
+    if fg:
+        tid_fg = _user32.GetWindowThreadProcessId(fg, None)
+    attached = False
+    if tid_fg and tid_fg != tid_self:
+        attached = bool(_user32.AttachThreadInput(tid_fg, tid_self, True))
+    try:
+        _user32.BringWindowToTop(hwnd)
+        ok = bool(_user32.SetForegroundWindow(hwnd))
+    finally:
+        if attached:
+            _user32.AttachThreadInput(tid_fg, tid_self, False)
+    return ok
 
 
 def _tray_remove():
@@ -394,23 +524,50 @@ def _tray_menu():
     """在托盘窗口上弹出菜单. 托盘窗口仅作 owner, 不影响主窗口激活."""
     owner = _tray["hwnd"]
     menu = _user32.CreatePopupMenu()
-    _user32.AppendMenuW(menu, 0, 1001, "显示 MusicHub")
+    _user32.AppendMenuW(menu, 0, 1001, "显示 Galaxveil")
     _user32.AppendMenuW(menu, 0x400, 0, None)  # MF_SEPARATOR
     _user32.AppendMenuW(menu, 0, 1002, "退出")
     pt = wt.POINT()
     _user32.GetCursorPos(ctypes.byref(pt))
-    # TrackPopupMenu 要求 owner 为前台窗口并先发 WM_NULL, 否则点菜单外部不收起
-    _user32.SetForegroundWindow(owner)
+    # TrackPopupMenu 要求 owner 是前台窗口, 否则点菜单项只会被当作"取消"(返回 0)
+    prev_fg = _user32.GetForegroundWindow()
+    _force_foreground(owner)
     cmd = _user32.TrackPopupMenu(menu, 0x0000 | 0x0020 | 0x0100, pt.x, pt.y, 0, owner,
                                  None)  # LEFTALIGN|TOPALIGN|RETURNCMD
     _user32.PostMessageW(owner, 0x0000, 0, 0)  # WM_NULL: 让菜单立即收起
     _user32.DestroyMenu(menu)
+    _log("托盘菜单命令: %s" % cmd)
     if cmd == 1001:
         _tray_show()
     elif cmd == 1002:
-        h = _find_hwnd()
-        if h:
-            _user32.PostMessageW(h, 0x0010, 0, 0)  # WM_CLOSE: 走主窗口关闭流程
+        _tray_quit()
+    else:
+        # 取消菜单: 把前台还给用户原来的窗口(托盘 owner 是不可见的辅助窗口)
+        if prev_fg and prev_fg != owner and _user32.IsWindow(prev_fg):
+            _force_foreground(prev_fg)
+
+
+def _tray_quit():
+    """托盘菜单「退出」: 真正结束整个程序.
+
+    只给主窗口发 WM_CLOSE 只会关掉窗口, 后台的 HTTP 服务/托盘消息循环还在,
+    进程不会退出, 表现就是"点了退出但托盘图标还在、程序没关掉"。
+    这里先移除托盘图标、关窗口, 再直接结束进程(避免残留后台服务与 WebView2 子进程)。
+    """
+    _log("托盘退出: 结束进程")
+    _tray_remove()
+    h = _find_hwnd()
+    if h:
+        try:
+            _user32.PostMessageW(h, 0x0010, 0, 0)  # WM_CLOSE: 先让窗口正常关闭
+        except Exception:
+            pass
+
+    def _bye():
+        time.sleep(0.6)
+        os._exit(0)
+
+    threading.Thread(target=_bye, daemon=True).start()
 
 
 def _tray_wnd_proc(hwnd, msg, wparam, lparam):
@@ -476,8 +633,14 @@ def _tray_thread_main():
         _log("托盘窗口创建失败(0x%X)" % ctypes.get_last_error())
         return
     _tray["hwnd"] = hwnd
+    # 0 尺寸但必须保持「可见」: 不可见窗口无法成为前台窗口, 托盘菜单就会出现
+    # "能弹出来、但点菜单项没反应"(点击被当成取消)
+    _user32.ShowWindow(hwnd, 8)  # SW_SHOWNA: 显示但不激活
 
-    hicon = _load_app_icon()
+    # 托盘取系统小图标尺寸的帧, 避免大帧被系统二次缩放导致发糊
+    sm_cx = _user32.GetSystemMetrics(49)  # SM_CXSMICON
+    sm_cy = _user32.GetSystemMetrics(50)  # SM_CYSMICON
+    hicon = _load_app_icon(sm_cx, sm_cy) or _load_app_icon()
     if not hicon:
         _user32.LoadIconW.restype = wt.HICON
         _user32.LoadIconW.argtypes = [wt.HINSTANCE, ctypes.c_void_p]
@@ -489,7 +652,7 @@ def _tray_thread_main():
     nid.uFlags = 0x1 | 0x2 | 0x4  # NIF_MESSAGE|NIF_ICON|NIF_TIP
     nid.uCallbackMessage = WM_TRAY
     nid.hIcon = hicon
-    nid.szTip = "MusicHub"
+    nid.szTip = "Galaxveil"
     if not _shell32.Shell_NotifyIconW(0, ctypes.byref(nid)):  # NIM_ADD
         _log("托盘图标注册失败(0x%X)" % ctypes.get_last_error())
         return
@@ -498,12 +661,17 @@ def _tray_thread_main():
     _log("托盘图标已就绪")
     # 应用图标同步给主窗口(任务栏显示), 稍后主窗口才存在
     def _sync_icon():
+        big = _load_app_icon(_user32.GetSystemMetrics(11), _user32.GetSystemMetrics(12))
+        small = _load_app_icon(sm_cx, sm_cy)
         for _ in range(20):
             time.sleep(0.3)
             h = _find_hwnd()
-            if h and hicon:
-                _user32.SendMessageW(h, 0x007F, 1, hicon)  # WM_SETICON, ICON_BIG
-                _user32.SendMessageW(h, 0x007F, 0, hicon)  # ICON_SMALL
+            if h and (big or small):
+                # 大/小图标各用对应尺寸的帧, 任务栏与标题栏都不会被缩放糊掉
+                if big:
+                    _user32.SendMessageW(h, 0x007F, 1, big)  # WM_SETICON, ICON_BIG
+                if small:
+                    _user32.SendMessageW(h, 0x007F, 0, small)  # ICON_SMALL
                 break
     threading.Thread(target=_sync_icon, daemon=True).start()
 
@@ -522,10 +690,25 @@ def _setup_tray():
 # 应用内登录配置: 官方页面跑在真实 WebView2 里, 自行完成验证码/设备校验,
 # 登录态落在 WebView2 Cookie 中, 回收后交给后端保存(绕开纯接口风控)。
 _QQ_KEY_KEYS = ("qqmusic_key", "qm_keyst", "music_key", "skey", "qm36")
+# 微信登录 y.qq.com 时不一定会写 uin, 只写 wxuin/p_uin/luin, 这些同样视为账号标识
+_QQ_UIN_KEYS = ("uin", "p_uin", "luin", "wxuin")
 _INAPP_LOGIN = {
-    "netease": {
-        "title": "网易云音乐登录",
-        "url": "https://music.163.com/#/login",
+    # 网易云: 官方登录页在后台预加载, 就绪后只显示对应的登录卡片
+    "netease_qr": {
+        "title": "网易云扫码登录",
+        "url": "https://music.163.com/",
+        "size": (620, 560),
+        "hide_until_ready": ".mrc-modal-container",
+        "ready": lambda f: bool(f.get("MUSIC_U")),
+        "cookie": lambda f: "MUSIC_U=%s; NMTID=%s" % (f.get("MUSIC_U", ""),
+                                                      f.get("NMTID", "")),
+        "api": "/api/netease/manual",
+    },
+    "netease_phone": {
+        "title": "网易云手机号登录",
+        "url": "https://music.163.com/",
+        "size": (620, 540),
+        "hide_until_ready": "#captcha-login-box",
         "ready": lambda f: bool(f.get("MUSIC_U")),
         "cookie": lambda f: "MUSIC_U=%s; NMTID=%s" % (f.get("MUSIC_U", ""),
                                                       f.get("NMTID", "")),
@@ -534,7 +717,8 @@ _INAPP_LOGIN = {
     "qq": {
         "title": "QQ音乐登录",
         "url": "https://y.qq.com/",
-        "ready": lambda f: bool(f.get("uin")) and any(f.get(k) for k in _QQ_KEY_KEYS),
+        "ready": lambda f: any(f.get(k) for k in _QQ_UIN_KEYS) and any(
+            f.get(k) for k in _QQ_KEY_KEYS),
         "cookie": lambda f: "; ".join("%s=%s" % (k, v) for k, v in f.items() if v),
         "api": "/api/qq/manual",
     },
@@ -545,10 +729,22 @@ _INAPP_LOGIN = {
         "cookie": lambda f: "; ".join("%s=%s" % (k, v) for k, v in f.items() if v),
         "api": "/api/douyin/manual",
     },
+    "douyu": {
+        "title": "斗鱼登录",
+        # 直接开 passport.douyu.com/index/login 会提示「参数错误」(缺 OAuth 参数),
+        # 改为进主站后点「登录」按钮弹官方登录框, Cookie 也落在 www.douyu.com 域。
+        "url": "https://www.douyu.com/",
+        "ready": lambda f: bool(f.get("acf_uid") and (f.get("acf_auth") or f.get("acf_ltkid") or f.get("acf_stk"))),
+        "cookie": lambda f: "; ".join("%s=%s" % (k, v) for k, v in f.items() if v),
+        "api": "/api/douyu/manual",
+    },
 }
 _inapp_busy = {name: threading.Event() for name in _INAPP_LOGIN}
 _inapp_login_seq = [0]
 _inapp_login_token = {}
+# 预加载状态: ready=官方登录卡片已就绪, shown=窗口已显示
+_inapp_state = {name: {"ready": False, "shown": False} for name in _INAPP_LOGIN}
+_inapp_auto_show = {name: True for name in _INAPP_LOGIN}
 
 
 _DOUYIN_LOGIN_SCRIPT = r"""
@@ -574,6 +770,27 @@ _DOUYIN_QR_TAB_SCRIPT = r"""
     }
   }
   return "no_qr_tab";
+})()
+"""
+# 斗鱼: 进主站后点顶部「登录」，弹出官方登录框（passport 直连会报参数错误）
+_DOUYU_LOGIN_SCRIPT = r"""
+(function () {
+  if (window.__MH_DY_LOGIN__) return;
+  window.__MH_DY_LOGIN__ = true;
+  var tries = 0;
+  var timer = setInterval(function () {
+    if (++tries > 40) { clearInterval(timer); return; }
+    var nodes = document.querySelectorAll("a, span, div, button, li");
+    for (var i = 0; i < nodes.length; i++) {
+      var t = ((nodes[i].textContent) || "").trim();
+      if ((t === "登录" || t === "登录/注册" || t === "登录 / 注册") &&
+          nodes[i].children.length === 0) {
+        nodes[i].click();
+        clearInterval(timer);
+        return;
+      }
+    }
+  }, 600);
 })()
 """
 _inapp_windows = {}       # source -> (Window, queue.Queue)
@@ -853,6 +1070,665 @@ def _douyin_search_items(payloads):
     return out
 
 
+def _webview_cookies_for(win, urls):
+    """按指定站点读取 WebView2 Cookie(不依赖窗口当前 URL).
+
+    pywebview 的 win.get_cookies() 底层是 CookieManager.GetCookiesAsync(self.url),
+    只返回「当前 URL 所属域」的 Cookie。微信登录 QQ 音乐时会先跳到
+    open.weixin.qq.com, 此时 y.qq.com 的 uin/qm_keyst 取不到, 表现为
+    「扫码登录成功但无法自动提取」。这里改为主动查询登录相关站点。
+    """
+    wv = getattr(getattr(win, "native", None), "webview", None)
+    urls = [u for u in (urls or []) if u]
+    if wv is None or not urls:
+        return {}
+    try:
+        from System import Action
+        from System.Collections.Generic import List
+        from System.Threading import ManualResetEvent
+        from System.Threading.Tasks import Task
+        from Microsoft.Web.WebView2.Core import CoreWebView2Cookie
+    except Exception:
+        return {}
+
+    out = {}
+    done = ManualResetEvent(False)
+    pending = {"n": len(urls)}
+
+    def _finish():
+        pending["n"] -= 1
+        if pending["n"] <= 0:
+            done.Set()
+
+    def _collect(cookies):
+        try:
+            for c in cookies or []:
+                name = getattr(c, "Name", "")
+                value = getattr(c, "Value", "")
+                if name and value:
+                    out[str(name)] = str(value)
+        except Exception:
+            pass
+        _finish()
+
+    def _on_task(task):
+        try:
+            cookies = list(task.Result)
+        except Exception:
+            cookies = []
+        # CoreWebView2Cookie 的属性只能在 UI 线程读取
+        try:
+            wv.Invoke(Action(lambda: _collect(cookies)))
+        except Exception:
+            _finish()
+
+    def _start():
+        try:
+            manager = wv.CoreWebView2.CookieManager
+            for u in urls:
+                manager.GetCookiesAsync(u).ContinueWith(
+                    Action[Task[List[CoreWebView2Cookie]]](_on_task))
+        except Exception:
+            done.Set()
+
+    try:
+        wv.Invoke(Action(_start))
+    except Exception:
+        return {}
+    done.WaitOne(3000)
+    return out
+
+
+_login_popup_state = {"count": 0, "prev": True}
+_login_popup_lock = threading.Lock()
+
+
+# 官方登录窗口的「离屏渲染」状态: 隐藏窗口截不到帧, 需要挪到屏幕外并显示
+_NE_RENDER = {"hwnd": None}
+SWP_NOSIZE = 0x0001
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SW_SHOWNOACTIVATE = 4
+
+
+def _window_hwnd(win):
+    """取 pywebview 窗口对应的 WinForms 窗体句柄."""
+    try:
+        from webview.platforms.winforms import BrowserView
+        form = BrowserView.instances.get(getattr(win, "uid", None))
+        if form is None:
+            return None
+        return int(form.Handle.ToInt64())
+    except Exception:
+        return None
+
+
+def _ne_show_offscreen(win):
+    """把隐藏的官方登录窗口挪到屏幕外显示(不激活), 让它真正渲染.
+
+    隐藏窗口没有可见的 WebView2 表面, CDP 的 Page.captureScreenshot 拿不到帧,
+    也就没法把官方「安全验证」画到应用弹窗里。窗口只平移不改尺寸(改尺寸会让
+    页面布局错乱), 放在屏幕外用户看不到, 不激活、也不占任务栏。
+    """
+    hwnd = _window_hwnd(win)
+    if not hwnd:
+        return False
+    if _NE_RENDER.get("hwnd") == hwnd:
+        return True
+    try:
+        _user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
+                                         ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        _user32.SetWindowPos.restype = wt.BOOL
+        _user32.SetWindowPos(wt.HWND(hwnd), None, -4000, -4000, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+        _user32.ShowWindow(wt.HWND(hwnd), SW_SHOWNOACTIVATE)
+        _taskbar_tab(hwnd, False)
+        _NE_RENDER["hwnd"] = hwnd
+        return True
+    except Exception as e:
+        _log("登录窗口离屏渲染失败: %s" % e)
+        return False
+
+
+def _login_popup_guard(enable):
+    """登录期间禁止把弹窗导航交给系统浏览器.
+
+    pywebview 默认 OPEN_EXTERNAL_LINKS_IN_BROWSER=True: 登录页里 window.open /
+    target=_blank 会在系统浏览器打开。微信登录正好走这种弹窗, 扫码完成后 Cookie
+    落在外部浏览器, WebView2 配置里什么都没有, 于是「登录成功却无法自动提取」。
+    登录期间临时关闭该开关(可重入计数), 结束后恢复。
+    """
+    with _login_popup_lock:
+        if enable:
+            if _login_popup_state["count"] == 0:
+                _login_popup_state["prev"] = webview.settings.get(
+                    "OPEN_EXTERNAL_LINKS_IN_BROWSER", True)
+                webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = False
+            _login_popup_state["count"] += 1
+        else:
+            _login_popup_state["count"] = max(0, _login_popup_state["count"] - 1)
+            if _login_popup_state["count"] == 0:
+                webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = \
+                    _login_popup_state["prev"]
+
+
+def _cdp_call(win, method, params=None, timeout=15):
+    """在主窗口 WebView2 上执行一条 CDP 命令, 返回解析后的 dict(None 表示失败)."""
+    wv = getattr(getattr(win, "native", None), "webview", None)
+    if wv is None:
+        return None
+    try:
+        from System import Action
+        from System.Threading import ManualResetEvent
+    except Exception:
+        return None
+    done = ManualResetEvent(False)
+    box = {}
+
+    def _start():
+        try:
+            task = wv.CoreWebView2.CallDevToolsProtocolMethodAsync(
+                method, json.dumps(params or {}))
+        except Exception as e:
+            box["e"] = e
+            done.Set()
+            return
+
+        def _cont(t):
+            try:
+                box["r"] = t.Result
+            except Exception as e:
+                box["e"] = e
+            done.Set()
+
+        try:
+            task.ContinueWith(Action[type(task)](_cont))
+        except Exception as e:
+            box["e"] = e
+            done.Set()
+
+    try:
+        wv.Invoke(Action(_start))
+    except Exception:
+        return None
+    done.WaitOne(int(timeout * 1000))
+    raw = box.get("r")
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except Exception:
+            return None
+    return None
+
+
+def _cdp_eval(win, expression, timeout=15):
+    """在窗口主文档里执行脚本并取回结果, 不经过 pywebview 的事件门控.
+
+    pywebview 的 win.evaluate_js() 会先等窗口的 _pywebviewready 事件, 而 load_url()
+    会把它清掉; 隐藏的预加载窗口不一定能重新置位, 于是每次调用都要等满 20 秒再抛
+    "Main window failed to start"。直接走 CDP Runtime.evaluate 可以完全绕开这套机制。
+    """
+    res = _cdp_call(win, "Runtime.evaluate", {
+        "expression": expression, "returnByValue": True, "userGesture": True}, timeout)
+    if not isinstance(res, dict) or res.get("exceptionDetails"):
+        return None
+    return (res.get("result") or {}).get("value")
+
+
+def _cdp_run(win, expression, timeout=15):
+    """执行脚本并只关心是否成功(脚本本身不需要返回值时用)."""
+    res = _cdp_call(win, "Runtime.evaluate", {
+        "expression": expression, "returnByValue": True, "userGesture": True}, timeout)
+    return isinstance(res, dict) and not res.get("exceptionDetails")
+
+
+def _cdp_all_cookies(win, needle="douyu"):
+    """用 CDP 读取全部 Cookie(含 httpOnly 与各子域).
+
+    CookieManager.GetCookiesAsync(url) 只返回与该 URL 匹配的部分, 斗鱼登录后
+    acf_did / acf_jwt_token 等会落在别的子域, 漏掉后取流和发弹幕都会被拒。
+    """
+    res = _cdp_call(win, "Network.getAllCookies", {}, 10)
+    out = {}
+    for c in (res or {}).get("cookies") or []:
+        try:
+            host = str(c.get("domain") or "")
+            if needle and needle not in host:
+                continue
+            name = str(c.get("name") or "")
+            val = str(c.get("value") or "")
+        except Exception:
+            continue
+        if name and val:
+            out[name] = val
+    return out
+
+
+# 斗鱼弹幕: ws 长连接会被服务端按会话风控拒绝(chatres res=288), 但官方页面
+# 里真实输入+回车可以正常发出。这里用一个常驻隐藏窗口复用, 只在直连失败时回退。
+_douyu_page = {"win": None, "room": 0, "at": 0.0}
+_douyu_page_lock = threading.RLock()
+_douyu_page_boot = {"rid": 0}
+
+
+def _start_douyu_page_async(rid):
+    """后台建页面窗口, 避免轮询请求被 15 秒的页面加载卡住."""
+    if _douyu_page_boot.get("rid") == rid:
+        return
+
+    def _run():
+        _douyu_page_boot["rid"] = rid
+        try:
+            _douyu_page_ensure(rid)
+        except Exception:
+            pass
+        finally:
+            _douyu_page_boot["rid"] = 0
+
+    threading.Thread(target=_run, name="douyu-page-boot", daemon=True).start()
+
+
+def _douyu_page_keep(rid):
+    """只有打开直播间(弹幕轮询)时保活页面; 换房间则重建, 离开后超时自动销毁."""
+    try:
+        rid = int(rid or 0)
+    except Exception:
+        rid = 0
+    if rid <= 0:
+        return False
+    _douyu_page["at"] = time.time()
+    win = _douyu_page.get("win")
+    if win is not None and _douyu_page.get("room") == rid:
+        return True
+    if win is not None:
+        try:
+            win.destroy()
+        except Exception:
+            pass
+        _douyu_page.update({"win": None, "room": 0})
+    _start_douyu_page_async(rid)
+    return False
+
+
+def _douyu_page_release(rid=0):
+    """关闭直播间时释放页面窗口."""
+    win = _douyu_page.get("win")
+    _douyu_page.update({"win": None, "room": 0, "at": 0.0})
+    if win is not None:
+        try:
+            win.destroy()
+        except Exception:
+            pass
+    return True
+
+
+def _douyu_page_idle_loop():
+    """离开直播间后前端不再轮询, 90 秒后自动释放页面, 避免常驻占内存."""
+    while True:
+        time.sleep(30)
+        try:
+            win = _douyu_page.get("win")
+            at = _douyu_page.get("at") or 0.0
+            if win is not None and at and (time.time() - at > 90.0):
+                _log("斗鱼弹幕页面闲置, 自动释放")
+                _douyu_page_release()
+        except Exception:
+            pass
+
+# 在页面加载前挂 WebSocket 钩子: 收集官方页面收到的弹幕, 同时让发送走页面 UI。
+# 这样实时弹幕和发送共用同一个会话, 不会再互相顶掉。
+_DOUYU_DM_HOOK = r"""
+(function () {
+  try {
+    if (window.__MH_DM_HOOK__) return;
+    window.__MH_DM_HOOK__ = true;
+    window.__MH_DM__ = [];
+    window.__MH_DM_SEQ__ = 0;
+    var OW = window.WebSocket;
+    function WS(u, p) {
+      var w = new OW(u, p);
+      try {
+        w.addEventListener('message', function (e) {
+          try {
+            var s = (typeof e.data === 'string') ? e.data :
+              new TextDecoder('utf-8', {fatal: false}).decode(new Uint8Array(e.data));
+            if (s && s.indexOf('type@=chatmsg') >= 0) {
+              window.__MH_DM_SEQ__ += 1;
+              window.__MH_DM__.push({id: window.__MH_DM_SEQ__, t: String(s).slice(0, 1500)});
+              if (window.__MH_DM__.length > 300) window.__MH_DM__.splice(0, 150);
+            }
+          } catch (x) {}
+        });
+      } catch (x) {}
+      return w;
+    }
+    WS.prototype = OW.prototype;
+    WS.CONNECTING = 0; WS.OPEN = 1; WS.CLOSING = 2; WS.CLOSED = 3;
+    window.WebSocket = WS;
+  } catch (e) {}
+})();
+"""
+
+
+def _parse_douyu_dm(frame):
+    """把页面 ws 收到的 chatmsg 帧转成前端用的弹幕条目."""
+    try:
+        fields = {}
+        for seg in str(frame).replace("\x00", "").split("/"):
+            if "@=" in seg:
+                k, v = seg.split("@=", 1)
+                fields[k] = v
+        if fields.get("type") != "chatmsg":
+            return None
+        un = server.douyu._stt_unescape
+        col = str(fields.get("col") or "0")
+        return {"type": "dm",
+                "text": un(fields.get("txt") or ""),
+                "user": un(fields.get("nn") or ""),
+                "color": int(col) if col.isdigit() else 0,
+                "ts": time.time()}
+    except Exception:
+        return None
+
+
+def _douyu_page_ready(win):
+    res = _cdp_call(win, "Runtime.evaluate", {
+        "expression": "document.querySelector('.ChatSend-txt')?'y':'n'",
+        "returnByValue": True}, 6)
+    return bool(res) and (res.get("result") or {}).get("value") == "y"
+
+
+def _cdp_wait_ready(win, timeout=8.0):
+    """等窗口的 CDP 真正可用(刚创建的窗口 native 还没就绪, 直接调用会等到超时)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _cdp_call(win, "Runtime.evaluate", {
+                "expression": "1", "returnByValue": True}, 2):
+            return True
+        time.sleep(0.15)
+    return False
+
+
+def _cdp_set_cookies(win, cookies):
+    """批量注入 Cookie: 逐个 setCookie 要 22 次往返, 批量只要 1 次."""
+    items = []
+    for k, v in (cookies or {}).items():
+        if not k or not v:
+            continue
+        items.append({"name": str(k), "value": str(v), "domain": ".douyu.com",
+                      "path": "/", "secure": True, "httpOnly": False})
+    if not items:
+        return False
+    return bool(_cdp_call(win, "Network.setCookies", {"cookies": items}, 8))
+
+
+# 隐藏页只用来发弹幕: 页面自带的直播播放器一旦真播起来, 就会和主播放器双路拉流,
+# 还会在系统里抢音频会话、压低其它应用的媒体音量. 这里从两处掐死:
+# 1) CDP 阻断 HTTP-FLV/HLS 流请求, 页面根本拿不到流数据;
+# 2) 注入脚本把 play() 置空, 并把所有 media 元素静音暂停.
+_DOUYU_PAGE_SILENCE_JS = """
+(function(){
+  var mute=function(el){try{el.muted=true;el.volume=0;el.autoplay=false;if(!el.paused)el.pause();}catch(e){}};
+  var scan=function(){try{var l=document.querySelectorAll('video,audio');for(var i=0;i<l.length;i++)mute(l[i]);}catch(e){}};
+  try{
+    var p=HTMLMediaElement.prototype;
+    p.play=function(){mute(this);return Promise.resolve();};
+    Object.defineProperty(p,'volume',{configurable:true,get:function(){return 0;},set:function(){}});
+    Object.defineProperty(p,'muted',{configurable:true,get:function(){return true;},set:function(){}});
+  }catch(e){}
+  scan();
+  if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',scan,true);}
+  setInterval(scan,800);
+  try{new MutationObserver(scan).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}
+})();
+"""
+
+
+def _cdp_silence_media(win):
+    """让隐藏的斗鱼页面彻底不出声、不拉流, 只保留聊天与发送能力."""
+    _cdp_call(win, "Page.addScriptToEvaluateOnNewDocument",
+              {"source": _DOUYU_PAGE_SILENCE_JS}, 8)
+    _cdp_call(win, "Runtime.evaluate",
+              {"expression": _DOUYU_PAGE_SILENCE_JS, "returnByValue": True}, 8)
+    _cdp_call(win, "Network.enable", {}, 8)
+    _cdp_call(win, "Network.setBlockedURLs", {"urls": ["*.flv*", "*.m3u8*"]}, 8)
+
+
+def _douyu_page_ensure(rid):
+    """准备页面窗口并加载房间页, 返回可用窗口或 None."""
+    win = _douyu_page.get("win")
+    if win is not None and _douyu_page.get("room") == rid:
+        if _cdp_call(win, "Runtime.evaluate", {
+                "expression": "1", "returnByValue": True}, 3):
+            return win
+        _douyu_page["win"] = None
+    if win is not None:
+        try:
+            win.destroy()
+        except Exception:
+            pass
+        _douyu_page["win"] = None
+
+    # 直接导航到房间页(页面自己先加载), 随后再补 Cookie 并 reload, 省掉空白页等待
+    win = webview.create_window(
+        "斗鱼弹幕", "https://www.douyu.com/%d" % rid,
+        width=1080, height=760, hidden=True, focus=False)
+    if win is None:
+        return None
+    if not _cdp_wait_ready(win, 8.0):
+        _log("斗鱼弹幕页面 CDP 未就绪, 放弃")
+        try:
+            win.destroy()
+        except Exception:
+            pass
+        return None
+    # 先掐掉页面自己的播放能力(流请求 + play()), 再补 Cookie 与 reload
+    _cdp_silence_media(win)
+    try:
+        cookies = server.douyu.export_cookie() or {}
+    except Exception:
+        cookies = {}
+    if _cdp_set_cookies(win, cookies):
+        _cdp_call(win, "Page.reload", {"ignoreCache": False}, 6)
+    for _ in range(50):
+        time.sleep(0.25)
+        if _douyu_page_ready(win):
+            _douyu_page.update({"win": win, "room": rid, "at": time.time()})
+            _log("斗鱼弹幕页面已就绪: room=%s" % rid)
+            return win
+    try:
+        win.destroy()
+    except Exception:
+        pass
+    return None
+
+
+def _douyu_page_send(room_id, text):
+    """在官方页面里真实输入并回车发送弹幕(绕过 ws 会话风控)."""
+    try:
+        rid = int(room_id or 0)
+    except Exception:
+        rid = 0
+    text = str(text or "").strip()
+    if rid <= 0 or not text:
+        return {"ok": False, "error": "房间号或弹幕内容无效"}
+    with _douyu_page_lock:
+        win = _douyu_page_ensure(rid)
+        if win is None:
+            return {"ok": False, "error": "无法打开斗鱼房间页发送弹幕"}
+        _cdp_call(win, "Runtime.evaluate", {
+            "expression": "(function(){var e=document.querySelector('.ChatSend-txt');"
+                          "if(!e)return 'no';e.focus();return 'ok';})()",
+            "returnByValue": True}, 8)
+        time.sleep(0.3)
+        _cdp_call(win, "Input.insertText", {"text": text}, 8)
+        time.sleep(0.4)
+        _cdp_call(win, "Input.dispatchKeyEvent", {
+            "type": "keyDown", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13,
+            "key": "Enter", "code": "Enter", "text": "\r", "unmodifiedText": "\r"}, 8)
+        _cdp_call(win, "Input.dispatchKeyEvent", {
+            "type": "keyUp", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13,
+            "key": "Enter", "code": "Enter"}, 8)
+        for _ in range(7):
+            time.sleep(0.8)
+            res = _cdp_call(win, "Runtime.evaluate", {
+                "expression": "(document.body.innerText||'').indexOf(%s)>=0?'y':'n'"
+                              % json.dumps(text),
+                "returnByValue": True}, 6)
+            done = bool(res) and (res.get("result") or {}).get("value") == "y"
+            if done:
+                break
+        # 页面保持常驻: 复用后发送约 0.4 秒; 实时弹幕仍走原有 ws, 两者互不影响
+        _douyu_page["at"] = time.time()
+        if done:
+            return {"ok": True, "via": "page"}
+        return {"ok": False, "error": "斗鱼页面未确认弹幕发送成功"}
+
+
+def _douyu_page_poll(room_id, since=0):
+    """从常驻页面窗口取实时弹幕(与该页面的发送共用同一个会话)."""
+    try:
+        rid = int(room_id or 0)
+    except Exception:
+        rid = 0
+    try:
+        since_i = int(since or 0)
+    except Exception:
+        since_i = 0
+    if rid <= 0:
+        return None
+    win = _douyu_page.get("win")
+    if win is None or _douyu_page.get("room") != rid:
+        # 首次进入该房间: 后台准备页面, 本次先返回"连接中", 不阻塞轮询
+        _start_douyu_page_async(rid)
+        return {"ok": True, "room_id": rid, "seq": since_i, "items": [],
+                "connected": False, "state": "connecting"}
+    with _douyu_page_lock:
+        res = _cdp_call(win, "Runtime.evaluate", {
+            "expression": "JSON.stringify(window.__MH_DM__||[])",
+            "returnByValue": True}, 8)
+    if not res:
+        return {"ok": True, "room_id": rid, "seq": since_i, "items": [],
+                "connected": False, "state": "reconnecting"}
+    raw = (res.get("result") or {}).get("value")
+    try:
+        rows = json.loads(raw) if isinstance(raw, str) else []
+    except Exception:
+        rows = []
+    items = []
+    last_id = since_i
+    for row in rows:
+        try:
+            mid = int(row.get("id") or 0)
+        except Exception:
+            continue
+        if mid > last_id:
+            last_id = mid
+        if mid <= since_i:
+            continue
+        item = _parse_douyu_dm(row.get("t") or "")
+        if item:
+            item["seq"] = mid
+            items.append(item)
+    return {"ok": True, "room_id": rid, "seq": last_id, "items": items[-80:],
+            "connected": True, "state": "connected"}
+
+
+def _ne_frame_eval(win, expression):
+    """在网易云官方登录组件(跨域 iframe)里执行脚本并取回结果.
+
+    表单在 dl.reg.163.com 的 iframe 里, 页面 JS 无法跨域操作; 这里通过
+    WebView2 的 CDP 创建一个隔离世界, 由宿主直接驱动官方表单。
+    """
+    tree = _cdp_call(win, "Page.getFrameTree")
+    if not tree:
+        return None
+    frames = []
+
+    def rec(node):
+        frame = node.get("frame") or {}
+        if frame.get("id"):
+            frames.append((frame["id"], frame.get("url") or ""))
+        for child in node.get("childFrames") or []:
+            rec(child)
+
+    rec(tree.get("frameTree") or {})
+    # 优先官方登录组件所在域; 其次尝试其它子帧(iframe 重建时 url 可能短暂是 about:blank)
+    ordered = [i for i, u in frames if "dl.reg.163.com" in u]
+    ordered += [i for i, u in frames
+                if i not in ordered and "music.163.com" not in u]
+    for fid in ordered:
+        world = _cdp_call(win, "Page.createIsolatedWorld",
+                          {"frameId": fid, "worldName": "mh"})
+        ctx = (world or {}).get("executionContextId")
+        if not ctx:
+            continue
+        # 用手机号输入框确认这是登录组件所在的帧
+        probe = _cdp_call(win, "Runtime.evaluate", {
+            "expression": "!!document.querySelector('#phoneipt')",
+            "contextId": ctx,
+            "returnByValue": True,
+        })
+        if not ((probe or {}).get("result") or {}).get("value"):
+            continue
+        res = _cdp_call(win, "Runtime.evaluate", {
+            "expression": expression,
+            "contextId": ctx,
+            "returnByValue": True,
+        })
+        value = ((res or {}).get("result") or {}).get("value")
+        if isinstance(value, str):
+            try:
+                return json.loads(value)
+            except Exception:
+                return None
+        return value
+    return None
+
+
+_NE_FORM_STATUS_JS = """(function () {
+  var err = "";
+  var e = document.querySelector(".ferrorhead,.u-error,.j-error");
+  if (e) {
+    var r = e.getBoundingClientRect();
+    if (r.width && r.height) err = (e.textContent || "").trim().slice(0, 80);
+  }
+  var cap = !!document.querySelector(".yidun,[class*=captcha],[id*=captcha]");
+  return JSON.stringify({error: err, captcha: cap});
+})()"""
+
+# URS 的「同意条款」状态只体现在 span.u-zc-agree 的 u-zc-agree-select 类上
+# (模板: on-click={this.doCheckBox()} + uniteLogin.clause), input 的 checked 不参与判定。
+# 点 input 会冒泡到 span 的 doCheckBox() 再切换一次, 已勾选时反而会取消, 所以只能读类名、
+# 缺类名时点 span。
+_NE_AGREE_JS = """(function () {
+  var s = document.querySelector("span.u-zc-agree");
+  var cb = document.querySelector("input.zc-un-login");
+  if (!s && !cb) return JSON.stringify({noconsent: true});
+  if (!s) {
+    if (!cb.checked) cb.click();
+    return JSON.stringify({ok: true, agreed: !!cb.checked, clicked: true});
+  }
+  var agreed = (" " + s.className + " ").indexOf(" u-zc-agree-select ") !== -1;
+  if (agreed) return JSON.stringify({ok: true, agreed: true, clicked: false});
+  s.click();
+  return JSON.stringify({ok: true, agreed: false, clicked: true});
+})()"""
+
+_NE_AGREE_CHECK_JS = """(function () {
+  var s = document.querySelector("span.u-zc-agree");
+  if (s) {
+    return JSON.stringify({
+      ok: true,
+      agreed: (" " + s.className + " ").indexOf(" u-zc-agree-select ") !== -1
+    });
+  }
+  var cb = document.querySelector("input.zc-un-login");
+  if (cb) return JSON.stringify({ok: true, agreed: !!cb.checked});
+  return JSON.stringify({noconsent: true});
+})()"""
+
+
 class _InappLoginApi:
     """登录窗口里的最小桥: 页面状态变化推给 Python, 不暴露主窗口功能。"""
 
@@ -873,6 +1749,92 @@ def _inapp_js(source):
   window.__MH_LOGIN_READY__ = true;
   var source = %s;
   var qr = "", logged = false, timer = null;
+  // 网易云官方登录页: 后台预加载, 就绪后只显示对应卡片(扫码/手机号表单)
+  var neMode = source === "netease_qr" ? "qr" : (source === "netease_phone" ? "phone" : "");
+  var neStep = 0, neTries = 0, neAt = 0;
+  if (neMode) {
+    try {
+      if (document.body && !document.getElementById("__mh_ne_cover__")) {
+        var nCover = document.createElement("div");
+        nCover.id = "__mh_ne_cover__";
+        nCover.textContent = "正在准备官方登录…";
+        nCover.style.cssText = "position:fixed;inset:0;background:#fff;color:#8a8a8a;" +
+          "display:flex;align-items:center;justify-content:center;" +
+          "font:14px/1.6 sans-serif;z-index:2147483647";
+        document.body.appendChild(nCover);
+      }
+    } catch (e) {}
+  }
+  var neClick = function (txt) {
+    var els = document.querySelectorAll("a,span,div,button,p,li");
+    for (var i = 0; i < els.length; i++) {
+      if (((els[i].textContent) || "").trim() === txt && els[i].children.length === 0) {
+        els[i].click();
+        return true;
+      }
+    }
+    return false;
+  };
+  var neConsent = function () {
+    // 官方登录卡片要求先勾选「同意《服务条款》」
+    var scope = document.querySelector("[class*=mrc-modal-container]") || document;
+    var cb = scope.querySelector("input[type=checkbox]");
+    if (!cb) return false;
+    if (!cb.checked) cb.click();
+    return true;
+  };
+  var neCropTo = function (node) {
+    var keep = [], el = node;
+    while (el) { keep.push(el); el = el.parentElement; }
+    var kids = document.body.children;
+    for (var j = 0; j < kids.length; j++) {
+      if (keep.indexOf(kids[j]) === -1) kids[j].style.display = "none";
+    }
+    if (!document.getElementById("__mh_ne_style__")) {
+      var st = document.createElement("style");
+      st.id = "__mh_ne_style__";
+      st.textContent = "html,body{background:#fff!important;overflow:hidden!important;height:100vh!important}";
+      (document.head || document.documentElement).appendChild(st);
+    }
+    var cover = document.getElementById("__mh_ne_cover__");
+    if (cover) cover.remove();
+  };
+  var cropNetease = function () {
+    try {
+      var t = Date.now();
+      if (neMode === "qr") {
+        var modal = document.querySelector("[class*=mrc-modal-container]");
+        if (modal) {
+          neCropTo(modal);
+          // 弹窗容器出现后内部二维码可能还在渲染, 再裁一次即可
+          return;
+        }
+        if (t - neAt > 500) { neAt = t; neClick("登录"); }
+        return;
+      }
+      var box = document.getElementById("captcha-login-box");
+      var urs = document.querySelector("iframe[id^=x-URS-iframe]");
+      if (box && urs) { neCropTo(box); return; }
+      if (neStep === 0) {
+        if (neClick("登录")) { neStep = 1; neAt = t; }
+      } else if (neStep === 1 && t - neAt > 400) {
+        if (neClick("选择其他登录模式")) { neStep = 2; neAt = t; }
+      } else if (neStep === 2 && t - neAt > 400) {
+        if (neConsent()) { neStep = 3; neAt = t; }
+      } else if (neStep === 3 && t - neAt > 300) {
+        if (neClick("手机号登录/注册")) { neStep = 4; neAt = t; neTries = 0; }
+      } else if (neStep === 4) {
+        if (!box && t - neAt > 12000) {
+          neTries++;
+          neAt = t;
+          if (neTries > 4) { neStep = 0; neTries = 0; }
+          else { neClick("手机号登录/注册"); }
+        }
+      }
+      window.__MH_NE_STEP__ = neStep;
+      window.__MH_NE_TRIES__ = neTries;
+    } catch (e) {}
+  };
   var snapshot = function () {
     var out = {qr: "", logged_in: false};
     try {
@@ -924,10 +1886,11 @@ def _inapp_js(source):
         }
       } catch (e) {}
     }
+    if (neMode) cropNetease();
     send(false);
   };
   send(true);
-  timer = setInterval(tick, 1000);
+  timer = setInterval(tick, neMode ? 300 : 1000);
   document.addEventListener("click", function () { setTimeout(function () { send(false); }, 300); }, true);
 })()
 """ % json.dumps(source)
@@ -941,6 +1904,14 @@ class Api:
         h = _find_hwnd()
         if h:
             _user32.ShowWindow(h, SW_MINIMIZE)
+
+    def set_window_glass(self, enabled, dark=True):
+        try:
+            active = desktop_glass.set_window_glass(_main_window.get("win"), enabled, dark)
+        except Exception as e:
+            _log("窗口磨砂材质切换失败: %s" % e)
+            active = False
+        return {"active": active}
 
     def close(self):
         """点 X: 缩到任务托盘后台运行, 彻底退出走托盘菜单.
@@ -957,21 +1928,103 @@ class Api:
             _user32.ShowWindow(h, SW_MINIMIZE)
 
     def start_drag(self):
-        """触发 Windows 原生标题栏拖拽循环(零延迟跟手), 由系统接管直到松开."""
+        """触发 Windows 原生标题栏拖拽循环(UI 线程接管, 零延迟跟手, 支持从最大化拖出还原)."""
         h = _find_hwnd()
         if not h:
             return
-        _user32.ReleaseCapture()
-        _user32.SendMessageW(h, 0x00A1, 2, 0)  # WM_NCLBUTTONDOWN, HTCAPTION
+        pt = wt.POINT()
+        _user32.GetCursorPos(ctypes.byref(pt))
+        if _WIN_STATE.get("maximized"):
+            # 从最大化状态开始拖拽: 先还原到正常尺寸并按光标横向比例挂在鼠标下方
+            r = wt.RECT()
+            _user32.GetWindowRect(h, ctypes.byref(r))
+            cur_w = max(1, r.right - r.left)
+            ratio = max(0.15, min(0.85, (pt.x - r.left) / float(cur_w)))
+            saved = _WIN_STATE.get("restore_rect")
+            if saved and len(saved) == 4:
+                _, _, nw, nh = saved
+            else:
+                _, _, nw, nh = _default_window_rect(h)
+            nx = int(pt.x - nw * ratio)
+            ny = max(0, int(pt.y - 18))
+            _WIN_STATE["maximized"] = False
+            _user32.SetWindowPos(h, 0, nx, ny, nw, nh, 0x0004)  # NOZORDER
+            _apply_window_corner(h, True)
 
-    def reclaim_memory(self, force=False):
-        """前端主动请求回收; force=True 时执行与 60 秒定时完全相同的完整清理."""
+        lparam = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+
+        def _do():
+            try:
+                _user32.ReleaseCapture()
+                _user32.SendMessageW(h, 0x00A1, 2, lparam)  # WM_NCLBUTTONDOWN, HTCAPTION
+            except Exception:
+                pass
+
+        _ui_begin_invoke(_do)
+        return {"maximized": False}
+
+    def start_resize(self, hit):
+        """触发无边框窗口边缘/四角原生缩放(HTLEFT=10..HTBOTTOMRIGHT=17)."""
+        h = _find_hwnd()
+        if not h or _WIN_STATE.get("maximized"):
+            return
+        try:
+            hit_code = int(hit)
+        except (TypeError, ValueError):
+            return
+        if hit_code not in (10, 11, 12, 13, 14, 15, 16, 17):
+            return
+        pt = wt.POINT()
+        _user32.GetCursorPos(ctypes.byref(pt))
+        lparam = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+
+        def _do():
+            try:
+                _user32.ReleaseCapture()
+                _user32.SendMessageW(h, 0x00A1, hit_code, lparam)  # WM_NCLBUTTONDOWN
+            except Exception:
+                pass
+
+        _ui_begin_invoke(_do)
+
+    def toggle_maximize(self):
+        """切换窗口最大化(铺满当前显示器工作区, 避开任务栏)与还原."""
+        h = _find_hwnd()
+        if not h:
+            return {"maximized": False}
+        if not _WIN_STATE.get("maximized"):
+            r = wt.RECT()
+            if _user32.GetWindowRect(h, ctypes.byref(r)):
+                _WIN_STATE["restore_rect"] = (r.left, r.top, r.right - r.left, r.bottom - r.top)
+            wx, wy, ww, wh = _window_work_area(h)
+            _user32.SetWindowPos(h, 0, wx, wy, ww, wh, 0x0004)  # NOZORDER
+            _apply_window_corner(h, False)
+            _WIN_STATE["maximized"] = True
+        else:
+            saved = _WIN_STATE.get("restore_rect")
+            if saved and len(saved) == 4:
+                nx, ny, nw, nh = saved
+            else:
+                nx, ny, nw, nh = _default_window_rect(h)
+            _user32.SetWindowPos(h, 0, nx, ny, nw, nh, 0x0004)  # NOZORDER
+            _apply_window_corner(h, True)
+            _WIN_STATE["maximized"] = False
+        return {"maximized": bool(_WIN_STATE["maximized"])}
+
+    def reclaim_memory(self, force=False, gentle=False):
+        """前端主动请求回收; force=True 时执行与 60 秒定时相同的完整清理(gentle=True 避免清掉正在播放的媒体管线)."""
         if not force:
             return _reclaim_memory(False)
-        # WebView2 释放要等 3 秒, 放后台线程, 避免阻塞前端调用
-        threading.Thread(target=_reclaim_full, kwargs={"force": True},
+        # WebView2 释放要等 3 秒(强模式), 放后台线程, 避免阻塞前端调用
+        threading.Thread(target=_reclaim_full,
+                         kwargs={"force": True, "gentle": bool(gentle)},
                          daemon=True).start()
         return {"ok": True, "async": True}
+
+    def set_video_active(self, active):
+        """前端同步当前是否正在前台播放视频/一起看, 供后台 60s 内存回收分级决策."""
+        _MEM["video_active"] = bool(active)
+        return {"ok": True}
 
     def memory_stats(self):
         """返回内存占用: 主进程 + 整棵进程树(含 WebView2 子进程)合计."""
@@ -1017,7 +2070,7 @@ class Api:
         if not url.startswith(("https://www.douyin.com/", "https://www.iesdouyin.com/")):
             return {"ok": False, "error": "仅支持抖音链接"}
         win = webview.create_window(
-            "抖音 - MusicHub",
+            "抖音 - Galaxveil",
             html=("<html><head><meta charset='utf-8'></head><body style='background:#111;"
                   "color:#bbb;font-family:sans-serif;padding:24px'>正在加载抖音…</body></html>"),
             width=1100,
@@ -1174,13 +2227,339 @@ class Api:
 
     # ---------- 应用内登录(网易云/QQ, 绕开接口风控) ----------
 
-    def netease_login(self):
-        """在应用内打开网易云官方登录页，登录完成后自动回收 MUSIC_U。"""
-        return self._start_inapp_login("netease")
+    def netease_login(self, mode="phone"):
+        """显示网易云官方登录卡片: mode=phone 手机号验证码 / qr 扫码.
+
+        窗口在后台预加载(只显示官方卡片), 就绪后弹出, 登录完成自动回收 MUSIC_U。
+        """
+        source = "netease_qr" if str(mode or "").lower() == "qr" else "netease_phone"
+        with _inapp_win_lock:
+            exists = source in _inapp_windows
+        if exists:
+            _inapp_auto_show[source] = True
+            return {"started": True,
+                    "shown": _inapp_state[source]["shown"]}
+        return self._start_inapp_login(source, True, True)
+
+    def _ne_login_window(self):
+        """取(必要时启动)隐藏的网易云手机号登录窗口."""
+        with _inapp_win_lock:
+            item = _inapp_windows.get("netease_phone")
+        if item:
+            return item[0]
+        if not _inapp_busy["netease_phone"].is_set():
+            self._start_inapp_login("netease_phone", False, False)
+        return None
+
+    def _ne_consent(self, win):
+        """确保官方表单里的「同意服务条款」处于勾选状态.
+
+        以 span.u-zc-agree 的 u-zc-agree-select 类为准: 已有该类说明官方已经视为同意,
+        此时再点任何东西都会把它取消(点 input 会冒泡触发 span 的 doCheckBox 再切换一次)。
+        返回 True=已同意, False=点了但没能生效, None=表单还没就绪。
+        """
+        res = _ne_frame_eval(win, _NE_AGREE_JS)
+        if not isinstance(res, dict):
+            return None
+        if res.get("noconsent"):
+            return True
+        if res.get("agreed"):
+            return True
+        # 刚点完是异步重渲染, 稍等再读一次状态确认
+        time.sleep(0.35)
+        res = _ne_frame_eval(win, _NE_AGREE_CHECK_JS)
+        if not isinstance(res, dict):
+            return None
+        return True if res.get("noconsent") else bool(res.get("agreed"))
+
+    def netease_sms_send(self, phone):
+        """在后台官方登录组件里填手机号并点「获取验证码」, 不显示任何窗口."""
+        digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
+        if len(digits) != 11 or not digits.startswith("1"):
+            return {"error": "请输入 11 位手机号"}
+        win = self._ne_login_window()
+        if win is None:
+            return {"pending": True, "stage": "window"}
+        # 页面还没加载完时 CDP 调用会一直等到导航结束(单次最长 15 秒),
+        # 前端逐次重试就会"卡在发送中"; 用加载线程维护的就绪标记先挡住。
+        if not _inapp_state["netease_phone"]["ready"]:
+            return {"pending": True, "stage": "page"}
+        script = """(function () {
+          function setVal(el, v) {
+            try {
+              var d = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
+              if (d && d.set) d.set.call(el, v); else el.value = v;
+            } catch (e) { el.value = v; }
+            el.dispatchEvent(new Event("input", {bubbles: true}));
+            el.dispatchEvent(new Event("change", {bubbles: true}));
+          }
+          var p = document.querySelector("#phoneipt");
+          if (!p) return JSON.stringify({pending: true});
+          setVal(p, %s);
+          return JSON.stringify({ok: true});
+        })()""" % json.dumps(digits)
+        res = _ne_frame_eval(win, script)
+        if not isinstance(res, dict) or not res.get("ok"):
+            return {"pending": True, "stage": "form"}
+        # 勾选条款与点击「获取验证码」必须分两次执行: 官方组件是异步更新同意状态,
+        # 同一次脚本里连点会报「您需要同意相关条款才能获取」
+        agreed = self._ne_consent(win)
+        if agreed is None:
+            return {"pending": True, "stage": "form"}
+        if not agreed:
+            return {"error": "官方登录组件未接受服务条款，请点下方「打开官方登录窗口」"}
+        time.sleep(0.45)
+        click = """(function () {
+          var btn = document.querySelector("a.getsmscode") || document.querySelector(".getsmscode");
+          if (!btn) {
+            var links = document.querySelectorAll("a");
+            for (var i = 0; i < links.length; i++) {
+              if (((links[i].textContent) || "").trim().indexOf("获取验证码") !== -1) { btn = links[i]; break; }
+            }
+          }
+          if (!btn) return JSON.stringify({pending: true});
+          btn.click();
+          return JSON.stringify({ok: true});
+        })()"""
+        res = _ne_frame_eval(win, click)
+        if not isinstance(res, dict) or not res.get("ok"):
+            return {"pending": True, "stage": "form"}
+        # 官方组件可能要求滑动验证 / 提示发送过于频繁, 这里回传给前端
+        time.sleep(1.2)
+        st = _ne_frame_eval(win, _NE_FORM_STATUS_JS) or {}
+        if st.get("captcha"):
+            return {"captcha": True}
+        if st.get("error"):
+            return {"error": st["error"]}
+        return res
+
+    def netease_sms_login(self, phone, code):
+        """在后台官方登录组件里填验证码并点「登录」; 成功后由 Cookie 轮询自动保存."""
+        digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
+        code = "".join(ch for ch in str(code or "") if ch.isdigit())
+        if len(digits) != 11:
+            return {"error": "请输入 11 位手机号"}
+        if len(code) < 4:
+            return {"error": "请输入短信验证码"}
+        win = self._ne_login_window()
+        if win is None:
+            return {"pending": True, "stage": "window"}
+        if not _inapp_state["netease_phone"]["ready"]:
+            return {"pending": True, "stage": "page"}
+        script = """(function () {
+          function setVal(el, v) {
+            try {
+              var d = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
+              if (d && d.set) d.set.call(el, v); else el.value = v;
+            } catch (e) { el.value = v; }
+            el.dispatchEvent(new Event("input", {bubbles: true}));
+            el.dispatchEvent(new Event("change", {bubbles: true}));
+          }
+          var p = document.querySelector("#phoneipt");
+          var c = document.querySelector("input[name=phonecode]");
+          if (!p || !c) return JSON.stringify({pending: true});
+          setVal(p, %s);
+          setVal(c, %s);
+          return JSON.stringify({ok: true});
+        })()""" % (json.dumps(digits), json.dumps(code))
+        res = _ne_frame_eval(win, script)
+        if not isinstance(res, dict) or not res.get("ok"):
+            return {"pending": True, "stage": "form"}
+        # 登录同样受条款勾选约束, 且同意状态异步生效: 先确认勾选, 稍等再点登录
+        agreed = self._ne_consent(win)
+        if agreed is None:
+            return {"pending": True, "stage": "form"}
+        if not agreed:
+            return {"error": "官方登录组件未接受服务条款，请点下方「打开官方登录窗口」"}
+        time.sleep(0.4)
+        click = """(function () {
+          var btn = document.querySelector("a.u-loginbtn");
+          if (!btn) return JSON.stringify({pending: true});
+          btn.click();
+          return JSON.stringify({ok: true});
+        })()"""
+        res = _ne_frame_eval(win, click)
+        if not isinstance(res, dict) or not res.get("ok"):
+            return {"pending": True, "stage": "form"}
+        # 验证码错误等提示直接回传给前端
+        time.sleep(1.5)
+        st = _ne_frame_eval(win, _NE_FORM_STATUS_JS) or {}
+        if st.get("error"):
+            return {"error": st["error"]}
+        if st.get("captcha"):
+            return {"captcha": True}
+        return res
+
+    def netease_captcha_frame(self):
+        """把官方登录窗口当前的画面(含安全验证弹窗)取成图片给前端显示.
+
+        隐藏窗口截不到帧, 所以第一次调用时会把窗口挪到屏幕外并显示(不激活、无任务栏按钮),
+        由前端把这张图当作"验证窗口", 用户在上面拖动滑块后, 通过 netease_captcha_input
+        把鼠标动作原样转发回官方页面。
+        """
+        with _inapp_win_lock:
+            item = _inapp_windows.get("netease_phone")
+        if not item:
+            return {"ready": False}
+        win = item[0]
+        if not _inapp_state["netease_phone"]["ready"]:
+            return {"ready": False}
+        metrics = _cdp_call(win, "Page.getLayoutMetrics", timeout=8) or {}
+        view = metrics.get("cssLayoutViewport") or {}
+        w = float(view.get("clientWidth") or 620)
+        h = float(view.get("clientHeight") or 540)
+        # 隐藏窗口也能出帧(实测 1.9~4 秒), 取不到时返回空, 前端下一轮会再要
+        shot = _cdp_call(win, "Page.captureScreenshot", {"format": "png"}, timeout=8) or {}
+        data = shot.get("data") or ""
+        st = _ne_frame_eval(win, _NE_FORM_STATUS_JS) or {}
+        return {"ready": True,
+                "data": ("data:image/png;base64," + data) if data else "",
+                "w": w, "h": h,
+                "captcha": bool(st.get("captcha")),
+                "error": st.get("error") or ""}
+
+    def netease_captcha_input(self, kind, x, y):
+        """把应用里的鼠标动作转发到官方登录窗口(坐标是页面 CSS 像素)."""
+        with _inapp_win_lock:
+            item = _inapp_windows.get("netease_phone")
+        if not item:
+            return {"ok": False}
+        win = item[0]
+        mtype = {"down": "mousePressed", "move": "mouseMoved",
+                 "up": "mouseReleased"}.get(str(kind or "").lower())
+        if not mtype:
+            return {"ok": False}
+        try:
+            px, py = float(x), float(y)
+        except Exception:
+            return {"ok": False}
+        params = {"type": mtype, "x": px, "y": py, "button": "left",
+                  "buttons": 0 if mtype == "mouseReleased" else 1,
+                  "clickCount": 0 if mtype == "mouseMoved" else 1}
+        res = _cdp_call(win, "Input.dispatchMouseEvent", params, timeout=8)
+        return {"ok": isinstance(res, dict)}
+
+    def netease_qr_image(self):
+        """从后台官方登录卡片里取出二维码(canvas → dataURL), 供前端直接显示。
+
+        二维码窗口始终隐藏, 前端只拿图片, 用户不会看到任何网页窗口。
+        """
+        with _inapp_win_lock:
+            item = _inapp_windows.get("netease_qr")
+        if not item:
+            # 还没预加载就顺手启动(隐藏), 下次轮询即可拿到图片
+            if not _inapp_busy["netease_qr"].is_set():
+                self._start_inapp_login("netease_qr", False, False)
+            return {"data": "", "ready": False}
+        win = item[0]
+        # 页面还在加载时不要碰 evaluate_js: 它会阻塞到导航结束(实测 7 秒),
+        # 前端每 1.2 秒轮询一次会被卡住。登录卡片就绪标记由加载线程维护。
+        if not _inapp_state["netease_qr"]["ready"]:
+            return {"data": "", "ready": False}
+        data = self._ne_qr_data(win)
+        return {"data": data, "ready": bool(data)}
+
+    @staticmethod
+    def _ne_qr_data(win):
+        """读取官方登录卡片里的二维码(优先 canvas, 回退 data URL 图片)."""
+        script = r"""
+(function () {
+  try {
+    var cs = document.querySelectorAll(".mrc-modal-container canvas");
+    for (var i = 0; i < cs.length; i++) {
+      if (cs[i].width >= 120) {
+        var d = cs[i].toDataURL("image/png");
+        if (d && d.length > 1000) return d;
+      }
+    }
+    var imgs = document.querySelectorAll(".mrc-modal-container img");
+    for (var j = 0; j < imgs.length; j++) {
+      var s = imgs[j].src || "";
+      if (s.indexOf("data:image") === 0 && s.length > 2000) return s;
+    }
+  } catch (e) {}
+  return "";
+})()
+"""
+        data = _cdp_eval(win, script, timeout=8)
+        return data if isinstance(data, str) else ""
+
+    def netease_qr_refresh(self):
+        """重新生成一张官方二维码: 官方卡片没有刷新按钮, 但点一次「登录」入口
+        会重建卡片并换新码(实测约 1~2 秒出图, 不会叠加多个弹窗)。
+        """
+        with _inapp_win_lock:
+            item = _inapp_windows.get("netease_qr")
+        if not item:
+            if not _inapp_busy["netease_qr"].is_set():
+                self._start_inapp_login("netease_qr", False, False)
+            return {"data": "", "ready": False, "refreshed": False}
+        win = item[0]
+        if not _inapp_state["netease_qr"]["ready"]:
+            return {"data": "", "ready": False, "refreshed": False}
+        old = self._ne_qr_data(win)
+        script = r"""
+(function () {
+  var els = document.querySelectorAll("a,span,div,button,p,li");
+  for (var i = 0; i < els.length; i++) {
+    if (((els[i].textContent) || "").trim() === "登录" && els[i].children.length === 0) {
+      els[i].click();
+      return "clicked";
+    }
+  }
+  return "missing";
+})()
+"""
+        clicked = _cdp_eval(win, script, timeout=8)
+        if clicked != "clicked":
+            return {"data": old, "ready": bool(old), "refreshed": False}
+        # 等官方组件重建二维码, 拿到与旧图不同的内容即可返回
+        deadline = time.time() + 6
+        while time.time() < deadline:
+            time.sleep(0.3)
+            data = self._ne_qr_data(win)
+            if data and data != old:
+                return {"data": data, "ready": True, "refreshed": True}
+        # 兜底: 点「登录」没能换出新码时, 重载隐藏页让官方重新生成(约 10 秒)
+        try:
+            win.load_url(_INAPP_LOGIN["netease_qr"]["url"])
+        except Exception:
+            return {"data": old, "ready": bool(old), "refreshed": False}
+        # 重载后是新文档, 需要重新注入监控脚本(否则官方卡片不会自动打开)
+        self._on_inapp_loaded("netease_qr", win, False)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            time.sleep(0.5)
+            data = self._ne_qr_data(win)
+            if data and data != old:
+                return {"data": data, "ready": True, "refreshed": True}
+        return {"data": old, "ready": bool(old), "refreshed": False}
+
+    def netease_preload(self):
+        """后台预加载扫码/手机号两个官方登录卡片, 用户点击时秒开."""
+        def _start_later(src, delay):
+            if delay:
+                time.sleep(delay)
+            with _inapp_win_lock:
+                exists = src in _inapp_windows
+            if not exists and not _inapp_busy[src].is_set():
+                self._start_inapp_login(src, False, False)
+
+        # 扫码卡片是登录弹窗的默认页签, 优先加载(用户最先看到);
+        # 手机号卡片延后 2 秒错峰, 避免两个页面同时抢带宽把二维码拖到 20 秒后
+        threading.Thread(target=_start_later,
+                         args=("netease_qr", 0), daemon=True).start()
+        threading.Thread(target=_start_later,
+                         args=("netease_phone", 2), daemon=True).start()
+        return {"ok": True}
 
     def qq_login(self):
         """在应用内打开 QQ 音乐官方页面，登录完成后自动回收 uin+取流密钥。"""
         return self._start_inapp_login("qq")
+
+    def douyu_login(self):
+        """在应用内打开斗鱼官方登录页面，登录完成后自动回收 acf_uid/acf_auth 等 Cookie。"""
+        return self._start_inapp_login("douyu")
 
     def douyin_login(self):
         """在应用内打开抖音官方页面，登录完成后自动回收 sessionid 等 Cookie。"""
@@ -1453,10 +2832,13 @@ class Api:
                 _douyin_qr["error"] = "正在拉取抖音官方登录二维码…"
             _douyin_qr["ts"] = time.time()
 
-    def _start_inapp_login(self, source, visible=True):
+    def _start_inapp_login(self, source, visible=True, auto_show=True):
+        _inapp_auto_show[source] = bool(auto_show)
         with _inapp_win_lock:
             if _inapp_busy[source].is_set():
-                return {"started": False, "message": "登录窗口已经打开了"}
+                # 已在预加载: 只把「就绪后自动显示」的开关打开, 由加载线程负责显示
+                return {"started": True, "queued": True,
+                        "shown": _inapp_state[source]["shown"]}
             _inapp_busy[source].set()
             token = _inapp_login_seq[0] + 1
             _inapp_login_seq[0] = token
@@ -1466,9 +2848,11 @@ class Api:
         return {"started": True, "visible": bool(visible)}
 
     def _inapp_login_flow(self, source, visible, token):
+        _login_popup_guard(True)
         try:
             self._inapp_login_flow_inner(source, visible, token)
         finally:
+            _login_popup_guard(False)
             with _inapp_win_lock:
                 if _inapp_login_token.get(source) == token:
                     _inapp_busy[source].clear()
@@ -1480,15 +2864,18 @@ class Api:
     def _create_inapp_window(source, visible):
         cfg = _INAPP_LOGIN[source]
         q = queue.Queue()
+        width, height = cfg.get("size") or (520, 760)
+        # hide_until_ready: 先隐藏窗口加载, 等官方登录卡片就绪后再显示
+        hidden = (not visible) or bool(cfg.get("hide_until_ready"))
         win = webview.create_window(
             cfg["title"],
             html="<html><head><meta charset='utf-8'></head><body>登录窗口准备中…</body></html>",
-            width=520,
-            height=760,
+            width=width,
+            height=height,
             resizable=True,
-            hidden=not visible,
+            hidden=hidden,
             on_top=True,
-            focus=visible,
+            focus=bool(visible) and not hidden,
             js_api=_InappLoginApi(q),
         )
         if win is None:
@@ -1499,15 +2886,35 @@ class Api:
 
     @staticmethod
     def _on_inapp_loaded(source, win, visible):
+        """给登录页注入监控脚本.
+
+        用 CDP + 重试: 隐藏窗口的 pywebview 事件(loaded/_pywebviewready)不一定置位,
+        evaluate_js 会一直等到 20 秒超时, 注入就永远失败。_inapp_js 自带幂等保护,
+        重复注入没有副作用。
+        """
+        scripts = [_inapp_js(source)]
+        if source == "douyin":
+            scripts.append(_DOUYIN_LOGIN_SCRIPT)
+            if not visible:
+                scripts.append(_DOUYIN_QR_TAB_SCRIPT)
+        elif source == "douyu" and visible:
+            scripts.append(_DOUYU_LOGIN_SCRIPT)
+
         def _fire():
-            try:
-                win.evaluate_js(_inapp_js(source))
-                if source == "douyin":
-                    win.evaluate_js(_DOUYIN_LOGIN_SCRIPT)
-                    if not visible:
-                        win.evaluate_js(_DOUYIN_QR_TAB_SCRIPT)
-            except Exception as e:
-                _log("%s: 注入登录页监控失败: %s" % (_INAPP_LOGIN[source]["title"], e))
+            deadline = time.time() + (40 if source.startswith("netease") else 20)
+            ok_once = False
+            while time.time() < deadline:
+                if _cdp_run(win, scripts[0], timeout=6):
+                    ok_once = True
+                    for extra in scripts[1:]:
+                        _cdp_run(win, extra, timeout=6)
+                    # 网易云: 注入后页面还可能被导航替换(load_url), 持续补注; 
+                    # _inapp_js 自带 __MH_LOGIN_READY__ 幂等保护, 重复注入没有副作用。
+                    if not source.startswith("netease"):
+                        return
+                time.sleep(1.5 if ok_once else 1.0)
+            if not ok_once:
+                _log("%s: 注入登录页监控失败(CDP 重试未成功)" % _INAPP_LOGIN[source]["title"])
         threading.Thread(target=_fire, daemon=True).start()
 
     def _inapp_login_flow_inner(self, source, visible, token):
@@ -1517,8 +2924,12 @@ class Api:
         except Exception as e:
             _log("%s窗口创建失败: %s" % (cfg["title"], e))
             return
-        win.events.loaded += lambda: self._on_inapp_loaded(source, win, visible)
-        if not win.events.shown.wait(20) or not win.events.loaded.wait(20):
+        # hide_until_ready 的窗口本来就不显示, 不等待 shown 事件
+        if cfg.get("hide_until_ready"):
+            started_ok = win.events.loaded.wait(30)
+        else:
+            started_ok = win.events.shown.wait(20) and win.events.loaded.wait(20)
+        if not started_ok:
             _log("%s: 登录窗口启动失败" % cfg["title"])
             return
 
@@ -1529,8 +2940,13 @@ class Api:
         except Exception as e:
             _log("%s: 打开登录页失败: %s" % (cfg["title"], e))
             return
+        # load_url 会清掉 loaded/_pywebviewready, 所以注入放到跳转之后注册;
+        # 事件不一定可靠, 再主动从一开始就尝试注入(内部带幂等保护与重试)。
+        win.events.loaded += lambda: self._on_inapp_loaded(source, win, visible)
+        self._on_inapp_loaded(source, win, visible)
 
-        deadline = time.time() + 300  # 最多等 5 分钟
+        # 预加载窗口长时间保持热态, 用户随时打开登录都能秒开
+        deadline = time.time() + (1800 if cfg.get("hide_until_ready") else 300)
         started = time.time()
         closed = threading.Event()
         cancelled = threading.Event()
@@ -1541,6 +2957,9 @@ class Api:
 
         win.events.closed += _on_closed
         seen_qr = False
+        st = _inapp_state[source]
+        st["ready"] = False
+        st["shown"] = bool(visible) and not bool(cfg.get("hide_until_ready"))
         try:
             while time.time() < deadline and not closed.is_set():
                 with _inapp_win_lock:
@@ -1548,13 +2967,28 @@ class Api:
                 if not active:
                     cancelled.set()
                     break
+                if not st["shown"]:
+                    # 后台加载完成(官方登录卡片出现)且用户已请求显示时才弹出
+                    if not st["ready"]:
+                        st["ready"] = bool(_cdp_eval(
+                            win, "!!document.querySelector(%s)"
+                            % json.dumps(cfg["hide_until_ready"]), timeout=6))
+                        if not st["ready"] and time.time() - started > 60:
+                            st["ready"] = True
+                    if st["ready"] and _inapp_auto_show.get(source, True):
+                        try:
+                            win.show()
+                        except Exception:
+                            pass
+                        st["shown"] = True
                 if source == "douyin" and not visible:
                     with _douyin_qr_lock:
                         if _douyin_qr.get("cancel"):
                             cancelled.set()
                             break
                 try:
-                    data = q.get(timeout=1.0)
+                    # 预加载窗口需要更密地轮询就绪状态, 让卡片出现后立刻弹出
+                    data = q.get(timeout=0.4 if cfg.get("hide_until_ready") else 1.0)
                 except queue.Empty:
                     data = None
                     elapsed = time.time() - started
@@ -1566,11 +3000,17 @@ class Api:
                     self._update_douyin_qr(data)
                     if data and data.get("qr"):
                         seen_qr = True
-                try:
-                    cookies = win.get_cookies() or []
-                except Exception as e:
-                    _log("%s: 读取 Cookie 失败(重试中): %s" % (cfg["title"], e))
-                    continue  # 窗口还没就绪或已被关闭
+                # 隐藏预加载窗口不会触发/已被 load_url 清掉 pywebview 的 loaded 事件,
+                # win.get_cookies() 会等满 20 秒再抛错, 把整个检测循环拖成 20 秒一轮;
+                # 隐藏窗口一律走原生 CookieManager 按站点读取。
+                if st["shown"]:
+                    try:
+                        cookies = win.get_cookies() or []
+                    except Exception as e:
+                        _log("%s: 读取 Cookie 失败(重试中): %s" % (cfg["title"], e))
+                        continue  # 窗口还没就绪或已被关闭
+                else:
+                    cookies = []
                 found = {}
                 for c in cookies:
                     # pywebview 返回 list[SimpleCookie]: 每项是 {cookie名: Morsel} 的 dict 子类,
@@ -1585,21 +3025,54 @@ class Api:
                         value = getattr(c, "value", None)
                         if name and value:
                             found[name] = value
+                if source in ("qq", "netease_qr", "netease_phone", "douyu") or not st["shown"]:
+                    # 登录页可能跳到别的域名(微信/授权页), 当前域取不到主站登录
+                    # Cookie; 主动按站点读取(当前页 Cookie 优先)
+                    if source == "qq":
+                        urls = ("https://y.qq.com/", "https://music.qq.com/",
+                                "https://open.weixin.qq.com/")
+                    elif source in ("netease_qr", "netease_phone"):
+                        urls = ("https://music.163.com/",)
+                    elif source == "douyu":
+                        # 斗鱼登录页在 passport.douyu.com, 会另写一份同名的临时
+                        # acf_auth; 取流接口只认 www.douyu.com 域下的正式 Cookie,
+                        # 拿临时值去请求会直接 403(表现为"已登录却未通过验证")。
+                        urls = ("https://www.douyu.com/",)
+                    else:
+                        urls = (cfg["url"],)
+                    extra = _webview_cookies_for(win, urls)
+                    if source == "douyu":
+                        # 用 CDP 取全量 Cookie: acf_did 等落在子域/httpOnly 上的字段
+                        # 用 CookieManager 按 URL 取会漏, 缺它们取流会 403、弹幕会 391。
+                        all_ck = _cdp_all_cookies(win)
+                        if all_ck:
+                            extra = dict(extra or {})
+                            extra.update(all_ck)
+                    if extra:
+                        if source == "douyu":
+                            found.update(extra)  # 主站正式 Cookie 覆盖登录页临时值
+                        else:
+                            extra.update(found)
+                            found = extra
                 if cfg["ready"](found):
                     # WebView2 里可能残留旧的 sessionid: 必须用页面请求验证真的登录成功
                     if source == "douyin" and not self._douyin_login_verified(win):
                         continue
                     if source == "douyin":
-                        try:
-                            ms = win.evaluate_js(
-                                "(localStorage.getItem('xmst') || localStorage.getItem('msToken') || '')")
-                            if isinstance(ms, str) and ms.strip():
-                                found["msToken"] = ms.strip().strip('"')
-                        except Exception:
-                            pass
+                        ms = _cdp_eval(
+                            win, "(localStorage.getItem('xmst') || localStorage.getItem('msToken') || '')")
+                        if isinstance(ms, str) and ms.strip():
+                            found["msToken"] = ms.strip().strip('"')
                         _log("抖音登录 Cookie 名称: %s" % ",".join(sorted(found.keys())))
+                    if source == "qq":
+                        _log("QQ音乐登录 Cookie 名称: %s" % ",".join(sorted(found.keys())))
                     self._store_inapp_cookie(source, found)
                     _log("%s登录成功，登录态已写入" % cfg["title"])
+                    if source in ("netease_qr", "netease_phone"):
+                        # 另一个预加载窗口已无意义, 顺手关掉
+                        other = ("netease_phone" if source == "netease_qr"
+                                 else "netease_qr")
+                        self._cancel_inapp_login(other)
                     break
             else:
                 _log("%s窗口已关闭或超时，未取到登录 Cookie" % cfg["title"])
@@ -1671,7 +3144,7 @@ def _log(message):
 
 
 # ---------------- 主动内存回收 ----------------
-_MEM = {"private_mb": 0.0, "last_reclaim": 0.0, "count": 0}
+_MEM = {"private_mb": 0.0, "last_reclaim": 0.0, "count": 0, "video_active": False}
 
 
 class _PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
@@ -1861,16 +3334,20 @@ def _process_tree_memory_mb():
     return total_private, total_ws, total_private_ws, len(pids)
 
 
-def _reclaim_memory(force=False):
-    """主动内存回收: GC + 释放工作集.
+def _reclaim_memory(force=False, aggressive=False):
+    """主动内存回收: 清理后端过期缓存 + 落盘一起看状态 + GC + 按需释放工作集.
 
-    只回收 Python 侧(循环引用/临时大对象); WebView2 的 V8 堆由前端
+    只回收 Python 侧(过期缓存/循环引用/临时大对象); WebView2 的 V8 堆由前端
     window.gc() 配合 --js-flags=--expose-gc 回收。
     force=True 时才 EmptyWorkingSet(会短暂把页面换出, 恢复时略卡),
-    温和回收只做 gc, 避免频繁抖动。
+    温和回收只做缓存清理与 gc, 避免频繁抖动。
     """
     import gc
     before_private, before_ws = _process_memory_mb()
+    try:
+        server.reclaim_backend_caches(aggressive=bool(aggressive))
+    except Exception:
+        pass
     try:
         gc.collect()
     except Exception:
@@ -1897,14 +3374,58 @@ def _reclaim_memory(force=False):
             "released_mb": round(max(0.0, before_ws - after_ws), 1)}
 
 
-def _reclaim_webview_memory():
-    """释放 WebView2 渲染/GPU 进程内存.
+def _is_window_visible():
+    """主窗口是否在前台可见(未最小化/未收进托盘)."""
+    try:
+        h = _find_hwnd()
+        if not h:
+            return False
+        if not _user32.IsWindowVisible(h):
+            return False
+        if _user32.IsIconic(h):
+            return False
+        return True
+    except Exception:
+        return True
 
-    WebView2 没有公开的"清缓存"接口, 但提供两条官方通道:
-      1) MemoryUsageTargetLevel=Low: 让 Chromium 切到低内存模式;
-      2) CDP Memory.simulatePressureNotification / HeapProfiler.collectGarbage:
-         主动触发内存压力回收与 JS 堆回收。
-    3 秒后恢复 Normal, 避免长期低内存模式影响视频解码与滚动流畅度。
+
+def _should_gentle_reclaim():
+    """正在播放视频或一起看房间活跃时采用温和回收(仅 JS/Python GC, 不发 Chromium 内存压力通知).
+
+    注意: 一起看房主即使把窗口切到后台/托盘, 房间音视频时钟仍在驱动全房同步,
+    因此优先保护活跃的一起看会话, 不再因最小化而误发 critical/Lv.Low 破坏 seek 索引。
+    """
+    if _MEM.get("video_active"):
+        return True
+    try:
+        room = getattr(server.WATCH, "room", None)
+        if isinstance(room, dict):
+            st = room.get("state") or {}
+            if st.get("song") and (st.get("isPlaying") or getattr(server.WATCH, "host_id", "")):
+                return True
+    except Exception:
+        pass
+    if not _is_window_visible():
+        return False
+    return False
+
+
+_GENTLE_HIGH_WATER_MB = 520.0   # 一起看/视频活跃期间进程树内存超过 520MB 时触发安全降压(Level 2)
+
+
+def _reclaim_webview_memory(gentle=False, soft_trim=False):
+    """释放 WebView2 渲染/GPU 进程内存 (三级分层策略).
+
+    Level 3 (gentle=False, 空闲/暂停且无活跃一起看):
+      1) MemoryUsageTargetLevel=Low (3s 后恢复 Normal)
+      2) CDP HeapProfiler.collectGarbage + Memory.simulatePressureNotification("critical")
+    Level 2 (gentle=True, soft_trim=True, 一起看/视频活跃但内存超 520MB 高水位):
+      1) 提前通知一起看同步层授予 6s 缓冲宽限期
+      2) 短暂切换 MemoryUsageTargetLevel=Low (1.5s 后恢复 Normal) + HeapProfiler.collectGarbage
+      3) 绝不发送 Memory.simulatePressureNotification("critical"), 配合本地磁盘分块缓存
+         保护首尾 moov/sidx 索引, 压低 GPU/DOM 内存而不破坏 seek 与一起看同步。
+    Level 1 (gentle=True, soft_trim=False, 常规一起看/视频播放):
+      仅执行 HeapProfiler.collectGarbage (V8 JS 堆回收)。
     """
     wins = list(getattr(webview, "windows", []) or [])
     if not wins:
@@ -1926,6 +3447,22 @@ def _reclaim_webview_memory():
         _MEM["wv2_last"] = "no-webview"
         return False
 
+    # 回收前通知一起看同步层续一段宽限期, 吸收 GC / Low 切换微抖动
+    try:
+        grace_ms = 6000 if soft_trim else 4000
+        wins[0].evaluate_js(
+            "window.WatchRoom && window.WatchRoom.grantBufferGrace && window.WatchRoom.grantBufferGrace(%d)"
+            % grace_ms
+        )
+    except Exception:
+        pass
+
+    use_low = (not gentle) or soft_trim
+    cdp_calls = (("HeapProfiler.collectGarbage", "{}"),) if gentle else (
+        ("HeapProfiler.collectGarbage", "{}"),
+        ("Memory.simulatePressureNotification", '{"level":"critical"}'),
+    )
+
     # CoreWebView2 只能在 UI 线程访问: 所有读写都放进 Invoke 的闭包里
     def _low():
         notes = []
@@ -1937,16 +3474,16 @@ def _reclaim_webview_memory():
         if core is None:
             _MEM["wv2_last"] = "core-null"
             return
-        try:
-            from Microsoft.Web.WebView2.Core import CoreWebView2MemoryUsageTargetLevel as Lv
-            core.MemoryUsageTargetLevel = Lv.Low
-            notes.append("level=low")
-        except Exception as e:
-            notes.append("level-fail:%s" % e)
-        for method, params in (
-            ("HeapProfiler.collectGarbage", "{}"),
-            ("Memory.simulatePressureNotification", '{"level":"critical"}'),
-        ):
+        if use_low:
+            try:
+                from Microsoft.Web.WebView2.Core import CoreWebView2MemoryUsageTargetLevel as Lv
+                core.MemoryUsageTargetLevel = Lv.Low
+                notes.append("level=soft-low" if soft_trim else "level=low")
+            except Exception as e:
+                notes.append("level-fail:%s" % e)
+        else:
+            notes.append("level=gentle-gc-only")
+        for method, params in cdp_calls:
             try:
                 core.CallDevToolsProtocolMethodAsync(method, params)
                 notes.append(method.split(".")[-1] + "=sent")
@@ -1968,8 +3505,9 @@ def _reclaim_webview_memory():
         from System import Action
         # CoreWebView2 必须在其 UI 线程访问, 通过 WinForms 控件 Invoke 切过去
         ctrl.Invoke(Action(_low))
-        time.sleep(3)
-        ctrl.Invoke(Action(_normal))
+        if use_low:
+            time.sleep(1.5 if soft_trim else 3.0)
+            ctrl.Invoke(Action(_normal))
         return True
     except Exception as e:
         _MEM["wv2_last"] = "invoke-fail:%s" % e
@@ -1979,8 +3517,8 @@ def _reclaim_webview_memory():
 _RECLAIM_LOCK = threading.Lock()
 
 
-def _reclaim_full(force=True):
-    """完整清理: 主进程 gc + 释放工作集 + WebView2 子进程释放.
+def _reclaim_full(force=True, gentle=False):
+    """完整清理: 主进程过期缓存+gc + 分层释放工作集 + WebView2 子进程释放.
 
     切换/打开播放器触发的前端回收与 60 秒定时回收走同一套逻辑, 保证效果一致。
     非阻塞: 上一次还没结束直接跳过, 避免连续切歌时堆积。
@@ -1988,8 +3526,19 @@ def _reclaim_full(force=True):
     if not _RECLAIM_LOCK.acquire(blocking=False):
         return {"ok": False, "busy": True}
     try:
-        result = _reclaim_memory(bool(force))
-        result["webview_ok"] = _reclaim_webview_memory()
+        soft_trim = False
+        if gentle:
+            try:
+                _, _, tree_pws, _ = _process_tree_memory_mb()
+                soft_trim = tree_pws >= _GENTLE_HIGH_WATER_MB
+            except Exception:
+                soft_trim = False
+        # Level 1 仅做后端缓存清理与 Python gc; Level 2 (高水位) 与 Level 3 释放工作集
+        do_empty_ws = (bool(force) and not bool(gentle)) or soft_trim
+        result = _reclaim_memory(force=do_empty_ws, aggressive=not bool(gentle))
+        result["webview_ok"] = _reclaim_webview_memory(gentle=bool(gentle), soft_trim=soft_trim)
+        result["gentle"] = bool(gentle)
+        result["soft_trim"] = bool(soft_trim)
         return result
     finally:
         _RECLAIM_LOCK.release()
@@ -2002,7 +3551,7 @@ def _start_memory_reclaimer(interval=60):
         while True:
             try:
                 time.sleep(interval)
-                result = _reclaim_full()
+                result = _reclaim_full(force=True, gentle=_should_gentle_reclaim())
                 # 首次执行后记录一次结果(成功/失败), 便于确认链路是否通
                 if first:
                     first = False
@@ -2061,7 +3610,7 @@ def _check_local_page():
         sample = response.read(512).decode("utf-8", "replace")
         if response.status != 200 or "<html" not in sample.lower():
             raise RuntimeError("首页探测返回异常 (HTTP %s)" % response.status)
-        _log("Local page self-check: HTTP %s, %s" % (response.status, URL))
+        _log("Local page self-check: HTTP %s, %s" % (response.status, URL_SAFE_LOG))
 
 
 _LOAD_HINT = (
@@ -2131,8 +3680,15 @@ def main():
             sys.stderr = sink
 
     headless = "--headless" in sys.argv or "--no-window" in sys.argv
+    # 斗鱼弹幕: ws 直连被风控拒绝时, 回退到官方页面内真实输入发送
+    # 页面窗口只在打开直播间(轮询弹幕)期间保活, 离开后自动释放
+    server.douyu_page_sender = _douyu_page_send
+    server.douyu_page_keep = _douyu_page_keep
+    server.douyu_page_release = _douyu_page_release
+    threading.Thread(target=_douyu_page_idle_loop, name="douyu-page-idle",
+                     daemon=True).start()
     server.serve(PORT)
-    _log("MusicHub server on " + URL)
+    _log("MusicHub server on " + URL_SAFE_LOG)
     _start_memory_reclaimer()
 
     if headless:
@@ -2159,7 +3715,7 @@ def main():
     try:
         _check_local_page()
     except Exception as e:
-        _log("本地页面自检失败(%s)，打开系统浏览器: %s" % (e, URL))
+        _log("本地页面自检失败(%s)，打开系统浏览器: %s" % (e, URL_SAFE_LOG))
         _shutdown_desktop_lyrics()
         try:
             webbrowser.open(URL)
@@ -2173,11 +3729,17 @@ def main():
 
     try:
         _log("WebView2 媒体会话参数: " + smtc.configure_browser_flags())
+        ix, iy, iw, ih = _default_window_rect()
         window = webview.create_window(
             TITLE,
             URL,
+            width=iw,
+            height=ih,
+            x=ix,
+            y=iy,
+            min_size=(860, 580),
             frameless=True,
-            resizable=False,
+            resizable=True,
             easy_drag=False,
             hidden=False,
             background_color="#12121a",
@@ -2189,18 +3751,24 @@ def main():
 
         def _on_loaded():
             page_loaded.set()
-            _log("WebView 页面加载完成: " + URL)
+            _log("WebView 页面加载完成: " + URL_SAFE_LOG)
 
-            # frameless 下用 Win32 铺满工作区(避开任务栏), 不依赖 maximized
-            def _fit():
+            # 窗口就绪后按当前显示器 DPI 居中定位(非全屏), 并初始化 SMTC 与图标
+            def _init_window():
                 import time
+                positioned = False
                 for _ in range(20):
-                    time.sleep(0.3)
+                    time.sleep(0.25)
                     h = _find_hwnd()
                     if not h:
                         continue
-                    x, y, w, hh = _work_area()
-                    _user32.SetWindowPos(h, 0, x, y, w, hh, 0x0004)  # NOZORDER
+                    if not positioned:
+                        x, y, w, hh = _default_window_rect(h)
+                        _WIN_STATE["maximized"] = False
+                        _WIN_STATE["restore_rect"] = (x, y, w, hh)
+                        _user32.SetWindowPos(h, 0, x, y, w, hh, 0x0004)  # NOZORDER
+                        _apply_window_corner(h, True)
+                        positioned = True
                     if not smtc.status().get("started"):
                         ok = smtc.init_window(h, window)
                         _log("原生 SMTC 初始化: %s %s" % (ok, smtc.status()))
@@ -2208,12 +3776,10 @@ def main():
                         smtc.set_window_icon(h, _load_app_icon())
                     except Exception:
                         pass
-                    r = wt.RECT()
-                    _user32.GetWindowRect(h, ctypes.byref(r))
-                    if (r.right - r.left) >= w - 4:
+                    if positioned and smtc.status().get("started"):
                         break
 
-            threading.Thread(target=_fit, daemon=True).start()
+            threading.Thread(target=_init_window, daemon=True).start()
 
         window.events.loaded += _on_loaded
         _setup_tray()
@@ -2223,7 +3789,7 @@ def main():
             # WebView2 冷启动(首次创建用户数据目录)可能要 4-8 秒, 阈值放宽到 20 秒,
             # 避免把"启动慢"误判成"加载失败"而多弹一个浏览器窗口.
             if not page_loaded.wait(20):
-                _log("WebView 页面 20 秒内未触发 loaded，改用系统浏览器: " + URL)
+                _log("WebView 页面 20 秒内未触发 loaded，改用系统浏览器: " + URL_SAFE_LOG)
                 _log(_LOAD_HINT)
                 try:
                     webbrowser.open(URL)

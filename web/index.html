@@ -3,19 +3,24 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-<title>MusicHub</title>
-<link rel="stylesheet" href="/web/style.css">
+<title>Galaxveil</title>
+<link rel="stylesheet" href="/web/style.css?v=1.0.2.25">
+<link rel="stylesheet" href="/web/ui-controls.css?v=1.0.2.28">
+<link rel="stylesheet" href="/web/bili-live.css?v=1.0.2.25">
 </head>
 <body>
 <!-- 自定义标题栏(米哈游启动器风格) -->
 <div id="titlebar">
   <div class="tb-left">
-    <span class="tb-name">MusicHub</span>
+    <span class="tb-name">Galaxveil</span>
   </div>
   <div class="tb-drag"></div>
   <div class="tb-btns">
     <button class="tb-btn" id="tb-min" title="最小化">
-      <svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 8h10" stroke="currentColor" stroke-width="1.2"/></svg>
+      <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 5h8" stroke="currentColor" stroke-width="1.2"/></svg>
+    </button>
+    <button class="tb-btn" id="tb-max" title="最大化">
+      <svg width="10" height="10" viewBox="0 0 10 10" fill="none"><rect x="1" y="1" width="8" height="8" stroke="currentColor" stroke-width="1.2"/></svg>
     </button>
     <button class="tb-btn close" id="tb-close" title="关闭">
       <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 1l8 8M9 1l-8 8" stroke="currentColor" stroke-width="1.2"/></svg>
@@ -36,15 +41,16 @@
       <div class="src-row"><button class="src-btn active" data-source="netease"><span class="dot" style="background:#ec4141"></span>网易云音乐</button><button class="src-pl" data-source="netease" title="网易云歌单"><img class="src-ic" src="/web/img/netease.png" alt=""></button></div>
       <div class="src-row"><button class="src-btn" data-source="qq"><span class="dot" style="background:#31c27c"></span>QQ音乐</button><button class="src-pl" data-source="qq" title="QQ歌单"><img class="src-ic" src="/web/img/qq.png" alt=""></button></div>
       <div class="src-row"><button class="src-btn" data-source="migu"><span class="dot" style="background:#ff5b77"></span>咪咕音乐</button><button class="src-pl" data-source="migu" title="咪咕歌单"><img class="src-ic" src="/web/img/migu.png" alt=""></button></div>
-      <div class="src-row"><button class="src-btn" data-source="bilibili"><span class="dot" style="background:#fb7299"></span>哔哩哔哩</button><button class="src-pl" data-source="bilibili" title="B站歌单"><img class="src-ic" src="/web/img/bilibili.png" alt=""></button></div>
+      <div class="src-row"><button class="src-btn" data-source="bilibili"><span class="dot" style="background:#fb7299"></span>哔哩哔哩</button><button type="button" class="src-pl" id="btn-bili-history" data-source="bilibili" title="哔哩哔哩历史记录" aria-label="哔哩哔哩历史记录"><img class="src-ic" src="/web/img/bilibili.png" alt=""></button></div>
       <div class="src-row"><button class="src-btn" data-source="douyin"><span class="dot" style="background:#000"></span>抖音</button><button class="src-pl" data-source="douyin" title="抖音歌单"><img class="src-ic" src="/web/img/douyin.png" alt="抖音"></button></div>
+      <div class="src-row"><button class="src-btn" data-source="douyu"><span class="dot" style="background:#ff5d23"></span>斗鱼直播</button><button type="button" class="src-pl" id="btn-douyu-history" data-source="douyu" title="斗鱼历史记录" aria-label="斗鱼历史记录"><img class="src-ic" src="/web/img/douyu.png" alt=""></button></div>
     </nav>
     <nav class="mine">
       <div class="nav-title">我的</div>
       <button class="mine-btn" id="btn-mylists">我的歌单</button>
       <button class="mine-btn" id="btn-queue">播放列表</button>
       <button class="mine-btn" id="btn-downloads">下载管理</button>
-      <button class="mine-btn" id="btn-room">一起听</button>
+      <button class="mine-btn" id="btn-watch">一起看</button>
       <button class="mine-btn" id="btn-settings">设置</button>
     </nav>
     <div class="sidebar-foot">
@@ -53,6 +59,7 @@
         <button class="acct-btn" id="btn-qqlogin" title="QQ音乐账号"><img class="src-ic" src="/web/img/qq.png" alt=""></button>
         <button class="acct-btn" id="btn-bililogin" title="哔哩哔哩账号"><img class="src-ic" src="/web/img/bilibili.png" alt=""></button>
         <button class="acct-btn" id="btn-douyinlogin" title="抖音 Cookie"><img class="src-ic" src="/web/img/douyin.png" alt="抖音"></button>
+        <button class="acct-btn" id="btn-douyulogin" title="斗鱼账号"><img class="src-ic" src="/web/img/douyu.png" alt="斗鱼"></button>
       </div>
     </div>
   </aside>
@@ -68,6 +75,16 @@
       </div>
       <button id="btn-search" class="go-btn">搜索</button>
     </header>
+    <div id="bili-tabs" class="bili-tabs hidden" role="tablist" aria-label="哔哩哔哩二级菜单">
+      <div class="bili-tabs-scroll" id="bili-tabs-scroll">
+        <button class="bili-tab active" type="button" role="tab" data-bili-mode="feed">个性推荐</button>
+        <button class="bili-tab" type="button" role="tab" data-bili-mode="hot">热门</button>
+        <button class="bili-tab" type="button" role="tab" data-bili-mode="short">短视频</button>
+        <button class="bili-tab" type="button" role="tab" data-bili-mode="bangumi">番剧</button>
+        <button class="bili-tab" type="button" role="tab" data-bili-mode="live">直播</button>
+      </div>
+      <button type="button" class="crumb-refresh" id="bili-tab-refresh">↻ 换一批</button>
+    </div>
     <div id="crumb" class="crumb hidden"></div>
     <div id="content" class="content scroll-y">
       <div id="list" class="song-list"></div>
@@ -82,6 +99,7 @@
   <aside id="playlist-panel">
     <div class="pl-head">
       <div class="pl-tabs hidden" id="pl-tabs">
+        <button class="pl-tab hidden" data-v="live">直播列表</button>
         <button class="pl-tab active" data-v="feed">当前视频</button>
         <button class="pl-tab" data-v="main">播放列表</button>
       </div>
@@ -195,14 +213,32 @@
     <h3>网易云音乐登录</h3>
     <div class="login-tabs">
       <button class="lt active" data-tab="qr">扫码登录</button>
+      <button class="lt" data-tab="phone">手机号登录</button>
       <button class="lt" data-tab="cookie">粘贴 Cookie</button>
     </div>
     <div class="login-pane" id="pane-qr">
       <div class="qr-wrap"><img id="qr-img" alt="二维码"><div class="qr-mask" id="qr-mask"></div></div>
       <p class="qr-tip" id="qr-tip">用网易云音乐 App 扫码</p>
       <button class="wide-btn" id="qr-refresh">刷新二维码</button>
-      <button class="wide-btn ghost" id="qr-native">扫码被风控？在应用内登录</button>
+      <button class="wide-btn ghost" id="qr-native">二维码不显示？打开官方登录窗口</button>
       <p class="qr-tip err" id="qr-native-msg"></p>
+    </div>
+    <div class="login-pane hidden" id="pane-phone">
+      <p class="qr-tip">输入手机号和短信验证码即可，验证码由官方登录组件在后台发送，不会弹出网页窗口</p>
+      <input class="login-input" id="ne-phone" type="tel" maxlength="11" inputmode="numeric" autocomplete="tel" placeholder="手机号">
+      <div class="ne-code-row">
+        <input class="login-input" id="ne-code" type="text" maxlength="6" inputmode="numeric" autocomplete="one-time-code" placeholder="短信验证码">
+        <button class="wide-btn ghost ne-code-btn" id="ne-send-code">获取验证码</button>
+      </div>
+      <button class="wide-btn" id="ne-phone-login">登录</button>
+      <p class="qr-tip err" id="ne-phone-msg"></p>
+      <div class="ne-captcha hidden" id="ne-captcha">
+        <p class="qr-tip">请完成下方安全验证，验证通过后会自动继续</p>
+        <img id="ne-captcha-img" alt="安全验证">
+        <button class="wide-btn ghost" id="ne-captcha-close">取消验证</button>
+      </div>
+      <button class="wide-btn ghost" id="ne-official">登录组件异常？打开官方登录窗口</button>
+      <p class="qr-tip err" id="ne-official-msg"></p>
     </div>
     <div class="login-pane hidden" id="pane-cookie">
       <p class="qr-tip">在电脑浏览器登录 music.163.com 后，复制请求头 Cookie 粘贴到下方（或仅 MUSIC_U 值）</p>
@@ -281,10 +317,31 @@
     <h3>设置</h3>
 
     <div class="set-group">
+      <h4>外观</h4>
+      <div class="set-row">
+        <label for="set-appearance">界面样式</label>
+        <select id="set-appearance" data-ui-select>
+          <option value="classic">经典</option>
+          <option value="capsule">胶囊玻璃</option>
+          <option value="capsule-light">白色胶囊玻璃</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="set-group">
+      <h4>哔哩哔哩</h4>
+      <div class="set-row set-toggle-row">
+        <label for="set-bili-anon">允许匿名观看哔哩哔哩视频</label>
+        <input type="checkbox" id="set-bili-anon" class="set-switch">
+      </div>
+      <p class="set-hint">关闭（默认）时，观看 B 站视频与番剧会自动上报进度并计入 B 站历史记录；开启后不向 B 站上报观看历史。</p>
+    </div>
+
+    <div class="set-group">
       <h4>网络代理</h4>
       <div class="set-row">
         <label for="set-proxy-mode">代理模式</label>
-        <select id="set-proxy-mode">
+        <select id="set-proxy-mode" data-ui-select>
           <option value="system">跟随系统</option>
           <option value="none">不使用代理</option>
           <option value="custom">自定义代理</option>
@@ -305,7 +362,7 @@
       <h4>字体</h4>
       <div class="set-row">
         <label for="set-ui-family">界面字体</label>
-        <select id="set-ui-family"></select>
+        <select id="set-ui-family" data-ui-select></select>
       </div>
       <div class="set-row">
         <label for="set-ui-scale">界面字号</label>
@@ -314,21 +371,21 @@
       </div>
       <div class="set-row">
         <label for="set-lyrics-family">桌面歌词字体</label>
-        <select id="set-lyrics-family"></select>
+        <select id="set-lyrics-family" data-ui-select></select>
       </div>
       <div class="set-row">
         <label for="set-lyrics-size">桌面歌词字号</label>
         <input type="range" id="set-lyrics-size" min="16" max="72" step="1" value="28">
         <span class="set-val" id="set-lyrics-size-val">28</span>
       </div>
-      <div class="set-preview" id="set-preview">MusicHub 字体预览 · 音乐让生活更美好</div>
+      <div class="set-preview" id="set-preview">Galaxveil 字体预览 · 音乐让生活更美好</div>
     </div>
 
     <div class="set-group">
       <h4>程序皮肤</h4>
       <div class="set-row">
         <label for="set-skin-fit">显示方式</label>
-        <select id="set-skin-fit">
+        <select id="set-skin-fit" data-ui-select>
           <option value="fill">拉伸（铺满）</option>
           <option value="contain">填充（完整显示）</option>
           <option value="cover">覆盖（等比裁剪）</option>
@@ -369,6 +426,7 @@
       <button class="go-btn ghost" id="settings-reset">恢复默认</button>
       <button class="go-btn" id="settings-save">保存</button>
     </div>
+    <p class="set-hint set-version">Galaxveil <span id="set-version">—</span></p>
   </div>
 </div>
 
@@ -378,7 +436,11 @@
   <div class="lo-head">
     <div class="lo-meta">
       <div class="lo-title" id="lo-title">未在播放</div>
-      <div class="lo-artist" id="lo-artist">—</div>
+      <div class="lo-artist-row">
+        <div class="lo-artist" id="lo-artist">—</div>
+        <button class="lo-up-btn hidden" id="lo-up-space" type="button" title="查看 UP 主主页">UP主页</button>
+        <button class="lo-up-follow hidden" id="lo-up-follow" type="button" title="关注 UP 主">+ 关注</button>
+      </div>
     </div>
     <div class="lo-seek">
       <button class="ls-btn" id="lo-prev" title="上一首"><svg viewBox="0 0 48 48" fill="currentColor"><rect x="9" y="12" width="4" height="24" rx="1.5"/><path d="M38 13.5v21c0 1.6-1.8 2.5-3.1 1.6L17 25.6c-1.2-.8-1.2-2.4 0-3.2l17.9-10.5c1.3-.9 3.1 0 3.1 1.6z"/></svg></button>
@@ -388,20 +450,30 @@
       <button class="ls-btn" id="lo-next" title="下一首"><svg viewBox="0 0 48 48" fill="currentColor"><rect x="35" y="12" width="4" height="24" rx="1.5"/><path d="M10 13.5v21c0 1.6 1.8 2.5 3.1 1.6l17.9-10.5c1.2-.8 1.2-2.4 0-3.2L13.1 11.9c-1.3-.9-3.1 0-3.1 1.6z"/></svg></button>
     </div>
     <div class="lo-right">
+      <button class="lo-close watch-chat-ic hidden" id="watch-room-open" title="房间聊天" aria-label="房间聊天"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg></button>
       <button class="lo-close" id="lo-close" title="收起"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg></button>
     </div>
   </div>
   <div class="lo-body">
     <div class="lo-video hidden" id="lo-video">
-      <video id="lo-video-el" muted playsinline></video>
-      <video id="room-remote-video" class="room-remote-video hidden" autoplay playsinline></video>
-      <canvas id="room-capture-canvas" class="room-capture-only" width="640" height="360"></canvas>
+      <video id="lo-video-el" muted playsinline preload="auto"></video>
       <div class="lo-danmaku" id="lo-danmaku"></div>
       <div class="lo-gesture" id="lo-g-left"></div>
       <div class="lo-gesture right" id="lo-g-right"></div>
       <button class="mini-fs" id="mini-fs" title="全屏"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></svg></button>
       <div class="lo-indicator" id="lo-indicator"></div>
       <div class="lo-pp" id="lo-pp"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></div>
+      <button class="lo-lock-btn" id="v-lock" type="button" title="锁定屏幕" aria-pressed="false">
+        <svg class="vlock-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.6-1.7"/></svg>
+        <svg class="vlock-closed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+      </button>
+      <div class="lo-right-rail" id="lo-right-rail">
+        <button class="vc-act" id="v-up" type="button" title="查看 UP 主主页"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4.5 20a7.5 7.5 0 0 1 15 0"/></svg><span class="vc-act-n">UP主</span></button>
+        <button class="vc-act" id="v-like" title="点赞"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M7 22V11l5-9c1.4.3 2.2 1.4 2.2 2.9L13.5 9H19c1.2 0 2.1 1.1 1.8 2.3l-1.6 8A2 2 0 0 1 17.2 21H7Z"/><path d="M7 11H4a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h3"/></svg><span class="vc-act-n" id="v-like-n">0</span></button>
+        <button class="vc-act" id="v-coin" title="投币"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><text x="12" y="16.2" text-anchor="middle" font-size="11.5" font-weight="700" fill="currentColor" stroke="none">币</text></svg><span class="vc-act-n" id="v-coin-n">0</span></button>
+        <button class="vc-act" id="v-cmt" title="评论区"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M21 6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h2v4l4.5-4H19a2 2 0 0 0 2-2V6Z"/></svg><span class="vc-act-n" id="v-cmt-n">0</span></button>
+        <button class="vc-act" id="v-share" title="分享"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><path d="M16 6l-4-4-4 4"/><path d="M12 2v13"/></svg><span class="vc-act-n">分享</span></button>
+      </div>
       <div class="lo-bar">
         <div class="bar" id="v-seek-bar"><div class="bar-fill" id="v-seek-fill"><span class="knob"></span></div></div>
         <div class="lo-bar-row">
@@ -412,19 +484,54 @@
             <span class="vc-time"><span id="v-t-cur">0:00</span> / <span id="v-t-dur">0:00</span></span>
           </div>
           <div class="dm-send">
-            <select id="dm-mode" class="dm-sel" title="弹幕位置"><option value="1">滚动</option><option value="5">顶部</option><option value="4">底部</option></select>
-            <select id="dm-color" class="dm-sel" title="弹幕颜色"><option value="16777215">白</option><option value="16711680">红</option><option value="65280">绿</option><option value="465560">蓝</option><option value="16776960">黄</option><option value="16753920">橙</option><option value="16711935">粉</option></select>
-            <input id="dm-input" maxlength="100" placeholder="发个友善的弹幕见证当下">
+            <button class="vc-toggle on" id="v-danmaku" type="button" title="弹幕显示模式">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M8.5 2.5 11 5m4.5-2.5L13 5"/><text x="12" y="15.2" text-anchor="middle" font-size="9.5" font-weight="700" fill="currentColor" stroke="none">弹</text></svg>
+              <span class="lo-dm-badge" id="v-dm-badge">✓</span>
+            </button>
+            <div class="dm-set-wrap">
+              <button class="vc-toggle on" id="v-dm-set" type="button" title="弹幕设置" aria-expanded="false">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M8.5 2.5 11 5m4.5-2.5L13 5"/><text x="10.4" y="15.2" text-anchor="middle" font-size="9" font-weight="700" fill="currentColor" stroke="none">弹</text><circle cx="17.8" cy="16.2" r="2.6" fill="rgba(16,16,22,.85)" stroke="currentColor" stroke-width="1.5"/></svg>
+              </button>
+              <div class="dm-set-pop hidden" id="dm-set-pop" role="dialog" aria-label="弹幕设置">
+                <div class="dm-pop-sec">
+                  <div class="dm-pop-label">显示区域</div>
+                  <div class="dm-pop-chips" id="dm-pop-area">
+                    <button type="button" class="dm-pop-chip active" data-dm-area="full">全屏</button>
+                    <button type="button" class="dm-pop-chip" data-dm-area="half">半屏</button>
+                    <button type="button" class="dm-pop-chip" data-dm-area="off">关闭</button>
+                  </div>
+                </div>
+                <div class="dm-pop-sec">
+                  <div class="dm-pop-label">弹幕位置</div>
+                  <div class="dm-pop-chips" id="dm-pop-mode">
+                    <button type="button" class="dm-pop-chip active" data-dm-mode="1">滚动</button>
+                    <button type="button" class="dm-pop-chip" data-dm-mode="5">顶部</button>
+                    <button type="button" class="dm-pop-chip" data-dm-mode="4">底部</button>
+                  </div>
+                </div>
+                <div class="dm-pop-sec">
+                  <div class="dm-pop-label">弹幕颜色</div>
+                  <div class="dm-pop-colors" id="dm-pop-color">
+                    <button type="button" class="dm-color-dot active" data-dm-color="16777215" style="background:#ffffff" title="白"></button>
+                    <button type="button" class="dm-color-dot" data-dm-color="16711680" style="background:#ff0000" title="红"></button>
+                    <button type="button" class="dm-color-dot" data-dm-color="65280" style="background:#00ff00" title="绿"></button>
+                    <button type="button" class="dm-color-dot" data-dm-color="465560" style="background:#071a98" title="蓝"></button>
+                    <button type="button" class="dm-color-dot" data-dm-color="16776960" style="background:#ffff00" title="黄"></button>
+                    <button type="button" class="dm-color-dot" data-dm-color="16753920" style="background:#ffa500" title="橙"></button>
+                    <button type="button" class="dm-color-dot" data-dm-color="16711935" style="background:#ff00ff" title="粉"></button>
+                  </div>
+                </div>
+                <select id="dm-mode" class="hidden" aria-hidden="true"><option value="1" selected>滚动</option><option value="5">顶部</option><option value="4">底部</option></select>
+                <select id="dm-color" class="hidden" aria-hidden="true"><option value="16777215" selected>白</option><option value="16711680">红</option><option value="65280">绿</option><option value="465560">蓝</option><option value="16776960">黄</option><option value="16753920">橙</option><option value="16711935">粉</option></select>
+              </div>
+            </div>
+            <input id="dm-input" maxlength="100" placeholder="发个友善的弹幕见证当下" aria-label="弹幕内容">
             <button id="dm-btn">发送</button>
           </div>
           <div class="lo-bar-right">
-            <button class="vc-act" id="v-like" title="点赞"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M7 22V11l5-9c1.4.3 2.2 1.4 2.2 2.9L13.5 9H19c1.2 0 2.1 1.1 1.8 2.3l-1.6 8A2 2 0 0 1 17.2 21H7Z"/><path d="M7 11H4a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h3"/></svg><span class="vc-act-n" id="v-like-n">0</span></button>
-            <button class="vc-act" id="v-coin" title="投币"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><text x="12" y="16.2" text-anchor="middle" font-size="11.5" font-weight="700" fill="currentColor" stroke="none">币</text></svg><span class="vc-act-n" id="v-coin-n">0</span></button>
-            <button class="vc-act" id="v-cmt" title="评论区"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M21 6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h2v4l4.5-4H19a2 2 0 0 0 2-2V6Z"/></svg><span class="vc-act-n" id="v-cmt-n">0</span></button>
-            <button class="vc-toggle on" id="v-danmaku" title="弹幕显示模式"><svg viewBox="0 0 24 24"><rect x="2.5" y="4.5" width="19" height="15" rx="3.5" fill="none" stroke="currentColor" stroke-width="1.8"/><text x="12" y="16" text-anchor="middle" font-size="10" font-weight="700" fill="currentColor">弹</text></svg></button>
-            <select class="lo-speed" id="lo-speed" title="倍速播放"><option value="0.5">0.5x</option><option value="0.75">0.75x</option><option value="1" selected>1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option><option value="2">2x</option></select>
-            <select class="lo-quality hidden" id="lo-quality" title="视频清晰度"></select>
-            <select class="lo-quality hidden" id="lo-part" title="视频分P"></select>
+            <select class="lo-speed" id="lo-speed" title="倍速播放" data-ui-select="compact"><option value="0.5">0.5x</option><option value="0.75">0.75x</option><option value="1" selected data-trigger-label="倍速">1x</option><option value="1.25">1.25x</option><option value="1.5">1.5x</option><option value="2">2x</option></select>
+            <select class="lo-quality hidden" id="lo-quality" title="视频清晰度" data-ui-select="compact"></select>
+            <select class="lo-quality hidden" id="lo-part" title="视频分P" data-ui-select="compact"></select>
             <div class="lo-ctl" id="lo-ctl"></div>
             <button id="lo-fs-btn" title="全屏"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></svg></button>
           </div>
@@ -455,11 +562,45 @@
   </div>
 </div>
 
+<!-- B站居中投币弹窗(与移动端共用界面与样式) -->
+<div id="coin-mask" class="mh-coin-mask hidden">
+  <section id="coin-panel" class="mh-coin-panel" role="dialog" aria-label="选择投币数">
+    <div class="mh-coin-head">
+      <div class="mh-coin-title">选择投币数 <span id="coin-balance" class="mh-coin-balance"></span></div>
+      <button id="coin-close" class="mh-coin-close" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="mh-coin-options">
+      <button class="mh-coin-card" type="button" data-coin-n="1">
+        <div class="mh-coin-art">
+          <span class="mh-coin-disc">币</span>
+        </div>
+        <span class="mh-coin-label">1硬币</span>
+      </button>
+      <button class="mh-coin-card active" type="button" data-coin-n="2">
+        <div class="mh-coin-art dual">
+          <span class="mh-coin-disc">币</span>
+          <span class="mh-coin-disc">币</span>
+        </div>
+        <span class="mh-coin-label">2硬币</span>
+      </button>
+    </div>
+    <div class="mh-coin-extra">
+      <label class="mh-coin-like-opt">
+        <input id="coin-like" type="checkbox" checked>
+        <span>同时点赞内容</span>
+      </label>
+      <span id="coin-hint" class="mh-coin-hint"></span>
+    </div>
+    <button id="coin-submit" class="mh-coin-submit" type="button">投币</button>
+  </section>
+</div>
+
 <!-- 抖音专用视频播放器 -->
 <div id="dy-player" class="dy-player hidden">
   <video id="dy-video" muted playsinline preload="auto"></video>
   <div class="dy-top">
     <span class="dy-tag">抖音</span>
+    <button class="dy-close watch-chat-ic hidden" id="watch-room-open-dy" title="房间聊天" aria-label="房间聊天"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg></button>
     <button class="dy-close" id="dy-close" title="关闭">✕</button>
   </div>
   <button class="dy-bigplay" id="dy-bigplay" title="播放">
@@ -503,60 +644,118 @@
   </div>
 </div>
 
-<audio id="audio" preload="auto"></audio>
-<audio id="room-fallback-audio" preload="auto"></audio>
+<audio id="audio" preload="metadata"></audio>
 
-<!-- P2P 一起听 -->
-<div id="room-panel" class="modal hidden">
-  <div class="modal-box room-box">
-    <button class="modal-close" id="room-close" title="关闭">✕</button>
-    <h3>P2P 一起听</h3>
-    <div id="room-landing">
-      <p class="set-hint">优先 WebRTC 音视频直连；失败后自动使用房主自动开放的 LAN HTTP 回退。邀请码包含短期房间凭据，请勿公开分享。</p>
-      <p class="set-hint">已确认支持局域网连接，非局域网 P2P 能力待验证。</p>
-      <div class="set-row">
-        <label for="room-nick">昵称</label>
-        <input id="room-nick" type="text" maxlength="20" placeholder="房主 / 成员">
-      </div>
-      <div class="set-actions">
-        <button class="go-btn" id="room-create">创建房间</button>
-        <button class="go-btn ghost" id="room-show-join">加入房间</button>
+<!-- 一起看：同时支持视频与音乐(卡拉OK/歌词)同步播放与聊天 -->
+<div id="watch-room-panel" class="modal hidden">
+  <div class="modal-box watch-room-box">
+    <div class="watch-room-head">
+      <h3><span id="watch-room-heading">一起看</span> <span id="watch-room-role" class="room-badge hidden">未连接</span></h3>
+      <div class="watch-room-head-actions">
+        <button class="hidden" id="watch-room-chat-details" type="button" title="查看房间" aria-label="查看房间">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5m6-6-6 6 6 6"/></svg>
+        </button>
+        <button id="watch-room-close" type="button" title="收起" aria-label="收起">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          <span class="hidden">返回</span>
+        </button>
       </div>
     </div>
-
-    <div id="room-host" class="hidden">
-      <div class="room-status" id="room-host-status"></div>
-      <div class="room-sync" id="room-sync-host"></div>
-      <div class="room-slots" id="room-slots"></div>
-      <div class="room-chat" id="room-chat"></div>
-      <div class="room-chat-input">
-        <input id="room-chat-text" type="text" maxlength="200" placeholder="发消息给房间成员">
-        <button class="go-btn" id="room-chat-send">发送</button>
+    <div id="watch-room-lobby" class="watch-lobby-actions">
+      <button class="go-btn" id="watch-room-create" type="button">创建房间</button>
+      <button class="go-btn ghost" id="watch-room-list" type="button">查看房间列表</button>
+    </div>
+    <div id="watch-room-lobby-extras" class="watch-relay-card">
+      <div class="watch-relay-head">
+        <span class="watch-relay-title">服务器节点 <small id="watch-relay-ver"></small></span>
+        <div class="watch-relay-tools">
+          <button type="button" class="watch-mini-btn" id="watch-relay-refresh">测速</button>
+          <button type="button" class="watch-mini-btn" id="watch-relay-update">更新节点</button>
+          <button type="button" class="watch-mini-btn primary" id="watch-app-update">检查更新</button>
+        </div>
       </div>
-      <div class="set-actions">
-        <button class="go-btn ghost" id="room-retry">重试 WebRTC</button>
-        <button class="go-btn ghost" id="room-leave">离开房间</button>
+      <div id="watch-relay-list" class="watch-relay-list"></div>
+      <div class="watch-relay-foot">创建房间时自动选择延迟最低的节点中转</div>
+      <div id="watch-update-banner" class="watch-update-banner hidden"></div>
+    </div>
+    <label id="watch-room-nickname-field" class="watch-field hidden">客户端昵称
+      <input id="watch-room-nickname" maxlength="20" autocomplete="nickname" placeholder="留空自动生成并保存">
+    </label>
+    <form id="watch-room-create-menu" class="watch-form hidden">
+      <label class="watch-field">开房方式
+        <select id="watch-room-scope" aria-label="开房方式" data-ui-select><option value="lan">局域网开房（即时）</option><option value="server">服务器开房（即时 · 需房主）</option><option value="kook">服务器持久房间（KOOK · 免房主）</option></select>
+      </label>
+      <label id="watch-room-name-field" class="watch-field hidden">服务器名称
+        <input id="watch-room-custom-name" maxlength="32" placeholder="选填，默认使用创建者昵称">
+        <small>持久房间会加密保存本机已登录账号的 Cookie 至服务器，无需房主在线即可随时观看</small>
+      </label>
+      <label class="watch-field">自定义房间码
+        <input id="watch-room-custom-code" maxlength="32" placeholder="留空自动生成" autocapitalize="off" autocomplete="off" spellcheck="false" aria-describedby="watch-room-code-hint">
+        <small id="watch-room-code-hint">8–32 位字母、数字、下划线或连字符</small>
+      </label>
+      <label class="watch-field">房间密码
+        <input id="watch-room-create-password" type="password" maxlength="64" placeholder="选填" autocomplete="new-password">
+      </label>
+      <label class="watch-field">房间人数上限
+        <input id="watch-room-member-limit" type="number" min="0" max="20" step="1" value="0" required aria-describedby="watch-room-limit-hint">
+        <small id="watch-room-limit-hint">0 为自适应，最多 20 人（含房主）</small>
+      </label>
+      <button class="go-btn" id="watch-room-confirm-create" type="submit">确认创建</button>
+    </form>
+    <div id="watch-room-list-menu" class="hidden">
+      <div class="set-row"><input id="watch-room-room-query" type="search" placeholder="搜索房间名或房间码" aria-label="搜索房间"><button class="go-btn ghost" id="watch-room-refresh" type="button">刷新</button></div>
+      <div class="watch-room-results" id="watch-room-directory"></div>
+      <div class="set-hint" id="watch-room-directory-status" role="status"></div>
+    </div>
+    <form id="watch-room-join-menu" class="watch-form hidden">
+      <div id="watch-room-join-detail"></div>
+      <label class="watch-field">房间密码
+        <input id="watch-room-join-password" type="password" maxlength="64" placeholder="公开房间可留空" autocomplete="off">
+      </label>
+      <button class="go-btn" id="watch-room-confirm-join" type="submit">加入房间</button>
+    </form>
+    <div id="watch-room-active" class="hidden">
+      <div id="watch-room-title" class="watch-room-title">尚未点播</div>
+      <div id="watch-room-permission-label" class="set-hint"></div>
+      <label id="watch-room-policy" class="set-hint"><input id="watch-room-restrict" type="checkbox"> 仅房主可操作播放</label>
+      <form id="watch-room-rename-room" class="set-row hidden">
+        <label for="watch-room-name-input">服务器名称</label>
+        <input id="watch-room-name-input" maxlength="32" required placeholder="输入服务器名称">
+        <button class="go-btn ghost" type="submit">修改名称</button>
+      </form>
+      <div class="set-row"><label for="watch-room-share-code">房间码</label><input id="watch-room-share-code" readonly><button class="go-btn ghost" id="watch-room-copy" type="button">复制房间码</button></div>
+      <div id="watch-room-cookie-status" class="set-hint hidden"></div>
+      <div id="watch-room-kook-actions" class="watch-lobby-actions hidden">
+        <button class="go-btn ghost" id="watch-room-sync-cookie" type="button">同步账号 Cookie</button>
+        <button class="go-btn ghost hidden" id="watch-room-dissolve" type="button">解散持久房间</button>
+      </div>
+      <div class="watch-lobby-actions">
+        <button class="go-btn ghost" id="watch-room-show-members" type="button">房间成员</button>
+        <button class="go-btn" id="watch-room-show-chat" type="button">房间聊天</button>
       </div>
     </div>
-
-    <div id="room-join" class="hidden">
-      <p class="set-hint">粘贴房主生成的邀请码，生成应答码后发回房主。已确认支持局域网连接，非局域网 P2P 能力待验证。</p>
-      <div class="room-sync" id="room-sync-member"></div>
-      <textarea id="room-invite" class="room-code" spellcheck="false" placeholder="粘贴 MH1. 开头的邀请码"></textarea>
-      <div class="set-actions">
-        <button class="go-btn" id="room-join-go">生成应答码</button>
-        <button class="go-btn ghost" id="room-copy-answer">复制应答码</button>
-      </div>
-      <textarea id="room-answer" class="room-code" spellcheck="false" readonly placeholder="生成的应答码"></textarea>
-      <div class="set-actions">
-        <button class="go-btn ghost" id="room-member-leave">离开房间</button>
-      </div>
-      <div class="room-chat" id="room-member-chat"></div>
-      <div class="room-chat-input">
-        <input id="room-member-chat-text" type="text" maxlength="200" placeholder="发消息给房间成员">
-        <button class="go-btn" id="room-member-chat-send">发送</button>
+    <div id="watch-room-members-view" class="hidden">
+      <form id="watch-room-rename" class="set-row">
+        <input id="watch-room-new-name" maxlength="20" required aria-label="客户端昵称" placeholder="新昵称">
+        <button class="go-btn" type="submit">修改昵称</button>
+      </form>
+      <ul id="watch-room-members" class="watch-members"></ul>
+    </div>
+    <div id="watch-room-chat-view" class="hidden">
+      <div id="watch-room-chat" role="log" aria-label="房间消息"></div>
+      <form id="watch-room-chat-form" class="watch-chat-form">
+        <button class="go-btn ghost" id="watch-room-emote-toggle" type="button" aria-expanded="false" aria-controls="watch-room-emotes">表情</button>
+        <input id="watch-room-text" maxlength="200" aria-label="聊天消息" placeholder="发送聊天消息" enterkeyhint="send">
+        <button class="go-btn" id="watch-room-send" type="submit">发送</button>
+      </form>
+      <div id="watch-room-emotes" class="watch-emotes hidden">
+        <div id="watch-room-emote-tabs" class="watch-emote-tabs" aria-label="哔哩哔哩表情包"></div>
+        <div id="watch-room-emote-grid" class="watch-emote-grid"></div>
+        <div id="watch-room-emote-status" role="status"></div>
       </div>
     </div>
+    <div id="watch-room-notice" class="set-hint" role="status"></div>
+    <div class="set-actions"><button class="go-btn ghost" id="watch-room-leave">离开一起看</button></div>
   </div>
 </div>
 
@@ -592,8 +791,65 @@
   </div>
 </div>
 
-<script src="/web/app.js"></script>
-<script src="/web/listen.js"></script>
-<script src="/web/listen_ui.js"></script>
+<!-- 斗鱼登录弹窗 -->
+<div id="douyulogin-modal" class="modal hidden">
+  <div class="modal-box">
+    <button class="modal-close" id="douyulogin-close">✕</button>
+    <h3>斗鱼账号登录</h3>
+    <div class="login-pane" id="pane-douyu">
+      <button class="wide-btn" id="douyu-native">在应用内登录（推荐，自动写入）</button>
+      <p class="qr-tip">在弹出的斗鱼官方页面扫码或账号登录，成功后自动保存登录态，可查看关注的直播并解锁高画质</p>
+      <p class="qr-tip err" id="douyu-native-msg"></p>
+      <p class="qr-tip">或手动粘贴 Cookie：在电脑浏览器登录 douyu.com 后，按 F12 复制请求头 Cookie 粘贴到下方（需包含 acf_uid 与 acf_auth / acf_ltkid）</p>
+      <textarea id="douyu-cookie-input" rows="4" placeholder="acf_uid=...; acf_auth=...; acf_ltkid=..."></textarea>
+      <button class="wide-btn" id="douyu-cookie-save">保存登录</button>
+      <button class="wide-btn hidden" id="douyu-logout" style="margin-top:8px">退出登录</button>
+      <p class="qr-tip err" id="douyu-cookie-msg"></p>
+    </div>
+  </div>
+</div>
+
+<!-- UP 主主页弹窗 -->
+<div id="up-space-modal" class="modal hidden" role="dialog" aria-label="UP主主页">
+  <div class="modal-box up-modal-box">
+    <button class="modal-close" id="up-modal-close" type="button" title="关闭">✕</button>
+    <div class="up-modal-hero">
+      <div class="up-modal-avatar" id="up-modal-avatar">UP</div>
+      <div class="up-modal-info">
+        <div class="up-modal-name-row">
+          <span class="up-modal-name" id="up-modal-name">—</span>
+          <span class="up-modal-lv hidden" id="up-modal-lv"></span>
+        </div>
+        <div class="up-modal-official hidden" id="up-modal-official"></div>
+        <div class="up-modal-stats" id="up-modal-stats"></div>
+        <div class="up-modal-sign hidden" id="up-modal-sign"></div>
+      </div>
+      <div class="up-modal-actions">
+        <button class="up-modal-follow" id="up-modal-follow" type="button">+ 关注</button>
+        <button class="go-btn ghost hidden" id="up-modal-playall" type="button">连播投稿</button>
+      </div>
+    </div>
+    <div class="up-modal-bar">
+      <span class="up-modal-bar-title">TA的投稿 <b id="up-modal-total"></b></span>
+      <div class="lo-cmt-sort" id="up-modal-sort">
+        <button class="cs-btn active" type="button" data-order="pubdate">最新发布</button>
+        <button class="cs-btn" type="button" data-order="click">最多播放</button>
+        <button class="cs-btn" type="button" data-order="stow">最多收藏</button>
+      </div>
+    </div>
+    <div class="up-modal-scroll scroll-y" id="up-modal-scroll">
+      <div class="up-modal-grid" id="up-modal-grid"></div>
+      <div class="up-modal-foot" id="up-modal-foot"></div>
+    </div>
+  </div>
+</div>
+
+<script src="/web/ui-controls.js"></script>
+<script src="/web/bangumi.js"></script>
+<script src="/web/mpegts.min.js"></script>
+<script src="/web/playback-retry.js?v=1.0.2.26-r2"></script>
+<script src="/web/bili-live.js?v=1.0.2.26-r2"></script>
+<script src="/web/app.js?v=1.0.2.25"></script>
+<script src="/web/watch-room.js?v=1.0.2.28"></script>
 </body>
 </html>

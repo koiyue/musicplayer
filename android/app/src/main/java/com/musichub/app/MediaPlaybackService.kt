@@ -5,161 +5,330 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.drawable.Icon
+import android.media.AudioManager
+import android.media.session.MediaController
 import android.media.session.MediaSession
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.util.Log
+import android.widget.RemoteViews
 
-/**
- * 前台服务: 承载系统媒体通知.
- *
- * 锁屏能显示而通知中心不显示, 是部分 ROM(如 MIUI/HyperOS) 对"非前台服务"媒体通知的折叠策略;
- * 统一改用 startForeground 发出的媒体通知, 系统才会把它放进通知中心的播放器卡片.
- */
 class MediaPlaybackService : Service() {
 
     data class Payload(
-        var title: String = "未在播放",
-        var artist: String = "MusicHub",
-        var playing: Boolean = false,
-        var positionMs: Long = 0,
-        var durationMs: Long = 0,
-        var token: MediaSession.Token? = null,
+        val title: String,
+        val artist: String,
+        val playing: Boolean,
+        val token: MediaSession.Token,
+        val artwork: Bitmap?,
+        val watchActive: Boolean = false,
     )
+
+    private val notifications by lazy { getSystemService(NotificationManager::class.java) }
+    private var published: Payload? = null
+    private var listIconColor: Int? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private val audioRouteReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != AudioManager.ACTION_AUDIO_BECOMING_NOISY) return
+            val playback = pending ?: return
+            if (playback.playing) {
+                MediaController(context, playback.token).transportControls.pause()
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        instance = this
+        val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(audioRouteReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(audioRouteReceiver, filter)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        apply(pending ?: Payload())
+        startRequested = false
+        instance = this
+        val p = pending
+        if (p == null) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        publish(p)
+        val action = intent?.action
+        if (action != null) {
+            val controls = MediaController(this, p.token).transportControls
+            when (action) {
+                ACT_PREV -> controls.skipToPrevious()
+                ACT_PLAY -> controls.play()
+                ACT_PAUSE -> controls.pause()
+                ACT_NEXT -> controls.skipToNext()
+            }
+        }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        instance = null
+        releaseKeepAlive()
+        unregisterReceiver(audioRouteReceiver)
+        notifications.cancel(LIST_ID)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        if (instance === this) instance = null
         super.onDestroy()
     }
 
-    /** 更新/发布前台媒体通知(主线程) */
-    fun apply(p: Payload) {
-        if (!canNotify()) return
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        ensureChannel(nm)
-        val n = build(p)
-        try {
-            if (Build.VERSION.SDK_INT >= 29) {
-                startForeground(NOTIFY_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-            } else {
-                startForeground(NOTIFY_ID, n)
-            }
-        } catch (_: Throwable) {
-            // 极端情况下(后台限制)退回普通通知, 至少让信息可见
-            try { nm.notify(NOTIFY_ID, n) } catch (_: Throwable) {}
+    private fun updateKeepAlive(needAwake: Boolean) {
+        if (needAwake) {
+            try {
+                if (wakeLock == null) {
+                    val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MusicHub::PlaybackWakeLock")?.apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                wakeLock?.acquire(4L * 60L * 60L * 1000L)
+            } catch (_: Throwable) {}
+            try {
+                if (wifiLock == null) {
+                    val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    @Suppress("DEPRECATION")
+                    val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    wifiLock = wm?.createWifiLock(mode, "MusicHub::PlaybackWifiLock")?.apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                if (wifiLock?.isHeld == false) wifiLock?.acquire()
+            } catch (_: Throwable) {}
+        } else {
+            releaseKeepAlive()
         }
     }
 
-    private fun canNotify(): Boolean {
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) return false
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        return nm.areNotificationsEnabled()
+    private fun releaseKeepAlive() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Throwable) {}
+        try {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        } catch (_: Throwable) {}
     }
 
-    private fun build(p: Payload): Notification {
-        @Suppress("DEPRECATION")
-        val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL_ID)
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val p = published ?: return
+        if (listIconColor != null && listIconColor != getColor(R.color.notification_control_icon) &&
+            notifications.activeNotifications.any { it.id == LIST_ID }) {
+            notifications.notify(LIST_ID, listPlayer(p))
+        }
+    }
+
+    private fun publish(p: Payload) {
+        updateKeepAlive(p.playing || p.watchActive || watchRoomActive)
+        if (published == p) return
+        try {
+            ensureChannels()
+            val media = builder(p, CHANNEL_ID)
+                .setLargeIcon(p.artwork)
+                .setCategory(Notification.CATEGORY_TRANSPORT)
+                .addAction(action(R.drawable.ic_notif_prev, "上一首", ACT_PREV))
+                .addAction(if (p.playing) action(R.drawable.ic_notif_pause, "暂停", ACT_PAUSE)
+                    else action(R.drawable.ic_notif_play, "播放", ACT_PLAY))
+                .addAction(action(R.drawable.ic_notif_next, "下一首", ACT_NEXT))
+                .setStyle(Notification.MediaStyle().setMediaSession(p.token)
+                    .setShowActionsInCompactView(0, 1, 2))
+            if (Build.VERSION.SDK_INT >= 31) {
+                media.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+            }
+            // 带会话 token 的媒体通知可在 Android 13+ 普通通知未授权时发布。
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIFY_ID, media.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            } else {
+                startForeground(NOTIFY_ID, media.build())
+            }
+        } catch (e: RuntimeException) {
+            lastError = "媒体服务启动失败"
+            Log.e(TAG, "Cannot promote playback service", e)
+            stopSelf()
+            return
+        }
+
+        try {
+            // Android 11+ 的 SystemUI 可将 MediaStyle 通知移到快捷设置播放器。
+            // 用独立的静默渠道在普通通知列表中显示当前播放的歌曲。
+            if (Build.VERSION.SDK_INT >= 30) {
+                if (notifications.areNotificationsEnabled() &&
+                    channelEnabled(CHANNEL_ID) && channelEnabled(LIST_CHANNEL_ID)) {
+                    notifications.notify(LIST_ID, listPlayer(p))
+                } else {
+                    notifications.cancel(LIST_ID)
+                }
+            }
+            published = p
+            lastError = null
+        } catch (e: RuntimeException) {
+            lastError = "通知列表更新失败"
+            Log.e(TAG, "Cannot update playback list notification", e)
+        }
+    }
+
+    private fun channelEnabled(id: String) = Build.VERSION.SDK_INT < 26 ||
+        notifications.getNotificationChannel(id)?.importance != NotificationManager.IMPORTANCE_NONE
+
+    @Suppress("DEPRECATION")
+    private fun builder(p: Payload, channelId: String): Notification.Builder {
+        val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, channelId)
         else Notification.Builder(this)
-        b.setSmallIcon(android.R.drawable.ic_media_play)
+        return b.setSmallIcon(R.drawable.ic_notif_play)
             .setContentTitle(p.title)
             .setContentText(p.artist)
-            .setContentIntent(actionIntent(ACT_OPEN, 1))
-            .setCategory(Notification.CATEGORY_TRANSPORT)
-            .setOngoing(p.playing)
+            .setContentIntent(MainActivity.openPlayerIntent(this))
+            .setOngoing(p.playing || p.watchActive || watchRoomActive)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .addAction(Notification.Action.Builder(
-                android.R.drawable.ic_media_previous, "上一首",
-                actionIntent(ACT_PREV, 2)).build())
-            .addAction(Notification.Action.Builder(
-                if (p.playing) android.R.drawable.ic_media_pause
-                else android.R.drawable.ic_media_play,
-                if (p.playing) "暂停" else "播放", actionIntent(ACT_TOGGLE, 3)).build())
-            .addAction(Notification.Action.Builder(
-                android.R.drawable.ic_media_next, "下一首",
-                actionIntent(ACT_NEXT, 4)).build())
-        val token = p.token
-        if (token != null) {
-            b.setStyle(Notification.MediaStyle()
-                .setMediaSession(token)
-                .setShowActionsInCompactView(0, 1, 2))
+    }
+
+    private fun listPlayer(p: Payload): Notification {
+        val iconColor = getColor(R.color.notification_control_icon)
+        listIconColor = iconColor
+        val views = RemoteViews(packageName, R.layout.playback_notification).apply {
+            setTextViewText(R.id.track_title, p.title)
+            setTextViewText(R.id.track_artist, p.artist)
+            if (p.artwork != null) setImageViewBitmap(R.id.cover, p.artwork)
+            else setImageViewResource(R.id.cover, R.mipmap.ic_launcher)
+            setImageViewResource(R.id.play_pause, if (p.playing) R.drawable.ic_notif_pause
+                else R.drawable.ic_notif_play)
+            setContentDescription(R.id.play_pause, if (p.playing) "暂停" else "播放")
+            for (button in intArrayOf(R.id.previous, R.id.play_pause, R.id.next_track)) {
+                setInt(button, "setColorFilter", iconColor)
+            }
+            setOnClickPendingIntent(R.id.previous, transportIntent(ACT_PREV))
+            setOnClickPendingIntent(R.id.play_pause, transportIntent(if (p.playing) ACT_PAUSE else ACT_PLAY))
+            setOnClickPendingIntent(R.id.next_track, transportIntent(ACT_NEXT))
         }
-        return b.build()
+        return builder(p, LIST_CHANNEL_ID)
+            .setStyle(Notification.DecoratedCustomViewStyle())
+            .setCustomContentView(views)
+            .setCustomBigContentView(views)
+            .build()
     }
 
-    private fun actionIntent(action: String, code: Int): PendingIntent {
-        val i = Intent(this, MainActivity::class.java).setAction(action)
-        var flags = PendingIntent.FLAG_UPDATE_CURRENT
-        if (Build.VERSION.SDK_INT >= 23) flags = flags or PendingIntent.FLAG_IMMUTABLE
-        return PendingIntent.getActivity(this, code, i, flags)
+    @Suppress("DEPRECATION")
+    private fun action(icon: Int, label: String, command: String): Notification.Action =
+        if (Build.VERSION.SDK_INT >= 23) {
+            Notification.Action.Builder(Icon.createWithResource(this, icon), label, transportIntent(command)).build()
+        } else {
+            Notification.Action.Builder(icon, label, transportIntent(command)).build()
+        }
+
+    private fun transportIntent(action: String): PendingIntent {
+        val i = Intent(this, MediaPlaybackService::class.java).setAction(action)
+        return PendingIntent.getService(this, 0, i,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
 
-    private fun ensureChannel(nm: NotificationManager) {
+    private fun ensureChannels() {
         if (Build.VERSION.SDK_INT >= 26) {
-            val ch = NotificationChannel(CHANNEL_ID, "播放控制", NotificationManager.IMPORTANCE_DEFAULT)
-            ch.setShowBadge(false)
-            ch.setSound(null, null)
-            nm.createNotificationChannel(ch)
+            val media = NotificationChannel(CHANNEL_ID, "播放控制", NotificationManager.IMPORTANCE_DEFAULT)
+            media.setShowBadge(false)
+            media.setSound(null, null)
+            notifications.createNotificationChannel(media)
+            if (Build.VERSION.SDK_INT >= 30) {
+                val list = NotificationChannel(LIST_CHANNEL_ID, "通知列表中的播放信息", NotificationManager.IMPORTANCE_LOW)
+                list.setShowBadge(false)
+                notifications.createNotificationChannel(list)
+            }
         }
     }
 
     companion object {
-        private const val CHANNEL_ID = "musichub_media2"
-        private const val NOTIFY_ID = 2001
-        private const val ACT_OPEN = "com.musichub.app.OPEN"
+        const val CHANNEL_ID = "musichub_media2"
+        const val LIST_CHANNEL_ID = "musichub_now_playing"
+        const val NOTIFY_ID = 2001
+        const val LIST_ID = 2002
+        private const val TAG = "MusicHubPlayback"
         private const val ACT_PREV = "com.musichub.app.PREV"
         private const val ACT_NEXT = "com.musichub.app.NEXT"
-        private const val ACT_TOGGLE = "com.musichub.app.TOGGLE"
+        private const val ACT_PLAY = "com.musichub.app.PLAY"
+        private const val ACT_PAUSE = "com.musichub.app.PAUSE"
 
-        @Volatile
+        @Volatile var lastError: String? = null
+            private set
         private var instance: MediaPlaybackService? = null
-
-        @Volatile
         private var pending: Payload? = null
+        private var startRequested = false
+        @Volatile private var watchRoomActive = false
 
-        /** 由 Activity 调用: 服务没起来就起前台服务, 已起来则直接刷新通知 */
+        // Activity 和 Service 生命周期回调以及 push 都在主线程上。
         fun push(ctx: Context, p: Payload) {
-            val svc = instance
-            if (svc != null) {
-                svc.apply(p)
-                return
-            }
-            pending = p
-            try {
-                val i = Intent(ctx, MediaPlaybackService::class.java)
-                if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i)
-                else ctx.startService(i)
-            } catch (_: Throwable) {
-                // 后台启动受限时忽略; 下次前台播放会重新启动
+            val effective = if (p.watchActive == watchRoomActive) p else p.copy(watchActive = watchRoomActive)
+            val previous = pending
+            if (previous == null && !effective.playing && !effective.watchActive) return
+            pending = effective
+            val service = instance
+            if (service != null) {
+                service.publish(effective)
+            } else if (!startRequested) {
+                try {
+                    val i = Intent(ctx, MediaPlaybackService::class.java)
+                    if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i)
+                    else ctx.startService(i)
+                    startRequested = true
+                    lastError = null
+                } catch (e: RuntimeException) {
+                    lastError = "媒体服务启动失败"
+                    Log.e(TAG, "Cannot start playback service", e)
+                }
             }
         }
 
+        fun setWatchRoomActive(ctx: Context, active: Boolean, token: MediaSession.Token?) {
+            watchRoomActive = active
+            val cur = pending
+            if (cur != null) {
+                push(ctx, cur.copy(watchActive = active))
+            } else if (active && token != null) {
+                push(ctx, Payload(
+                    title = "一起看房间已连接",
+                    artist = "MusicHub 后台保持同步",
+                    playing = false,
+                    token = token,
+                    artwork = null,
+                    watchActive = true,
+                ))
+            } else if (!active) {
+                instance?.updateKeepAlive(false)
+            }
+        }
+
+        fun refresh(ctx: Context) {
+            instance?.published = null
+            pending?.let { push(ctx, it) }
+        }
+
         fun stop(ctx: Context) {
-            try { instance?.stopSelf() } catch (_: Throwable) {}
-            instance = null
+            watchRoomActive = false
             pending = null
-            try {
-                (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-                    .cancel(NOTIFY_ID)
-            } catch (_: Throwable) {}
+            startRequested = false
+            instance = null
+            lastError = null
+            ctx.stopService(Intent(ctx, MediaPlaybackService::class.java))
         }
     }
 }

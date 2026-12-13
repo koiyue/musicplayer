@@ -2,17 +2,29 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>MusicHub</title>
+<title>Galaxveil</title>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
-<link rel="stylesheet" href="/m/style.css">
+<link rel="stylesheet" href="/m/style.css?v=1.0.2.28">
+<link rel="stylesheet" href="/web/ui-controls.css?v=1.0.2.28">
+<link rel="stylesheet" href="/web/bili-live.css?v=1.0.2.25">
 </head>
 <body>
 
+<div id="skin-bg" aria-hidden="true">
+  <img id="skin-bg-image" alt="">
+  <video id="skin-bg-video" muted autoplay loop playsinline webkit-playsinline preload="metadata"></video>
+  <div class="skin-bg-shade"></div>
+</div>
+
 <header id="top">
-  <div id="brand">MusicHub<span id="ver"></span></div>
+  <div id="brand">Galaxveil<span id="ver"></span></div>
   <div class="top-actions">
+    <button id="btn-watch" type="button">一起看</button>
     <button id="login-open" type="button">登录</button>
     <button id="search-open" type="button">搜索</button>
+    <button id="settings-open" type="button" aria-label="设置" title="设置">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/><path d="m10 2-.6 2.3-2 .9L5.2 4 3 6.2l1.2 2.2-.9 2L1 11v2l2.3.6.9 2L3 17.8 5.2 20l2.2-1.2 2 .9.6 2.3h4l.6-2.3 2-.9 2.2 1.2 2.2-2.2-1.2-2.2.9-2L23 13v-2l-2.3-.6-.9-2L21 6.2 18.8 4l-2.2 1.2-2-.9L14 2z"/></svg>
+    </button>
   </div>
 </header>
 
@@ -24,42 +36,583 @@
 <div id="pullhint" class="hidden">下拉加载更多推荐</div>
 
 <section id="player">
-  <div id="pbar"><div id="pfill"></div></div>
-  <div class="ptime"><span id="ptcur">0:00</span><span id="ptdur">0:00</span></div>
-  <div class="prow">
-    <div id="pcover" class="ph">♪</div>
-    <div class="pmeta">
-      <div id="ptitle">未在播放</div>
-      <div id="partist">—</div>
-    </div>
+  <div id="pcover" class="ph">♪</div>
+  <div class="pmeta">
+    <div id="ptitle">未在播放</div>
+    <div id="partist">—</div>
+  </div>
+  <div class="pcontrols">
     <button id="pmode" type="button" title="播放模式">↻</button>
-    <button id="pprev" type="button">◀◀</button>
-    <button id="ptoggle" type="button">▶</button>
-    <button id="pnext" type="button">▶▶</button>
-    <button id="pqueue" type="button">☰</button>
+    <button id="pprev" type="button" aria-label="上一首">◀◀</button>
+    <button id="ptoggle" type="button" aria-label="播放或暂停">▶</button>
+    <button id="pnext" type="button" aria-label="下一首">▶▶</button>
+    <button id="pqueue" type="button" aria-label="播放队列">☰</button>
+  </div>
+  <div class="ptime">
+    <span id="ptcur">0:00</span>
+    <div id="pbar"><div id="pfill"></div></div>
+    <span id="ptdur">0:00</span>
   </div>
 </section>
 
 <div id="searchpage" class="page hidden">
   <div class="sbar">
-    <input id="sinput" type="search" placeholder="搜索歌曲 / 歌手" autocomplete="off" enterkeyhint="search">
+    <input id="sinput" type="search" placeholder="搜索歌曲 / 歌手 / 视频 / 番剧" autocomplete="off" enterkeyhint="search">
     <button id="sback" type="button">取消</button>
   </div>
   <div id="sresults" class="list"></div>
 </div>
 
-<div id="videopage" class="page hidden">
-  <div class="vtop">
-    <button id="video-back" type="button">‹ 返回</button>
-    <span id="video-title"></span>
+<div id="video-fullscreen-root">
+<section id="videopage" class="page hidden" aria-label="视频播放器">
+  <div class="video-stage">
+  <div class="vwrap" id="video-picture">
+    <video id="vid" muted playsinline preload="auto"></video>
+    <div id="video-danmaku" aria-hidden="true"></div>
+    <div id="video-gesture-hud" class="video-gesture-hud hidden" aria-hidden="true"></div>
+    <button id="video-center-play" type="button" aria-label="播放">
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+    </button>
   </div>
-  <div class="vwrap"><video id="vid" muted playsinline></video></div>
-  <div class="vhint">画面静音同步播放，声音由播放器输出</div>
+
+  <div class="vtop">
+    <button id="video-back" class="vicon-btn" type="button" aria-label="返回">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+    </button>
+    <div class="vtop-meta">
+      <span id="video-title"></span>
+      <span id="video-top-author" class="vtop-sub"></span>
+    </div>
+    <div class="vtop-right">
+      <button id="watch-room-open" class="vicon-btn hidden" type="button" aria-label="房间聊天" title="房间聊天">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+      </button>
+      <button id="video-more-btn" class="vicon-btn" type="button" aria-label="更多设置" title="清晰度 / 倍速 / 弹幕设置">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <div id="video-up-banner" class="video-up-banner hidden">
+    <span id="video-up-label"></span>
+    <button id="video-up-exit" type="button">返回默认列表</button>
+  </div>
+
+  <div id="mb-actions" class="mb-actions hidden">
+    <button id="mb-like" class="mb-act" type="button" title="点赞">
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 22V10.5l4.4-7.9c.7-1.1 2.2-.8 2.5.4.2.8.1 1.7-.2 2.5L13 8h6.2c1.4 0 2.4 1.3 2.1 2.7l-1.5 7.6c-.2 1.2-1.3 2.1-2.5 2.1H7Z"/><rect x="2.5" y="10" width="3.5" height="11.5" rx="1.2"/></svg>
+      <span id="mb-like-n">点赞</span>
+    </button>
+    <button id="mb-coin" class="mb-act" type="button" title="投币">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><circle cx="12" cy="12" r="9.2"/><text x="12" y="16.2" text-anchor="middle" font-size="11.5" font-weight="700" fill="currentColor" stroke="none">币</text></svg>
+      <span id="mb-coin-n">投币</span>
+    </button>
+  </div>
+
+  <div id="video-right-rail" class="video-right-rail">
+    <button id="mb-cmt" class="mb-act vrail-bili hidden" type="button" title="评论区">
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20 4H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3v3.5l4.2-3.5H20a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2Zm-10 8H7v-2h3v2Zm7 0h-5v-2h5v2Z"/></svg>
+      <span id="mb-cmt-n">评论</span>
+    </button>
+    <button id="mb-rel" class="mb-act vrail-bili hidden" type="button" title="相关推荐">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4.5" width="18" height="12" rx="2.2"/><path d="M8 20h8M12 16.5v3.5"/></svg>
+      <span>推荐</span>
+    </button>
+    <button id="video-share-btn" class="mb-act vrail-fs-only" type="button" title="分享">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><path d="M16 6l-4-4-4 4"/><path d="M12 2v13"/></svg>
+      <span>分享</span>
+    </button>
+    <button id="video-shot-btn" class="mb-act vrail-fs-only" type="button" title="截图">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+      <span>截图</span>
+    </button>
+  </div>
+
+  <button id="video-lock-btn" class="mb-act video-lock-btn" type="button" title="锁定屏幕" aria-pressed="false">
+    <svg class="vlock-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.6-1.7"/></svg>
+    <svg class="vlock-closed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+    <span id="video-lock-label">锁定</span>
+  </button>
+
+  <div class="video-info-overlay" id="video-info-overlay">
+    <div class="video-info-author-row">
+      <button id="video-info-author" class="video-info-author hidden" type="button" title="查看 UP 主主页"></button>
+      <button id="video-up-follow" class="video-up-follow hidden" type="button">+ 关注</button>
+    </div>
+    <div id="video-info-title" class="video-info-title"></div>
+  </div>
+
+  <div class="video-controls">
+    <div class="video-seek-row">
+      <input id="video-seek" type="range" min="0" max="0" step="0.1" value="0" aria-label="视频进度">
+      <span class="video-time"><span id="video-time">0:00</span> / <span id="video-duration">0:00</span></span>
+    </div>
+    <div class="video-bottom-row">
+      <button id="video-fs-prev" class="vctl-btn vfs-only" type="button" aria-label="上一个视频" title="上一个视频">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M5 6h2v12H5zm14 0v12l-10-6z"/></svg>
+      </button>
+      <button id="video-play" class="vctl-btn" type="button" aria-label="播放">
+        <svg class="video-icon-play" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+        <svg class="video-icon-pause" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6.5 5h4v14h-4zm7 0h4v14h-4z"/></svg>
+      </button>
+      <button id="video-fs-next" class="vctl-btn vfs-only" type="button" aria-label="下一个视频" title="下一个视频">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17 6h2v12h-2zM5 6l10 6-10 6z"/></svg>
+      </button>
+      <button id="video-fs-dm-toggle" class="vctl-btn vfs-only" type="button" aria-label="弹幕开关" title="切换弹幕显示">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M8.5 2.5 11 5m4.5-2.5L13 5"/><text x="12" y="15.2" text-anchor="middle" font-size="9.5" font-weight="700" fill="currentColor" stroke="none">弹</text></svg>
+        <span class="dm-badge" id="video-fs-dm-badge">✓</span>
+      </button>
+      <button id="video-fs-dm-set" class="vctl-btn vfs-only" type="button" aria-label="弹幕设置" title="弹幕设置">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M8.5 2.5 11 5m4.5-2.5L13 5"/><text x="10.4" y="15.2" text-anchor="middle" font-size="9" font-weight="700" fill="currentColor" stroke="none">弹</text><circle cx="17.8" cy="16.2" r="2.6" fill="rgba(16,16,22,.85)" stroke="currentColor" stroke-width="1.5"/></svg>
+      </button>
+
+      <form id="video-danmaku-form" class="hidden">
+        <input id="video-danmaku-input" aria-label="弹幕内容" placeholder="发弹幕" maxlength="100" autocomplete="off" enterkeyhint="send">
+        <button id="video-danmaku-send" type="submit" aria-label="发送弹幕">发送</button>
+        <button id="video-danmaku-toggle" type="button" aria-label="弹幕开关">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M8.5 2.5 11 5m4.5-2.5L13 5"/><text x="12" y="15.2" text-anchor="middle" font-size="9.5" font-weight="700" fill="currentColor" stroke="none">弹</text></svg>
+          <span class="dm-badge" id="video-dm-badge">✓</span>
+        </button>
+      </form>
+      <div class="video-bottom-spacer"></div>
+
+      <button id="video-fs-part-btn" class="vfs-text-btn vfs-only hidden" type="button">分P</button>
+      <button id="video-fs-speed-btn" class="vfs-text-btn vfs-only" type="button">倍速</button>
+      <button id="video-fs-quality-btn" class="vfs-text-btn vfs-only hidden" type="button">清晰度</button>
+
+      <button id="video-layout-btn" class="vctl-btn" type="button" aria-label="切换到经典模式" title="切换经典/竖屏模式">
+        <svg class="vlay-to-detail" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.2"/><path d="M3 12h18M7 16h6"/></svg>
+        <svg class="vlay-to-vertical" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2.5" width="12" height="19" rx="2.2"/><path d="M10 18h4"/></svg>
+      </button>
+
+      <button id="video-fullscreen" class="vctl-btn" type="button" aria-label="全屏" aria-pressed="false" title="全屏">
+        <svg class="video-icon-expand" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+        <svg class="video-icon-restore" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h5V3m8 0v5h5M3 16h5v5m8 0v-5h5"/></svg>
+      </button>
+    </div>
+    <div id="video-room-status" role="status"></div>
+  </div>
+  </div>
+
+  <!-- 经典模式下半区: 仿 B 站官方详情页(简介 / 评论 + 弹幕框 + UP主/番剧信息 + 互动栏 + 选集/分P + 相关推荐) -->
+  <div id="video-detail-body" class="video-detail-body">
+    <div class="vd-tabbar">
+      <div class="vd-tabs">
+        <button id="vd-tab-intro" class="vd-tab active" type="button">简介</button>
+        <button id="vd-tab-cmt" class="vd-tab" type="button">评论 <span id="vd-cmt-count"></span></button>
+      </div>
+      <form id="vd-dm-form" class="vd-dm-form hidden">
+        <input id="vd-dm-input" type="text" maxlength="100" placeholder="点我发弹幕" autocomplete="off" enterkeyhint="send">
+        <button id="vd-dm-send" type="submit">发送</button>
+        <button id="vd-dm-toggle" type="button" aria-label="弹幕开关">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M8.5 2.5 11 5m4.5-2.5L13 5"/><text x="12" y="15.2" text-anchor="middle" font-size="9.5" font-weight="700" fill="currentColor" stroke="none">弹</text></svg>
+          <span class="dm-badge" id="vd-dm-badge">✓</span>
+        </button>
+      </form>
+    </div>
+
+    <div class="vd-panes">
+    <div id="vd-panes-track" class="vd-panes-track">
+    <div id="vd-pane-intro" class="vd-pane">
+      <div id="vd-up-row" class="vd-up-row">
+        <div id="vd-up-profile" class="vd-up-profile" role="button" tabindex="0" title="查看 UP 主主页">
+          <div id="vd-up-avatar" class="vd-up-avatar">UP</div>
+          <div class="vd-up-info">
+            <div id="vd-up-name" class="vd-up-name"></div>
+            <div id="vd-up-sub" class="vd-up-sub"></div>
+          </div>
+        </div>
+        <div class="vd-up-actions">
+          <button id="vd-up-follow" class="vd-up-follow hidden" type="button">+ 关注</button>
+          <button id="vd-up-btn" class="vd-up-btn" type="button">主页</button>
+        </div>
+      </div>
+      <div id="vd-bangumi-row" class="vd-bg-row hidden" role="button" tabindex="0" title="查看番剧详情">
+        <div id="vd-bg-cover" class="vd-bg-cover">番</div>
+        <div class="vd-bg-info">
+          <div class="vd-bg-name-row">
+            <div id="vd-bg-name" class="vd-bg-name"></div>
+            <span id="vd-bg-score" class="vd-bg-score hidden"></span>
+          </div>
+          <div id="vd-bg-sub" class="vd-bg-sub"></div>
+          <div id="vd-bg-tags" class="vd-bg-tags"></div>
+        </div>
+        <button id="vd-bg-detail-btn" class="vd-bg-detail-btn" type="button">详情 ›</button>
+      </div>
+      <div id="vd-title-block" class="vd-title-block">
+        <div id="vd-title-toggle" class="vd-title-row" role="button" tabindex="0" aria-expanded="false">
+          <div id="vd-title" class="vd-title"></div>
+          <span class="vd-title-arrow" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
+          </span>
+        </div>
+        <div id="vd-stats" class="vd-stats"></div>
+        <div id="vd-desc" class="vd-desc hidden"></div>
+      </div>
+      <div id="vd-actions" class="vd-actions">
+        <button id="vd-like" class="vd-act" type="button">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 22V10.5l4.4-7.9c.7-1.1 2.2-.8 2.5.4.2.8.1 1.7-.2 2.5L13 8h6.2c1.4 0 2.4 1.3 2.1 2.7l-1.5 7.6c-.2 1.2-1.3 2.1-2.5 2.1H7Z"/><rect x="2.5" y="10" width="3.5" height="11.5" rx="1.2"/></svg>
+          <span id="vd-like-n">点赞</span>
+        </button>
+        <button id="vd-coin" class="vd-act" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><circle cx="12" cy="12" r="9.2"/><text x="12" y="16.2" text-anchor="middle" font-size="11.5" font-weight="700" fill="currentColor" stroke="none">币</text></svg>
+          <span id="vd-coin-n">投币</span>
+        </button>
+        <button id="vd-cmt-jump" class="vd-act" type="button">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20 4H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3v3.5l4.2-3.5H20a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2Zm-10 8H7v-2h3v2Zm7 0h-5v-2h5v2Z"/></svg>
+          <span id="vd-cmt-n">评论</span>
+        </button>
+        <button id="vd-share" class="vd-act" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><path d="M16 6l-4-4-4 4"/><path d="M12 2v13"/></svg>
+          <span>分享</span>
+        </button>
+      </div>
+      <div id="vd-parts-section" class="vd-parts-section hidden">
+        <div class="vd-parts-head">
+          <span id="vd-parts-title" class="vd-parts-title">选集</span>
+          <button id="vd-parts-all-btn" class="vd-parts-all-btn" type="button">
+            <span id="vd-parts-sub"></span>
+            <span aria-hidden="true">›</span>
+          </button>
+        </div>
+        <div id="vd-parts-strip" class="vd-parts-strip"></div>
+      </div>
+      <div class="vd-divider"></div>
+      <div id="vd-rel-list" class="vd-rel-list"></div>
+    </div>
+
+    <div id="vd-pane-cmt" class="vd-pane vd-pane-cmt">
+      <div class="vd-cmt-toolbar">
+        <span class="vd-cmt-bar-title">热门评论</span>
+        <div id="vd-sort" class="mb-sort">
+          <button class="mb-sort-btn active" type="button" data-sort="2">最热</button>
+          <button class="mb-sort-btn" type="button" data-sort="0">最新</button>
+        </div>
+      </div>
+      <div id="vd-cmt-list" class="mb-list"></div>
+      <div id="vd-cmt-input" class="mb-cmt-input">
+        <div id="vd-reply-tip" class="mb-reply-tip hidden"></div>
+        <div class="mb-cmt-row">
+          <input id="vd-cmt-text" type="text" maxlength="300" placeholder="发一条友善的评论…" enterkeyhint="send">
+          <button id="vd-cmt-send" type="button">发送</button>
+        </div>
+      </div>
+    </div>
+    </div>
+    </div>
+  </div>
+
+  <div id="video-settings-mask" class="video-settings-mask hidden">
+    <div id="video-settings-panel" class="video-settings-panel" role="dialog" aria-label="播放设置">
+      <div class="vs-head">
+        <b id="vs-title">播放设置</b>
+        <button id="vs-close" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="vs-body">
+        <div class="vs-group" id="vs-grp-layout">
+          <div class="vs-label">播放界面模式</div>
+          <div class="vs-chips" id="vs-layout-chips">
+            <button class="vs-chip active" type="button" data-vlayout="vertical">竖屏模式</button>
+            <button class="vs-chip" type="button" data-vlayout="detail">经典模式</button>
+          </div>
+        </div>
+        <div class="vs-group hidden" id="vs-grp-up">
+          <div class="vs-label">UP主</div>
+          <div class="vs-chips">
+            <button id="vs-up-space-btn" class="vs-chip" type="button">查看 UP 主主页</button>
+            <button id="vs-up-follow-btn" class="vs-chip" type="button">+ 关注 UP 主</button>
+          </div>
+        </div>
+        <div class="vs-group" id="vs-grp-transport">
+          <div class="vs-label">切集控制</div>
+          <div class="vs-chips">
+            <button id="video-prev" class="vs-chip" type="button">⏮ 上一个视频</button>
+            <button id="video-next" class="vs-chip" type="button">⏭ 下一个视频</button>
+          </div>
+        </div>
+        <div class="vs-group hidden" id="vs-grp-quality">
+          <div class="vs-label">清晰度</div>
+          <div class="vs-chips" id="vs-quality-chips"></div>
+          <select id="video-quality" class="hidden" aria-label="清晰度" data-ui-select="compact"></select>
+        </div>
+        <div class="vs-group" id="vs-grp-speed">
+          <div class="vs-label">播放倍速</div>
+          <div class="vs-chips" id="vs-speed-chips"></div>
+          <select id="lo-speed" class="hidden" aria-label="倍速" data-ui-select="compact">
+            <option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1" selected>1×</option>
+            <option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option>
+          </select>
+        </div>
+        <div class="vs-group hidden" id="vs-grp-part">
+          <div class="vs-label">分P选集</div>
+          <div class="vs-chips" id="vs-part-chips"></div>
+          <select id="video-part" class="hidden" aria-label="分P" data-ui-select="compact"></select>
+        </div>
+        <div class="vs-group hidden" id="vs-grp-danmaku">
+          <div class="vs-label">弹幕设置</div>
+          <div class="vs-sub-row">
+            <span>显示区域</span>
+            <div class="vs-chips" id="vs-dm-area-chips">
+              <button class="vs-chip" type="button" data-dm-area="full">全屏</button>
+              <button class="vs-chip" type="button" data-dm-area="half">半屏</button>
+              <button class="vs-chip" type="button" data-dm-area="off">关闭</button>
+            </div>
+          </div>
+          <div class="vs-sub-row">
+            <span>弹幕位置</span>
+            <select id="video-danmaku-mode" aria-label="弹幕位置" data-ui-select="compact"><option value="1">滚动</option><option value="5">顶部</option><option value="4">底部</option></select>
+          </div>
+          <div class="vs-sub-row">
+            <span>弹幕颜色</span>
+            <select id="video-danmaku-color" aria-label="弹幕颜色" data-ui-select="compact"><option value="16777215">白</option><option value="16711680">红</option><option value="65280">绿</option><option value="465560">蓝</option><option value="16776960">黄</option><option value="16753920">橙</option><option value="16711935">粉</option></select>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<div id="mb-coin-mask" class="mh-coin-mask hidden">
+  <section id="mb-coin-panel" class="mh-coin-panel" role="dialog" aria-label="选择投币数">
+    <div class="mh-coin-head">
+      <div class="mh-coin-title">选择投币数 <span id="mb-coin-balance" class="mh-coin-balance"></span></div>
+      <button id="mb-coin-close" class="mh-coin-close" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="mh-coin-options">
+      <button class="mh-coin-card" type="button" data-coin-n="1">
+        <div class="mh-coin-art">
+          <span class="mh-coin-disc">币</span>
+        </div>
+        <span class="mh-coin-label">1硬币</span>
+      </button>
+      <button class="mh-coin-card active" type="button" data-coin-n="2">
+        <div class="mh-coin-art dual">
+          <span class="mh-coin-disc">币</span>
+          <span class="mh-coin-disc">币</span>
+        </div>
+        <span class="mh-coin-label">2硬币</span>
+      </button>
+    </div>
+    <div class="mh-coin-extra">
+      <label class="mh-coin-like-opt">
+        <input id="mb-coin-like" type="checkbox" checked>
+        <span>同时点赞内容</span>
+      </label>
+      <span id="mb-coin-hint" class="mh-coin-hint"></span>
+    </div>
+    <button id="mb-coin-submit" class="mh-coin-submit" type="button">投币</button>
+  </section>
 </div>
 
+<div id="mb-cmt-mask" class="mb-panel-mask hidden">
+  <section id="mb-cmt-panel" class="sheet mb-panel" aria-label="评论区">
+    <div class="mb-panel-head">
+      <div class="mb-panel-title">评论区 <span id="mb-cmt-total" class="mb-panel-count"></span></div>
+      <div id="mb-sort" class="mb-sort">
+        <button class="mb-sort-btn active" type="button" data-sort="2">最热</button>
+        <button class="mb-sort-btn" type="button" data-sort="0">最新</button>
+      </div>
+      <button id="mb-cmt-close" class="mb-close" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div id="mb-cmt-list" class="mb-list"></div>
+    <div id="mb-cmt-input" class="mb-cmt-input">
+      <div id="mb-reply-tip" class="mb-reply-tip hidden"></div>
+      <div class="mb-cmt-row">
+        <input id="mb-cmt-text" type="text" maxlength="300" placeholder="发一条友善的评论…" enterkeyhint="send">
+        <button id="mb-cmt-send" type="button">发送</button>
+      </div>
+    </div>
+  </section>
+</div>
+
+<div id="mb-rel-mask" class="mb-panel-mask hidden">
+  <section id="mb-rel-panel" class="sheet mb-panel" aria-label="相关推荐">
+    <div class="mb-panel-head">
+      <div class="mb-panel-title">相关推荐</div>
+      <button id="mb-rel-close" class="mb-close" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div id="mb-rel-list" class="mb-list"></div>
+  </section>
+</div>
+
+<div id="vd-parts-mask" class="mb-panel-mask hidden">
+  <section id="vd-parts-panel" class="sheet mb-panel" aria-label="选集列表">
+    <div class="mb-panel-head">
+      <div class="mb-panel-title"><span id="vd-parts-panel-title">全部选集</span> <span id="vd-parts-panel-count" class="mb-panel-count"></span></div>
+      <button id="vd-parts-close" class="mb-close" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div id="vd-parts-grid" class="vd-parts-grid"></div>
+  </section>
+</div>
+
+<div id="vd-bangumi-mask" class="mb-panel-mask hidden">
+  <section id="vd-bangumi-panel" class="sheet mb-panel" aria-label="番剧详情">
+    <div class="mb-panel-head">
+      <div class="mb-panel-title">番剧详情</div>
+      <button id="vd-bangumi-close" class="mb-close" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div id="vd-bangumi-body" class="vd-bg-detail-body"></div>
+  </section>
+</div>
+
+<div id="watch-room-panel" class="hidden">
+<section class="sheet watch-room-box" aria-labelledby="watch-room-heading">
+  <div class="sheet-head watch-room-head">
+    <b><span id="watch-room-heading">一起看</span> <span id="watch-room-role" class="hidden">未连接</span></b>
+    <div class="watch-room-head-actions">
+      <button class="hidden" id="watch-room-chat-details" type="button" title="查看房间" aria-label="查看房间">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5m6-6-6 6 6 6"/></svg>
+      </button>
+      <button id="watch-room-close" type="button" title="收起" aria-label="收起">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+        <span class="hidden">返回</span>
+      </button>
+    </div>
+  </div>
+  <div class="watch-room-body">
+    <div id="watch-room-notice" role="status"></div>
+    <div id="watch-room-lobby" class="watch-lobby-actions">
+      <button id="watch-room-create" type="button">创建房间</button>
+      <button id="watch-room-list" type="button">查看房间列表</button>
+    </div>
+    <div id="watch-room-lobby-extras" class="watch-relay-card">
+      <div class="watch-relay-head">
+        <span class="watch-relay-title">服务器节点 <small id="watch-relay-ver"></small></span>
+        <div class="watch-relay-tools">
+          <button type="button" class="watch-mini-btn" id="watch-relay-refresh">测速</button>
+          <button type="button" class="watch-mini-btn" id="watch-relay-update">更新节点</button>
+          <button type="button" class="watch-mini-btn primary" id="watch-app-update">检查更新</button>
+        </div>
+      </div>
+      <div id="watch-relay-list" class="watch-relay-list"></div>
+      <div class="watch-relay-foot">创建房间时自动选择延迟最低的节点中转</div>
+      <div id="watch-update-banner" class="watch-update-banner hidden"></div>
+    </div>
+    <label id="watch-room-nickname-field" class="watch-field hidden">客户端昵称
+      <input id="watch-room-nickname" maxlength="20" autocomplete="nickname" placeholder="留空自动生成并保存">
+    </label>
+    <form id="watch-room-create-menu" class="watch-form hidden">
+      <label class="watch-field">开房方式
+        <select id="watch-room-scope" aria-label="开房方式" data-ui-select><option value="lan">局域网开房（即时）</option><option value="server">服务器开房（即时 · 需房主）</option><option value="kook">服务器持久房间（KOOK · 免房主）</option></select>
+      </label>
+      <label id="watch-room-name-field" class="watch-field hidden">服务器名称
+        <input id="watch-room-custom-name" maxlength="32" placeholder="选填，默认使用创建者昵称">
+        <small>持久房间会加密保存本机已登录账号的 Cookie 至服务器，无需房主在线即可随时观看</small>
+      </label>
+      <label class="watch-field">自定义房间码
+        <input id="watch-room-custom-code" maxlength="32" placeholder="留空自动生成" autocapitalize="off" autocomplete="off" spellcheck="false" aria-describedby="watch-room-code-hint">
+        <small id="watch-room-code-hint">8–32 位字母、数字、下划线或连字符</small>
+      </label>
+      <label class="watch-field">房间密码
+        <input id="watch-room-create-password" type="password" maxlength="64" placeholder="选填" autocomplete="new-password">
+      </label>
+      <label class="watch-field">房间人数上限
+        <input id="watch-room-member-limit" type="number" min="0" max="20" step="1" value="0" required aria-describedby="watch-room-limit-hint">
+        <small id="watch-room-limit-hint">0 为自适应，最多 20 人（含房主）</small>
+      </label>
+      <button id="watch-room-confirm-create" type="submit">确认创建</button>
+    </form>
+    <div id="watch-room-list-menu" class="hidden">
+      <div class="watch-row"><input id="watch-room-room-query" type="search" placeholder="搜索房间名或房间码" aria-label="搜索房间"><button id="watch-room-refresh" type="button">刷新</button></div>
+      <div class="watch-results" id="watch-room-directory"></div>
+      <div id="watch-room-directory-status" role="status"></div>
+    </div>
+    <form id="watch-room-join-menu" class="watch-form hidden">
+      <div id="watch-room-join-detail"></div>
+      <label class="watch-field">房间密码
+        <input id="watch-room-join-password" type="password" maxlength="64" placeholder="公开房间可留空" autocomplete="off">
+      </label>
+      <button id="watch-room-confirm-join" type="submit">加入房间</button>
+    </form>
+    <div id="watch-room-active" class="hidden">
+      <div id="watch-room-title">尚未点播</div>
+      <div id="watch-room-permission-label"></div>
+      <label id="watch-room-policy"><input id="watch-room-restrict" type="checkbox"> 仅房主可操作播放</label>
+      <form id="watch-room-rename-room" class="watch-row hidden">
+        <label for="watch-room-name-input">服务器名称</label>
+        <input id="watch-room-name-input" maxlength="32" required placeholder="输入服务器名称">
+        <button type="submit">修改名称</button>
+      </form>
+      <div class="watch-row"><label for="watch-room-share-code">房间码</label><input id="watch-room-share-code" readonly><button id="watch-room-copy" type="button">复制房间码</button></div>
+      <div id="watch-room-cookie-status" class="hidden"></div>
+      <div id="watch-room-kook-actions" class="watch-lobby-actions hidden">
+        <button id="watch-room-sync-cookie" type="button">同步账号 Cookie</button>
+        <button id="watch-room-dissolve" class="hidden" type="button">解散持久房间</button>
+      </div>
+      <div class="watch-lobby-actions">
+        <button id="watch-room-show-members" type="button">房间成员</button>
+        <button id="watch-room-show-chat" type="button">房间聊天</button>
+      </div>
+    </div>
+    <div id="watch-room-members-view" class="hidden">
+      <form id="watch-room-rename" class="watch-row">
+        <input id="watch-room-new-name" maxlength="20" required aria-label="客户端昵称" placeholder="新昵称">
+        <button type="submit">修改昵称</button>
+      </form>
+      <ul id="watch-room-members" class="watch-members"></ul>
+    </div>
+    <div id="watch-room-chat-view" class="hidden">
+      <div id="watch-room-chat" role="log" aria-label="房间消息"></div>
+      <form id="watch-room-chat-form" class="watch-chat-form">
+        <button id="watch-room-emote-toggle" type="button" aria-expanded="false" aria-controls="watch-room-emotes">表情</button>
+        <input id="watch-room-text" maxlength="200" aria-label="聊天消息" placeholder="发送聊天消息" enterkeyhint="send">
+        <button id="watch-room-send" type="submit">发送</button>
+      </form>
+      <div id="watch-room-emotes" class="watch-emotes hidden">
+        <div id="watch-room-emote-tabs" class="watch-emote-tabs" aria-label="哔哩哔哩表情包"></div>
+        <div id="watch-room-emote-grid" class="watch-emote-grid"></div>
+        <div id="watch-room-emote-status" role="status"></div>
+      </div>
+    </div>
+    <button id="watch-room-leave" class="hidden" type="button">离开一起看</button>
+  </div>
+</section>
+</div>
+<div id="toast" class="hidden"></div>
+</div>
+
+<section id="up-space-page" class="page hidden" aria-label="UP主主页">
+  <div class="up-top">
+    <button id="up-space-back" class="vicon-btn up-back-btn" type="button" aria-label="返回">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+    </button>
+    <span id="up-space-title" class="up-top-title">UP主主页</span>
+    <button id="up-space-playall" class="up-top-act hidden" type="button">连播投稿</button>
+  </div>
+  <div id="up-space-scroll" class="up-space-scroll">
+    <div class="up-hero">
+      <div class="up-hero-head">
+        <div id="up-hero-avatar" class="up-hero-avatar">UP</div>
+        <div class="up-hero-main">
+          <div class="up-hero-name-row">
+            <span id="up-hero-name" class="up-hero-name">—</span>
+            <span id="up-hero-lv" class="up-hero-lv hidden"></span>
+          </div>
+          <div id="up-hero-official" class="up-hero-official hidden"></div>
+          <div id="up-hero-stats" class="up-hero-stats"></div>
+        </div>
+        <button id="up-hero-follow" class="up-follow-btn" type="button">+ 关注</button>
+      </div>
+      <div id="up-hero-sign" class="up-hero-sign hidden"></div>
+    </div>
+    <div class="up-sort-bar">
+      <span class="up-sort-title">TA的投稿 <b id="up-video-total"></b></span>
+      <div class="mb-sort" id="up-video-sort">
+        <button class="mb-sort-btn active" type="button" data-order="pubdate">最新</button>
+        <button class="mb-sort-btn" type="button" data-order="click">最多播放</button>
+        <button class="mb-sort-btn" type="button" data-order="stow">最多收藏</button>
+      </div>
+    </div>
+    <div id="up-video-list" class="up-video-list"></div>
+    <div id="up-video-foot" class="up-video-foot"></div>
+  </div>
+</section>
+
 <div id="karaokepage" class="page hidden">
-  <div class="vtop">
+  <div class="vtop karaoke-top">
     <button id="karaoke-back" type="button">‹ 返回</button>
+    <span id="karaoke-room-status" class="karaoke-room-status"></span>
+    <button class="vicon-btn hidden" id="watch-room-open-karaoke" type="button" title="房间聊天" aria-label="房间聊天"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg></button>
   </div>
   <div id="karaoke-head">
     <div id="karaoke-cover" class="ph">♪</div>
@@ -81,7 +634,14 @@
 </div>
 
 <div id="sheet" class="sheet hidden">
-  <div class="sheet-head"><b>播放队列</b><button id="sheet-close" type="button">✕</button></div>
+  <div class="sheet-head">
+    <b id="sheet-title">播放队列</b>
+    <div id="sheet-tabs" class="sheet-tabs hidden">
+      <button type="button" class="sheet-tab" data-tab="live">直播列表</button>
+      <button type="button" class="sheet-tab on" data-tab="queue">播放列表</button>
+    </div>
+    <button id="sheet-close" type="button">✕</button>
+  </div>
   <div id="queue-list" class="list"></div>
 </div>
 
@@ -101,8 +661,82 @@
   </div>
 </div>
 
-<div id="toast" class="hidden"></div>
-<audio id="audio" preload="none"></audio>
-<script src="/m/app.js"></script>
+<section id="settingspage" class="sheet hidden" aria-label="设置">
+  <div class="sheet-head"><b>设置</b><button id="settings-close" type="button" aria-label="关闭设置">✕</button></div>
+  <div class="mobile-settings-body">
+    <div class="mobile-settings-row">
+      <label for="set-appearance">界面样式</label>
+      <select id="set-appearance" data-ui-select>
+        <option value="classic">经典</option>
+        <option value="capsule">胶囊玻璃</option>
+        <option value="capsule-light">白色胶囊玻璃</option>
+      </select>
+    </div>
+    <div class="mobile-settings-row">
+      <label for="set-bili-cols">B站视频卡片列数</label>
+      <select id="set-bili-cols" data-ui-select>
+        <option value="1">1列（大图卡片）</option>
+        <option value="2" selected>2列（双列卡片）</option>
+        <option value="3">3列（三列卡片）</option>
+        <option value="4">4列（四列卡片）</option>
+        <option value="5">5列（五列卡片）</option>
+      </select>
+    </div>
+    <div class="mobile-settings-row mobile-settings-toggle">
+      <label for="set-bili-anon">允许匿名观看哔哩哔哩视频</label>
+      <input type="checkbox" id="set-bili-anon" class="mob-switch">
+    </div>
+    <p class="mobile-settings-hint">关闭（默认）时自动计入 B 站历史记录；开启后不上报观看进度。</p>
+    <div class="mobile-settings-sep">网络代理</div>
+    <div class="mobile-settings-row">
+      <label for="set-proxy-mode">代理模式</label>
+      <select id="set-proxy-mode" data-ui-select>
+        <option value="system">跟随系统</option>
+        <option value="none">不使用代理</option>
+        <option value="custom">自定义代理</option>
+      </select>
+    </div>
+    <div class="mobile-settings-row mobile-proxy-field hidden" id="row-proxy-http">
+      <label for="set-proxy-http">HTTP 代理</label>
+      <input type="text" id="set-proxy-http" placeholder="http://127.0.0.1:7890" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url">
+    </div>
+    <div class="mobile-settings-row mobile-proxy-field hidden" id="row-proxy-https">
+      <label for="set-proxy-https">HTTPS 代理</label>
+      <input type="text" id="set-proxy-https" placeholder="留空则使用 HTTP 代理" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url">
+    </div>
+    <p class="mobile-settings-hint">支持 http/https 代理地址及账号密码，本机服务地址始终直连。</p>
+    <div class="mobile-settings-sep">程序皮肤</div>
+    <div class="mobile-settings-row">
+      <label for="set-skin-fit">显示方式</label>
+      <select id="set-skin-fit" data-ui-select>
+        <option value="fill">拉伸（铺满）</option>
+        <option value="contain">填充（完整显示）</option>
+        <option value="cover" selected>覆盖（等比裁剪）</option>
+      </select>
+    </div>
+    <div class="mobile-skin-picker">
+      <div class="mobile-skin-preview" id="set-skin-preview">
+        <span class="skin-preview-empty">未选择皮肤</span>
+      </div>
+      <div class="mobile-skin-actions">
+        <label class="mobile-skin-btn primary" for="set-skin-file">选择图片 / 动图 / 视频</label>
+        <input id="set-skin-file" type="file" accept="image/*,video/*" class="hidden">
+        <button class="mobile-skin-btn" id="set-skin-clear" type="button">清除皮肤</button>
+      </div>
+      <p class="mobile-settings-hint mobile-skin-name" id="set-skin-file-name">支持 JPG、PNG、GIF、WebP、MP4、WebM，单个文件不超过 200 MB。</p>
+    </div>
+    <div id="settings-status" role="status"></div>
+    <div class="login-actions"><button id="settings-save" type="button" class="primary">保存</button></div>
+  </div>
+</section>
+
+<audio id="audio" preload="metadata"></audio>
+<script src="/web/ui-controls.js?v=1.0.2.20"></script>
+<script src="/web/bangumi.js?v=1.0.2.20"></script>
+<script src="/web/mpegts.min.js"></script>
+<script src="/web/playback-retry.js?v=1.0.2.26-r2"></script>
+<script src="/web/bili-live.js?v=1.0.2.26-r2"></script>
+<script src="/m/app.js?v=1.0.2.28"></script>
+<script src="/web/watch-room.js?v=1.0.2.28"></script>
 </body>
 </html>

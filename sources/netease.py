@@ -1,14 +1,22 @@
 # -*- coding: utf-8 -*-
 """网易云音乐音源: 移植自 dashboard.py(扫码登录+手动Cookie+歌单+播放地址), 新增搜索."""
+import base64
+import contextlib
+import http.client
 import json
 import os
+import random
+import re
+import socket
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from . import secure_store, song
-from .common import http_get, http_post, UA, data_dir
+from .common import http_get, http_post, UA, data_dir, use_direct_pool
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = data_dir()
@@ -41,8 +49,37 @@ def _reset_uid_cache():
         _uid_cache["uid"] = None
 
 
-def _cookie_str():
+_cookie_override = threading.local()
+
+
+@contextlib.contextmanager
+def use_cookie(ck):
+    prev = getattr(_cookie_override, "value", None)
+    _cookie_override.value = dict(ck) if isinstance(ck, dict) else {}
+    try:
+        yield
+    finally:
+        if prev is None:
+            try:
+                delattr(_cookie_override, "value")
+            except AttributeError:
+                pass
+        else:
+            _cookie_override.value = prev
+
+
+def export_cookie():
     ck = secure_store.load_json(COOKIE_FILE)
+    if not isinstance(ck, dict) or not ck.get("MUSIC_U"):
+        return {}
+    return {k: str(ck[k]) for k in ("MUSIC_U", "NMTID") if ck.get(k)}
+
+
+def _cookie_str():
+    if hasattr(_cookie_override, "value"):
+        ck = _cookie_override.value
+    else:
+        ck = secure_store.load_json(COOKIE_FILE)
     if not isinstance(ck, dict):
         return None
     parts = ["%s=%s" % (k, v) for k, v in ck.items() if v]
@@ -97,6 +134,334 @@ def _save_cookie(ck):
 
 
 # ---------- 登录 ----------
+
+# weapi 加密常量(官方网页用的固定参数: 预设 AES key / IV / RSA 公钥指数与模数)
+_WEAPI_IV = b"0102030405060708"
+_WEAPI_PRESET_KEY = b"0CoJUm6Qyw8W8jud"
+_WEAPI_EXP = 65537
+_WEAPI_MODULUS = (
+    "00e0b509f6259df8642dbc35662901477df22677ec152b5ff68ace615bb7b725152b3ab17a876aea8a5aa"
+    "76d2e417629ec4ee341f56135fccf695280104e0312ecbda92557c93870114af6c9d05c4f7f0c3685b7a4"
+    "6bee255932575cce10b424d813cfe4875d3e82047b97ddef52741d546b8e289dc6935b3ece0462db0a22b8e7"
+)
+_RCON = (0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36)
+
+
+def _rotl8(x, n):
+    return ((x << n) | (x >> (8 - n))) & 0xFF
+
+
+def _build_sbox():
+    """按 Rijndael 有限域生成 S 盒, 避免硬编码 256 项表."""
+    sbox = [0] * 256
+    p = q = 1
+    while True:
+        p = (p ^ ((p << 1) & 0xFF) ^ (0x1B if p & 0x80 else 0)) & 0xFF
+        q ^= (q << 1) & 0xFF
+        q ^= (q << 2) & 0xFF
+        q ^= (q << 4) & 0xFF
+        if q & 0x80:
+            q ^= 0x09
+        x = q ^ _rotl8(q, 1) ^ _rotl8(q, 2) ^ _rotl8(q, 3) ^ _rotl8(q, 4)
+        sbox[p] = x ^ 0x63
+        if p == 1:
+            break
+    sbox[0] = 0x63
+    return sbox
+
+
+_SBOX = _build_sbox()
+
+
+def _xtime(b):
+    return ((b << 1) ^ (0x1B if b & 0x80 else 0)) & 0xFF
+
+
+def _aes_expand_key(key):
+    w = [list(key[i:i + 4]) for i in range(0, 16, 4)]
+    for i in range(4, 44):
+        temp = list(w[i - 1])
+        if i % 4 == 0:
+            temp = temp[1:] + temp[:1]
+            temp = [_SBOX[b] for b in temp]
+            temp[0] ^= _RCON[i // 4 - 1]
+        w.append([w[i - 4][j] ^ temp[j] for j in range(4)])
+    return w
+
+
+def _aes_add_round_key(state, rk, rnd):
+    for c in range(4):
+        word = rk[rnd * 4 + c]
+        for r in range(4):
+            state[4 * c + r] ^= word[r]
+
+
+def _aes_shift_rows(state):
+    out = list(state)
+    for r in range(4):
+        for c in range(4):
+            out[4 * c + r] = state[4 * ((c + r) % 4) + r]
+    return out
+
+
+def _aes_mix_columns(state):
+    for c in range(4):
+        i = 4 * c
+        a0, a1, a2, a3 = state[i], state[i + 1], state[i + 2], state[i + 3]
+        state[i] = _xtime(a0) ^ (_xtime(a1) ^ a1) ^ a2 ^ a3
+        state[i + 1] = a0 ^ _xtime(a1) ^ (_xtime(a2) ^ a2) ^ a3
+        state[i + 2] = a0 ^ a1 ^ _xtime(a2) ^ (_xtime(a3) ^ a3)
+        state[i + 3] = (_xtime(a0) ^ a0) ^ a1 ^ a2 ^ _xtime(a3)
+    return state
+
+
+def _aes_encrypt_block(block, rk):
+    state = list(block)
+    _aes_add_round_key(state, rk, 0)
+    for rnd in range(1, 10):
+        state = [_SBOX[b] for b in state]
+        state = _aes_shift_rows(state)
+        state = _aes_mix_columns(state)
+        _aes_add_round_key(state, rk, rnd)
+    state = [_SBOX[b] for b in state]
+    state = _aes_shift_rows(state)
+    _aes_add_round_key(state, rk, 10)
+    return state
+
+
+def _aes_cbc_encrypt(data, key, iv):
+    """AES-128-CBC + PKCS#7(纯标准库实现, Android 端无 cryptography 依赖)."""
+    rk = _aes_expand_key(key)
+    pad = 16 - len(data) % 16
+    data = bytes(data) + bytes([pad]) * pad
+    out = bytearray()
+    prev = list(iv)
+    for off in range(0, len(data), 16):
+        block = [data[off + i] ^ prev[i] for i in range(16)]
+        enc = _aes_encrypt_block(block, rk)
+        out.extend(enc)
+        prev = enc
+    return bytes(out)
+
+
+def _weapi_rsa(secret):
+    """encSecKey: 倒序密钥 → 大整数 → RSA(e=65537) → 256 位十六进制."""
+    m = int.from_bytes(secret[::-1], "big")
+    c = pow(m, _WEAPI_EXP, int(_WEAPI_MODULUS, 16))
+    return "%0256x" % c
+
+
+def _weapi_encrypt(payload):
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    secret = "".join(random.choice(alpha) for _ in range(16)).encode("ascii")
+    first = base64.b64encode(_aes_cbc_encrypt(text, _WEAPI_PRESET_KEY, _WEAPI_IV))
+    params = base64.b64encode(_aes_cbc_encrypt(first, secret, _WEAPI_IV)).decode()
+    return {"params": params, "encSecKey": _weapi_rsa(secret)}
+
+
+def _prewarm_session():
+    """取一份 music.163.com 会话 Cookie(NMTID 等), 降低短信/登录风控."""
+    global _session
+    if _session:
+        return _session
+    try:
+        req = urllib.request.Request("https://music.163.com/",
+                                     headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            ck = {}
+            for line in (resp.headers.get_all("Set-Cookie") or []):
+                kv = line.split(";")[0]
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    k, v = k.strip(), v.strip()
+                    if k and v:
+                        ck[k] = v
+            if ck:
+                _session = "; ".join("%s=%s" % (k, v) for k, v in ck.items())
+    except Exception:
+        pass
+    return _session or ""
+
+
+def _merge_session(ck):
+    """把接口返回的 Set-Cookie 并进当前会话, 保证短信与登录用同一份会话."""
+    global _session
+    if not ck:
+        return
+    pairs = {}
+    for seg in (_session or "").split(";"):
+        if "=" in seg:
+            k, v = seg.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k and v:
+                pairs[k] = v
+    pairs.update({k: v for k, v in ck.items() if k and v})
+    _session = "; ".join("%s=%s" % (k, v) for k, v in pairs.items())
+
+
+class _HTTPSv4(http.client.HTTPSConnection):
+    """只走 IPv4 的 HTTPS 连接.
+
+    校园网/运营商常把请求解析到 IPv6(CERNET 2001:da8:: 等), 网易云会判定
+    「当前的网络环境存在安全风险」; 改用 IPv4 出口通常可以正常登录.
+    """
+
+    def connect(self):
+        last = None
+        for family, socktype, proto, _cn, sa in socket.getaddrinfo(
+                self.host, self.port, socket.AF_INET, socket.SOCK_STREAM):
+            sock = socket.socket(family, socktype, proto)
+            sock.settimeout(self.timeout)
+            try:
+                sock.connect(sa)
+                self.sock = sock
+                break
+            except OSError as e:
+                last = e
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        else:
+            raise last or OSError("IPv4 连接失败")
+        self.sock = self._context.wrap_socket(self.sock,
+                                              server_hostname=self.host)
+
+
+def _post_v4(path, body, headers):
+    """直连模式下优先 IPv4 直连; 启用代理或失败时走全局 urllib(遵循应用内代理设置)."""
+    if use_direct_pool("https"):
+        try:
+            conn = _HTTPSv4("music.163.com", 443, timeout=15)
+            try:
+                conn.request("POST", path, body=body, headers=headers)
+                resp = conn.getresponse()
+                return resp.read(), (resp.headers.get_all("Set-Cookie") or [])
+            finally:
+                conn.close()
+        except Exception:
+            pass
+    req = urllib.request.Request("https://music.163.com" + path,
+                                 data=body, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.read(), (resp.headers.get_all("Set-Cookie") or [])
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read()
+        except Exception:
+            raw = b""
+        return raw, ((e.headers.get_all("Set-Cookie") or []) if e.headers else [])
+    except Exception as e:
+        raise e
+
+
+def _weapi_post(path, payload, cookie):
+    """返回 (json_dict, set_cookie_dict); 失败时 json_dict 带 error."""
+    body = urllib.parse.urlencode(_weapi_encrypt(payload)).encode("utf-8")
+    h = _headers(cookie)
+    h["Content-Type"] = "application/x-www-form-urlencoded"
+    try:
+        raw, setck = _post_v4(path, body, h)
+    except Exception as e:
+        return {"error": "网络错误: %s" % e}, {}
+    try:
+        j = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        j = {"error": "响应解析失败: " + raw.decode("utf-8", "replace")[:120]}
+    ck = {}
+    for line in setck:
+        kv = line.split(";")[0]
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k and v:
+                ck[k] = v
+    return j, ck
+
+
+_SMS_ERRORS = {
+    400: "手机号格式不正确",
+    501: "验证码发送过于频繁，请稍后再试",
+    503: "需要完成安全验证，请稍后重试",
+    8821: "触发平台风控，请稍后重试或改用网页登录",
+}
+_LOGIN_ERRORS = {
+    400: "手机号格式不正确",
+    501: "验证码错误或已过期",
+    502: "密码错误",
+    503: "需要短信验证码",
+    504: "验证码错误或已过期",
+    8821: "触发平台风控，请稍后重试或改用网页登录",
+}
+
+
+def sms_send(phone, ctcode="86"):
+    """发送短信验证码(手机号登录第一步)."""
+    phone = re.sub(r"\D", "", str(phone or ""))
+    if not re.fullmatch(r"1\d{10}", phone):
+        return {"error": "请输入 11 位手机号"}
+    cookie = _prewarm_session() or "os=pc; appver=8.9.70; channel=netease"
+    j, ck = _weapi_post("/weapi/sms/captcha/sent",
+                        {"cellphone": phone, "ctcode": str(ctcode or "86")}, cookie)
+    _merge_session(ck)
+    if j.get("code") == 200:
+        return {"ok": True}
+    if "code" not in j:
+        return {"error": j.get("error") or "发送失败，请检查网络"}
+    code = j.get("code")
+    return {"error": j.get("message") or j.get("msg")
+            or _SMS_ERRORS.get(code) or ("发送失败(code=%s)" % code)}
+
+
+def _session_value(cookie, name):
+    for seg in (cookie or "").split(";"):
+        seg = seg.strip()
+        if seg.startswith(name + "="):
+            return seg[len(name) + 1:]
+    return ""
+
+
+def login_cellphone(phone, captcha, ctcode="86"):
+    """手机号 + 短信验证码登录, 成功后写入 MUSIC_U."""
+    phone = re.sub(r"\D", "", str(phone or ""))
+    captcha = re.sub(r"\D", "", str(captcha or ""))
+    if not re.fullmatch(r"1\d{10}", phone):
+        return {"error": "请输入 11 位手机号"}
+    if len(captcha) < 4:
+        return {"error": "请输入短信验证码"}
+    cookie = _prewarm_session()
+    if cookie:
+        cookie += "; os=pc; appver=8.9.70; channel=netease"
+    else:
+        cookie = "os=pc; appver=8.9.70; channel=netease"
+    j, ck = _weapi_post("/weapi/login/cellphone", {
+        "phone": phone,
+        "countrycode": str(ctcode or "86"),
+        "captcha": captcha,
+        "csrf_token": _session_value(cookie, "__csrf"),
+        "rememberLogin": "true",
+    }, cookie)
+    code = j.get("code")
+    if code != 200:
+        if code is None:
+            return {"error": j.get("error") or "登录失败，请检查网络"}
+        msg = j.get("message") or j.get("msg") or _LOGIN_ERRORS.get(code) \
+            or ("登录失败(code=%s)" % code)
+        if "安全风险" in msg:
+            msg += "（该网络出口被网易云风控；可尝试切换手机热点，或改用「在应用内登录」）"
+        return {"error": msg, "code": code}
+    if not ck.get("MUSIC_U"):
+        return {"error": "登录成功但未取到登录凭据(MUSIC_U)"}
+    _merge_session(ck)
+    _reset_uid_cache()
+    if not _save_cookie(ck):
+        return {"error": "登录凭据保存失败"}
+    prof = j.get("profile") or {}
+    return {"ok": True, "logged_in": True,
+            "nickname": prof.get("nickname") or ""}
+
 
 def new_qr():
     """返回 (png_bytes, link). 二维码内容=官方Web登录页规则; 图片用第三方服务渲染."""
