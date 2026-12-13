@@ -274,6 +274,13 @@ def _proxy_auth_headers(parsed_proxy):
     return {"Proxy-Authorization": "Basic " + token}
 
 
+def _format_netloc(host, port, default_port=80):
+    h = str(host or "")
+    if ":" in h and not h.startswith("["):
+        h = "[%s]" % h
+    return h if port == default_port else "%s:%d" % (h, port)
+
+
 class _ProxiedHTTPConnection(http.client.HTTPConnection):
     """经由 HTTP 代理转发普通 HTTP 请求(支持流式/长轮询/SSE)."""
 
@@ -285,8 +292,7 @@ class _ProxiedHTTPConnection(http.client.HTTPConnection):
         self._proxy_headers = dict(proxy_headers or {})
 
     def putrequest(self, method, url, skip_host=False, skip_accept_encoding=False):
-        netloc = (self._target_host if self._target_port == 80
-                  else "%s:%d" % (self._target_host, self._target_port))
+        netloc = _format_netloc(self._target_host, self._target_port, 80)
         if url.startswith("/"):
             url = "http://%s%s" % (netloc, url)
         super().putrequest(method, url, skip_host=True,
@@ -308,8 +314,7 @@ class _ProxiedOverHTTPSProxyConnection(http.client.HTTPSConnection):
         self._proxy_headers = dict(proxy_headers or {})
 
     def putrequest(self, method, url, skip_host=False, skip_accept_encoding=False):
-        netloc = (self._target_host if self._target_port == 80
-                  else "%s:%d" % (self._target_host, self._target_port))
+        netloc = _format_netloc(self._target_host, self._target_port, 80)
         if url.startswith("/"):
             url = "http://%s%s" % (netloc, url)
         super().putrequest(method, url, skip_host=True,

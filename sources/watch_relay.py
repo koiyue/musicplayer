@@ -1471,6 +1471,8 @@ class RelayServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, address, db_path=None):
+        if address and ":" in str(address[0]):
+            self.address_family = socket.AF_INET6
         super().__init__(address, RelayHandler)
         self.store = KookStore(db_path or default_db_path())
         self.rooms = {}        # 即时房间: code -> RelayRoom (纯内存)
@@ -1481,6 +1483,14 @@ class RelayServer(ThreadingHTTPServer):
         for row in self.store.load_all_rooms():
             self.kook_rooms[row["code"]] = PersistentRoom(self.store, row)
         threading.Thread(target=self._janitor_loop, daemon=True).start()
+
+    def server_bind(self):
+        if self.address_family == socket.AF_INET6:
+            try:
+                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            except OSError:
+                pass
+        super().server_bind()
 
     def _janitor_loop(self):
         while not self._stop.wait(5.0):
