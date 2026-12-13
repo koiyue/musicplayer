@@ -3644,6 +3644,8 @@ class Handler(BaseHTTPRequestHandler):
             from .version import VERSION
             return self._send(200, {"version": VERSION, "platform": "android" if MOBILE_UI else "desktop"})
         if path == "/api/watch/relays/status":
+            if g("reload") == "1":
+                _reload_relays()
             return self._send(200, _get_relays_status(probe=(g("probe") == "1")))
         if path == "/api/update/check":
             from .version import VERSION
