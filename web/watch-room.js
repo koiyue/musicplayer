@@ -214,6 +214,13 @@
       if (error.name === "NotAllowedError") room.blocked.add(media);
     }).finally(() => room.playing.delete(media));
   }
+  function setPlaybackRateSafe(el, rate) {
+    if (!el) return;
+    const clamped = clampRate(rate);
+    if (Math.abs((el.playbackRate || 1) - clamped) > 0.004) {
+      el.playbackRate = clamped;
+    }
+  }
   function seek(media, target) {
     if (media.seeking || media.readyState < 1) return false;
     if (Number.isFinite(media.duration)) target = Math.min(target, media.duration);
@@ -231,15 +238,26 @@
     if (Math.abs(drift) > seekThreshold && now >= room.videoSeekAfter &&
         (ready(video) || !advancing) && seek(video, target)) {
       room.videoSeekAfter = now + 2200;
+      room.videoDriftDir = 0;
       // 视频自主纠偏 seek 期间给 2.8s 宽限, 避免反手把正在播放的音频暂停
       if (advancing) room.videoGraceUntil = Math.max(room.videoGraceUntil || 0, now + 2800);
     }
     const anchorRate = Number.isFinite(baseRate) ? baseRate : rate;
-    const adj = advancing && Math.abs(drift) > 0.18
-      ? Math.sign(drift) * Math.min(0.05, Math.abs(drift) * 0.04) : 0;
-    // 限制视频总调速幅度在房间基准倍速 ±0.08 以内, 防止与音频倍速叠加导致反复超调
-    const desired = Math.max(anchorRate - 0.08, Math.min(anchorRate + 0.08, rate + adj));
-    video.playbackRate = clampRate(desired);
+    // 采用滞回阈值 + 固定离散档位(±0.04), 避免每 250ms 连续写入不同浮点倍速引起音画管线抖动
+    if (!advancing || !ready(video)) {
+      room.videoDriftDir = 0;
+    } else {
+      const absDrift = Math.abs(drift);
+      const curDir = room.videoDriftDir || 0;
+      if (curDir === 0) {
+        if (absDrift > 0.35) room.videoDriftDir = Math.sign(drift);
+      } else if (absDrift < 0.12 || Math.sign(drift) !== curDir) {
+        room.videoDriftDir = absDrift > 0.35 ? Math.sign(drift) : 0;
+      }
+    }
+    const adj = advancing ? (room.videoDriftDir || 0) * 0.04 : 0;
+    const desired = Math.max(anchorRate - 0.08, Math.min(anchorRate + 0.08, anchorRate + adj));
+    setPlaybackRateSafe(video, desired);
     if (advancing) play(room, video);
   }
   function stalled(room, media, now, held = false) {
@@ -344,6 +362,7 @@
 
   function syncHostSeek(room, target, now) {
     room.videoSeekAfter = 0;
+    room.videoDriftDir = 0;
     room.videoGraceUntil = Math.max(room.videoGraceUntil || 0, now + 4000);
     room.progress.delete(audio);
     room.retries.delete(audio);
@@ -378,7 +397,7 @@
     if (room.pendingSeek && seek(audio, target)) room.pendingSeek = false;
     if (!canPlay) {
       audio.pause();
-      audio.playbackRate = state.playbackRate;
+      setPlaybackRateSafe(audio, state.playbackRate);
       followVideo(room, video, target, false, state.playbackRate, state.playbackRate);
       room.buffering = false;
       return;
@@ -389,20 +408,18 @@
     room.holdingAudio = !!waitingForVideo && !audioStalled;
     const drift = target - audio.currentTime;
     room.buffering = !!(audioStalled || waitingForVideo);
+    // 音频始终锁定房间基准倍速, 禁止微调 audio.playbackRate 以避免 Chromium WSOLA 重采样产生电流声/杂音
+    setPlaybackRateSafe(audio, state.playbackRate);
     if (!audioStalled && !waitingForVideo && !room.pendingSeek) {
       if (Math.abs(drift) > 2.2 && now >= room.audioSeekAfter && seek(audio, target)) {
-        room.audioSeekAfter = now + 2200;
-      } else {
-        const audioAdj = Math.abs(drift) > 0.25
-          ? Math.sign(drift) * Math.min(0.06, Math.abs(drift) * 0.04) : 0;
-        audio.playbackRate = clampRate(state.playbackRate + audioAdj);
+        room.audioSeekAfter = now + 2500;
       }
     }
     if (room.holdingAudio) audio.pause();
     else play(room, audio);
     const videoTarget = room.pendingSeek ? target : audio.currentTime;
     followVideo(room, video, videoTarget, (!audioStalled && !audio.paused) || !!videoStalled,
-      audio.playbackRate, state.playbackRate);
+      state.playbackRate, state.playbackRate);
     retryMedia(room, audio, audioStalled, now, target);
     if (video) retryMedia(room, video, videoStalled, now, videoTarget);
   }
@@ -446,6 +463,7 @@
       room.pendingSeek = true;
       room.audioSeekAfter = 0;
       room.videoSeekAfter = 0;
+      room.videoDriftDir = 0;
       room.videoGraceUntil = Math.max(room.videoGraceUntil || 0, now + 3000);
       room.holdingAudio = false;
     } else if (canAdvance(previous) && !canAdvance(state) && Math.abs(incomingPos - audio.currentTime) > 1.2) {
@@ -788,7 +806,7 @@
     Object.assign(room, {
       abort: new AbortController(), playing: new Set(), blocked: new Set(),
       progress: new Map(), retries: new Map(), chat: initialChat, anchor: performance.now(),
-      audioSeekAfter: 0, videoSeekAfter: 0, heartbeatAt: 0, retryAfter: 0,
+      audioSeekAfter: 0, videoSeekAfter: 0, videoDriftDir: 0, heartbeatAt: 0, retryAfter: 0,
       writeAttempts: 0, pollAttempts: 0,
       videoGraceUntil: performance.now() + 3000, rttMs: 0,
     });
