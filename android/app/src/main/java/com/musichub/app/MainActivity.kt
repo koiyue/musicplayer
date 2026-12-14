@@ -1298,8 +1298,15 @@ class MainActivity : Activity() {
             "qq" to WebLoginCfg(
                 "QQ音乐登录",
                 "https://y.qq.com/",
-                // 微信登录会跳到 open.weixin.qq.com, 该域上的 wxuin 也一起收
-                listOf("https://y.qq.com/", "https://music.qq.com/", "https://open.weixin.qq.com/"),
+                // 微信登录会跳到 open.weixin.qq.com, 续期凭证(wxrefresh_token/psrf_qqrefresh_token)落在 .qq.com/y.qq.com
+                listOf(
+                    "https://y.qq.com/",
+                    "https://c.y.qq.com/",
+                    "https://u.y.qq.com/",
+                    "https://music.qq.com/",
+                    "https://qq.com/",
+                    "https://open.weixin.qq.com/"
+                ),
                 // 指定桌面版页面: 移动页没有电脑端扫码/微信登录入口
                 desktopUa = true
             ),

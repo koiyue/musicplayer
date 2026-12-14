@@ -2,6 +2,7 @@
 """QQ音乐音源: 免登录搜索/歌单; 播放地址用 vkey.GetVkeyServer.CgiGetVkey(返回 purl).
 VIP/付费曲 purl 为空 -> 前端灰显.
 登录: 官方扫码接口(ptlogin2)已风控 403, 采用手动粘贴 Cookie(uin+qm36+music_key/skey)."""
+from base64 import b64encode
 import contextlib
 import contextvars
 import gzip
@@ -27,24 +28,69 @@ GUID_FILE = os.path.join(DATA_DIR, "qq_guid.txt")
 COOKIE_FILE = os.path.join(DATA_DIR, "qq_cookie.json")
 
 QQ_HEADERS = {"Referer": "https://y.qq.com/", "Origin": "https://y.qq.com"}
-# 登录后可携带的 cookie 键(y.qq.com 实际字段: uin + qm_keyst/qqmusic_key 为取流凭证)
-_CK_KEYS = ("uin", "p_uin", "luin", "wxuin", "euin", "qm_keyst", "qqmusic_key",
-            "music_key", "qm36", "skey", "psrf_musickey_createtime",
-            "RKD", "RK", "music_ignore_pskey", "psrf_qqaccess_token", "ptcz",
-            "login_type", "tmeLoginType")
+# 登录后可携带的 cookie 键(含取流凭证 + 微信/QQ 自动续期凭证)
+_CK_KEYS = (
+    # 账号标识
+    "uin", "p_uin", "luin", "wxuin", "euin", "str_musicid",
+    # 核心取流/鉴权密钥
+    "qm_keyst", "qqmusic_key", "music_key", "skey", "qm36",
+    # 微信登录自动续期字段(y.qq.com 登录后写入)
+    "wxopenid", "wxrefresh_token", "wxunionid",
+    # QQ 登录自动续期字段
+    "psrf_qqopenid", "psrf_qqunionid", "psrf_qqaccess_token",
+    "psrf_qqrefresh_token", "psrf_access_token_expiresAt",
+    "psrf_musickey_createtime",
+    # LoginServer.Login 返回的续期凭据与过期元数据
+    "openid", "unionid", "access_token", "refresh_token",
+    "refresh_key", "expired_at", "musickeyCreateTime", "keyExpiresIn",
+    # 其他会话字段
+    "RKD", "RK", "music_ignore_pskey", "ptcz",
+    "login_type", "tmeLoginType",
+)
+# 一起看房间共享导出键: 含自动续期凭证(全程走 seal_wire 信道加密与服务端加密落盘),
+# 使持久房间与一起看成员端在房主离线时也能自动续期 QQ 音乐登录态
+_SHARE_CK_KEYS = _CK_KEYS
+# 仅用于本地续期逻辑、不拼入 HTTP Cookie 头的内部/响应字段
+_NON_HEADER_KEYS = frozenset((
+    "refresh_key", "musickeyCreateTime", "keyExpiresIn", "expired_at",
+    "str_musicid", "openid", "unionid", "access_token", "refresh_token",
+))
 # 微信登录只写 wxuin/p_uin/luin, 需要回退成 uin
 _UIN_ALIASES = ("p_uin", "luin", "wxuin")
 # 取流必需的密钥键(任一即可)
 _KEY_KEYS = ("qqmusic_key", "qm_keyst", "music_key", "skey", "qm36")
+_AUTH_EXPIRED_CODES = (1000, 100001, 104400, 104401)
+_ZZC_PART1 = (23, 14, 6, 36, 16, 7, 19)
+_ZZC_PART2 = (16, 1, 32, 12, 19, 27, 8, 5)
+_ZZC_SCRAMBLE = (89, 39, 179, 150, 218, 82, 58, 252, 177, 52, 186, 123, 120, 64, 242, 133, 143, 161, 121, 179)
+
+_REFRESH_LOCK = threading.Lock()
+_CHECK_LOCK = threading.Lock()
+_CHECK_CACHE = {"fp": "", "ts": 0.0, "expired": None}
+_CHECK_TTL = 300.0
+_REFRESH_FAIL = {"fp": "", "ts": 0.0}
+_OVERRIDE_FAIL = {}  # fp -> monotonic ts (防止一起看房间失效凭证反复请求)
+_REFRESH_FAIL_COOLDOWN = 600.0
+_AUTO_REFRESH_STARTED = False
+_AUTO_REFRESH_START_LOCK = threading.Lock()
+_LOCAL_REFRESH_HOOKS = []
 
 
 _cookie_override = threading.local()
 
 
+def register_refresh_hook(fn):
+    """注册本地 QQ Cookie 续期成功后的回调(如同步更新一起看持久房)."""
+    if callable(fn) and fn not in _LOCAL_REFRESH_HOOKS:
+        _LOCAL_REFRESH_HOOKS.append(fn)
+
+
 @contextlib.contextmanager
-def use_cookie(ck):
+def use_cookie(ck, on_update=None):
     prev = getattr(_cookie_override, "value", None)
+    prev_cb = getattr(_cookie_override, "on_update", None)
     _cookie_override.value = dict(ck) if isinstance(ck, dict) else {}
+    _cookie_override.on_update = on_update if callable(on_update) else None
     try:
         yield
     finally:
@@ -53,15 +99,26 @@ def use_cookie(ck):
                 delattr(_cookie_override, "value")
             except AttributeError:
                 pass
+            try:
+                delattr(_cookie_override, "on_update")
+            except AttributeError:
+                pass
         else:
             _cookie_override.value = prev
+            _cookie_override.on_update = prev_cb
 
 
 def export_cookie():
+    if not hasattr(_cookie_override, "value"):
+        try:
+            maybe_auto_refresh(force=False)
+        except Exception:
+            pass
     ck = secure_store.load_json(COOKIE_FILE)
-    if not isinstance(ck, dict) or not ck.get("uin"):
+    if not isinstance(ck, dict) or not (ck.get("uin") or any(ck.get(k) for k in _UIN_ALIASES)):
         return {}
-    return {k: str(v) for k, v in ck.items() if k in _CK_KEYS and v}
+    ck = _with_uin(ck)
+    return {k: str(v) for k, v in ck.items() if k in _SHARE_CK_KEYS and v}
 
 
 def _load_cookie():
@@ -72,8 +129,73 @@ def _load_cookie():
 
 
 def _cookie_str():
-    parts = ["%s=%s" % (k, v) for k, v in _load_cookie().items() if v]
+    parts = [
+        "%s=%s" % (k, v)
+        for k, v in _load_cookie().items()
+        if v and not str(k).startswith("_") and k not in _NON_HEADER_KEYS
+    ]
     return "; ".join(parts) if parts else None
+
+
+def _cookie_fp(ck=None):
+    c = ck if isinstance(ck, dict) else _load_cookie()
+    u = str(c.get("uin") or c.get("wxuin") or "")
+    k = str(c.get("qqmusic_key") or c.get("qm_keyst") or c.get("music_key") or c.get("skey") or "")
+    return "%s|%s" % (u, k) if (u and k) else ""
+
+
+def _reset_auth_cache():
+    with _CHECK_LOCK:
+        _CHECK_CACHE.update({"fp": "", "ts": 0.0, "expired": None})
+        _REFRESH_FAIL.update({"fp": "", "ts": 0.0})
+
+
+def _zzc_sign(payload_bytes):
+    """QQ 音乐 musics.fcg 请求 zzc 签名(纯标准库实现)."""
+    if isinstance(payload_bytes, str):
+        payload_bytes = payload_bytes.encode("utf-8")
+    h = hashlib.sha1(payload_bytes).hexdigest().upper()
+    p1 = "".join(h[i] for i in _ZZC_PART1)
+    p2 = "".join(h[i] for i in _ZZC_PART2)
+    p3 = bytes(v ^ int(h[i * 2:i * 2 + 2], 16) for i, v in enumerate(_ZZC_SCRAMBLE))
+    b64 = re.sub(rb"[\\/+=]", b"", b64encode(p3)).decode("utf-8")
+    return ("zzc%s%s%s" % (p1, b64, p2)).lower()
+
+
+def _tme_login_type(ck):
+    """推断 TME LoginServer 所需登录类型: 1=微信(W_X_), 2=QQ(Q_H_L_)."""
+    key = str(ck.get("qqmusic_key") or ck.get("qm_keyst") or ck.get("music_key") or "")
+    if key.startswith("W_X"):
+        return 1
+    if key.startswith("Q_H_L"):
+        return 2
+    if ck.get("wxrefresh_token") or ck.get("wxopenid") or ck.get("wxuin"):
+        return 1
+    if ck.get("psrf_qqrefresh_token") or ck.get("psrf_qqopenid"):
+        return 2
+    tme = str(ck.get("tmeLoginType") or "").strip()
+    if tme in ("1", "2"):
+        return int(tme)
+    # y.qq.com Cookie 的 login_type 与 tmeLoginType 相反: 2=微信, 1=QQ
+    lt = str(ck.get("login_type") or "").strip()
+    if lt == "2":
+        return 1
+    if lt == "1":
+        return 2
+    return 2
+
+
+def can_refresh(ck=None):
+    """当前本地 Cookie 是否带有可用于自动续期的 refresh_token / refresh_key."""
+    c = ck if isinstance(ck, dict) else _load_cookie()
+    if not c or not any(c.get(k) for k in _KEY_KEYS):
+        return False
+    return bool(
+        c.get("refresh_key")
+        or c.get("wxrefresh_token")
+        or c.get("psrf_qqrefresh_token")
+        or c.get("refresh_token")
+    )
 
 
 def _headers(cookie=None):
@@ -146,14 +268,412 @@ def _save_cookie(ck):
     ck = _with_uin(ck)
     if not (ck.get("uin") and any(ck.get(k) for k in _KEY_KEYS)):
         return False
+    now_ts = int(time.time())
+    ck.setdefault("_saved_at", now_ts)
+    if not ck.get("psrf_musickey_createtime") and not ck.get("musickeyCreateTime"):
+        ck["psrf_musickey_createtime"] = str(now_ts)
     secure_store.save_json(COOKIE_FILE, ck)
+    _reset_auth_cache()
     return True
 
 
-def status():
-    ck = _cookie_str()
-    logged = bool(ck)
-    return {"logged_in": logged, "uin": _uin() if logged else ""}
+def _key_create_time(ck):
+    for k in ("musickeyCreateTime", "psrf_musickey_createtime", "_last_refresh_at", "_saved_at"):
+        v = ck.get(k)
+        if v:
+            try:
+                ts = int(v)
+                if ts > 1_000_000_000:
+                    return ts
+            except (TypeError, ValueError):
+                pass
+    try:
+        return int(os.path.getmtime(COOKIE_FILE))
+    except OSError:
+        return 0
+
+
+def _needs_proactive_refresh(ck):
+    """距离上次签发超过 60% 有效期(或未知有效期满 12 小时)时提前续期."""
+    if not can_refresh(ck):
+        return False
+    created = _key_create_time(ck)
+    if created <= 0:
+        return True
+    age = time.time() - created
+    try:
+        exp_in = int(ck.get("keyExpiresIn") or 0)
+    except (TypeError, ValueError):
+        exp_in = 0
+    if exp_in > 0:
+        # 至少提前 6 小时续期, 且不少于 1 小时冷却
+        threshold = max(3600, min(exp_in - 6 * 3600, int(exp_in * 0.6)))
+        return age >= threshold
+    return age >= 12 * 3600
+
+
+def check_expired(force=False):
+    """真实校验 QQ 音乐 Cookie 是否已过期.
+
+    返回 True=已过期, False=有效, None=网络异常无法判断(不误报过期).
+    """
+    ck_str = _cookie_str()
+    if not ck_str:
+        return True
+    ck = _load_cookie()
+    fp = _cookie_fp(ck)
+    now = time.monotonic()
+    is_override = hasattr(_cookie_override, "value")
+    if not force and not is_override and fp:
+        with _CHECK_LOCK:
+            if _CHECK_CACHE["fp"] == fp and (now - _CHECK_CACHE["ts"]) < _CHECK_TTL:
+                return _CHECK_CACHE["expired"]
+    uin = _uin()
+    gk = _gtk_login()
+    url = ("https://c6.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg"
+           "?g_tk=%d&format=json&inCharset=utf-8&outCharset=utf-8&notice=0"
+           "&cid=205360838&needNewCode=0&loginUin=%s&hostUin=0&userid=%s&reqfrom=1"
+           % (gk, uin, uin))
+    expired = None
+    try:
+        j = http_get(url, headers=_headers(ck_str), timeout=6, attempts=1)
+        if isinstance(j, dict) and "code" in j:
+            code = j.get("code")
+            if code == 0:
+                expired = False
+            elif code in _AUTH_EXPIRED_CODES:
+                expired = True
+    except Exception:
+        expired = None
+    if not is_override and fp and expired is not None:
+        with _CHECK_LOCK:
+            _CHECK_CACHE.update({"fp": fp, "ts": now, "expired": expired})
+    return expired
+
+
+def _uin_of(ck):
+    u = str((ck or {}).get("uin") or "")
+    if not u:
+        for k in _UIN_ALIASES:
+            if (ck or {}).get(k):
+                u = str(ck[k])
+                break
+    m = re.match(r"^[ouOU]0*(\d+)$", u.strip())
+    u = m.group(1) if m else u.strip()
+    return u or "0"
+
+
+def _cookie_str_of(ck):
+    parts = [
+        "%s=%s" % (k, v)
+        for k, v in (ck or {}).items()
+        if v and not str(k).startswith("_") and k not in _NON_HEADER_KEYS
+    ]
+    return "; ".join(parts) if parts else None
+
+
+def _gtk_of(ck):
+    for k in _KEY_KEYS:
+        if (ck or {}).get(k):
+            return _gtk_from(ck[k])
+    return _gtk()
+
+
+def refresh_cookie_dict(ck, timeout=12):
+    """对任意一份 QQ 音乐 Cookie 字典执行 LoginServer.Login 续期(纯函数, 不修改本地文件).
+
+    返回 (ok, updated_ck_or_None, result_dict).
+    """
+    if not isinstance(ck, dict) or not any(ck.get(k) for k in _KEY_KEYS):
+        return False, None, {"ok": False, "error": "未登录 QQ 音乐"}
+    if not can_refresh(ck):
+        return False, None, {"ok": False, "can_refresh": False,
+                            "error": "当前 Cookie 缺少续期凭证，请重新登录后即可开启自动续期"}
+    uin = _uin_of(ck)
+    gk = _gtk_of(ck)
+    tme_type = _tme_login_type(ck)
+    key = str(ck.get("qqmusic_key") or ck.get("qm_keyst") or ck.get("music_key") or "")
+    if tme_type == 1:
+        param = {
+            "openid": str(ck.get("wxopenid") or ck.get("openid") or ""),
+            "refresh_token": str(ck.get("wxrefresh_token") or ck.get("refresh_token") or ""),
+            "str_musicid": str(ck.get("str_musicid") or uin),
+            "musickey": key,
+            "unionid": str(ck.get("wxunionid") or ck.get("unionid") or ""),
+            "refresh_key": str(ck.get("refresh_key") or ""),
+            "loginMode": 2,
+        }
+    else:
+        try:
+            musicid_int = int(uin)
+        except (TypeError, ValueError):
+            musicid_int = 0
+        try:
+            expired_in = int(ck.get("psrf_access_token_expiresAt") or ck.get("expired_at") or 0)
+        except (TypeError, ValueError):
+            expired_in = 0
+        param = {
+            "openid": str(ck.get("psrf_qqopenid") or ck.get("openid") or ""),
+            "access_token": str(ck.get("psrf_qqaccess_token") or ck.get("access_token") or ""),
+            "refresh_token": str(ck.get("psrf_qqrefresh_token") or ck.get("refresh_token") or ""),
+            "expired_in": expired_in,
+            "musicid": musicid_int,
+            "musickey": key,
+            "refresh_key": str(ck.get("refresh_key") or ""),
+            "loginMode": 2,
+        }
+
+    payload = {
+        "comm": {
+            "ct": "24",
+            "cv": "4747474",
+            "platform": "yqq.json",
+            "chid": "0",
+            "uin": str(uin),
+            "authst": key,
+            "g_tk": str(gk),
+            "g_tk_new_20200303": str(gk),
+            "format": "json",
+            "inCharset": "utf-8",
+            "outCharset": "utf-8",
+            "notice": "0",
+            "need_new_code": "1",
+            "tmeLoginType": str(tme_type),
+        },
+        "req_0": {
+            "module": "music.login.LoginServer",
+            "method": "Login",
+            "param": param,
+        },
+    }
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    url = ("https://u.y.qq.com/cgi-bin/musics.fcg?_=%d&sign=%s"
+           % (int(time.time() * 1000), _zzc_sign(raw)))
+    h = _headers(_cookie_str_of(ck))
+    h["User-Agent"] = UA
+    h["Content-Type"] = "application/json; charset=UTF-8"
+    req = urllib.request.Request(url, data=raw, headers=h, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            j = json.loads(resp.read(256 * 1024).decode("utf-8", "replace"))
+    except Exception as e:
+        return False, None, {"ok": False, "error": "续期网络请求失败: %s" % e}
+
+    req0 = j.get("req_0") if isinstance(j, dict) else None
+    if not isinstance(req0, dict):
+        return False, None, {"ok": False, "error": "续期响应异常"}
+    code = req0.get("code")
+    data = req0.get("data") if isinstance(req0.get("data"), dict) else {}
+    new_key = str(data.get("musickey") or "").strip()
+    if code == 0 and new_key:
+        now_ts = int(time.time())
+        updated = dict(ck)
+        updated["qqmusic_key"] = new_key
+        updated["qm_keyst"] = new_key
+        ctime = int(data.get("musickeyCreateTime") or now_ts)
+        updated["psrf_musickey_createtime"] = str(ctime)
+        updated["musickeyCreateTime"] = str(ctime)
+        if data.get("keyExpiresIn"):
+            updated["keyExpiresIn"] = str(data["keyExpiresIn"])
+        if data.get("refresh_key"):
+            updated["refresh_key"] = str(data["refresh_key"])
+        if data.get("refresh_token"):
+            rt = str(data["refresh_token"])
+            updated["refresh_token"] = rt
+            updated["wxrefresh_token" if tme_type == 1 else "psrf_qqrefresh_token"] = rt
+        if data.get("access_token"):
+            at = str(data["access_token"])
+            updated["access_token"] = at
+            updated["psrf_qqaccess_token"] = at
+        if data.get("expired_at"):
+            ea = str(data["expired_at"])
+            updated["expired_at"] = ea
+            updated["psrf_access_token_expiresAt"] = ea
+        if data.get("openid"):
+            oid = str(data["openid"])
+            updated["openid"] = oid
+            updated["wxopenid" if tme_type == 1 else "psrf_qqopenid"] = oid
+        if data.get("unionid"):
+            uid_s = str(data["unionid"])
+            updated["unionid"] = uid_s
+            updated["wxunionid" if tme_type == 1 else "psrf_qqunionid"] = uid_s
+        if data.get("encryptUin"):
+            updated["euin"] = str(data["encryptUin"])
+        new_uid = str(data.get("str_musicid") or data.get("musicid") or "").strip()
+        if new_uid and new_uid != "0":
+            updated["str_musicid"] = new_uid
+            updated["uin"] = new_uid
+            if tme_type == 1:
+                updated["wxuin"] = new_uid
+        if data.get("loginType"):
+            updated["tmeLoginType"] = str(data["loginType"])
+        updated["_last_refresh_at"] = now_ts
+        updated["_saved_at"] = now_ts
+        return True, updated, {
+            "ok": True,
+            "refreshed": True,
+            "uin": _uin_of(updated),
+            "key_expires_in": int(data.get("keyExpiresIn") or 0),
+            "last_refresh_at": now_ts,
+        }
+
+    if code in _AUTH_EXPIRED_CODES:
+        return False, None, {"ok": False, "expired": True, "code": code,
+                            "error": "续期凭证已失效，请重新登录 QQ 音乐"}
+    msg = str(data.get("errMsg") or data.get("errtip") or ("续期失败(code=%s)" % code))
+    return False, None, {"ok": False, "code": code, "error": msg}
+
+
+def refresh_cookie(force=False):
+    """通过 QQ 音乐官方 music.login.LoginServer.Login 自动续期 musickey.
+
+    - 普通场景: 刷新本机 qq_cookie.json 并通知已注册的同步钩子(如一起看房间).
+    - 一起看借用场景(use_cookie): 仅刷新内存借用副本并触发 on_update 回调, 绝不改动本机账号.
+    """
+    is_override = hasattr(_cookie_override, "value")
+    if is_override:
+        ck = _load_cookie()
+        if not ck or not can_refresh(ck):
+            return {"ok": False, "can_refresh": False, "error": "房间 QQ Cookie 缺少续期凭证"}
+        fp = _cookie_fp(ck)
+        now = time.monotonic()
+        with _CHECK_LOCK:
+            last_fail = _OVERRIDE_FAIL.get(fp, 0.0) if fp else 0.0
+        if not force and fp and (now - last_fail) < _REFRESH_FAIL_COOLDOWN:
+            return {"ok": False, "cooldown": True, "error": "房间 QQ Cookie 续期冷却中"}
+        ok, updated, res = refresh_cookie_dict(ck, timeout=10)
+        if ok and updated:
+            clean = {k: str(v) for k, v in updated.items() if k in _SHARE_CK_KEYS and v}
+            _cookie_override.value = dict(clean)
+            with _CHECK_LOCK:
+                _OVERRIDE_FAIL.pop(fp, None)
+            cb = getattr(_cookie_override, "on_update", None)
+            if callable(cb):
+                try:
+                    cb(dict(clean))
+                except Exception:
+                    pass
+            return res
+        with _CHECK_LOCK:
+            if fp:
+                _OVERRIDE_FAIL[fp] = now
+                if len(_OVERRIDE_FAIL) > 32:
+                    for old_k in list(_OVERRIDE_FAIL.keys())[:-32]:
+                        _OVERRIDE_FAIL.pop(old_k, None)
+        return res
+
+    hooks_arg = None
+    with _REFRESH_LOCK:
+        ck = _load_cookie()
+        if not ck or not any(ck.get(k) for k in _KEY_KEYS):
+            return {"ok": False, "error": "未登录 QQ 音乐"}
+        if not can_refresh(ck):
+            return {"ok": False, "can_refresh": False,
+                    "error": "当前 Cookie 缺少续期凭证，请重新登录后即可开启自动续期"}
+        fp = _cookie_fp(ck)
+        now = time.monotonic()
+        if not force and fp and _REFRESH_FAIL["fp"] == fp and (now - _REFRESH_FAIL["ts"]) < _REFRESH_FAIL_COOLDOWN:
+            return {"ok": False, "cooldown": True, "error": "续期暂不可用，稍后再试或重新登录"}
+
+        ok, updated, res = refresh_cookie_dict(ck, timeout=12)
+        if ok and updated:
+            secure_store.save_json(COOKIE_FILE, updated)
+            new_fp = _cookie_fp(updated)
+            with _CHECK_LOCK:
+                _CHECK_CACHE.update({"fp": new_fp, "ts": time.monotonic(), "expired": False})
+                _REFRESH_FAIL.update({"fp": "", "ts": 0.0})
+            hooks_arg = {k: str(v) for k, v in updated.items() if k in _SHARE_CK_KEYS and v}
+        else:
+            with _CHECK_LOCK:
+                _REFRESH_FAIL.update({"fp": fp, "ts": now})
+                if res.get("expired"):
+                    _CHECK_CACHE.update({"fp": fp, "ts": now, "expired": True})
+            return res
+
+    if hooks_arg:
+        for fn in list(_LOCAL_REFRESH_HOOKS):
+            try:
+                fn(dict(hooks_arg))
+            except Exception:
+                pass
+    return res
+
+
+def maybe_auto_refresh(force=False):
+    """按需自动续期: 临期、已过期或强制触发时静默刷新 Cookie(同时支持本机与一起看借用 Cookie)."""
+    ck = _load_cookie()
+    if not ck or not can_refresh(ck):
+        return False
+    if not force and not _needs_proactive_refresh(ck):
+        return False
+    r = refresh_cookie(force=force)
+    return bool(r.get("ok"))
+
+
+def start_auto_refresh_loop():
+    """启动后台自动续期守护线程(启动后 15s 首次检查, 之后每 2 小时巡检)."""
+    global _AUTO_REFRESH_STARTED
+    with _AUTO_REFRESH_START_LOCK:
+        if _AUTO_REFRESH_STARTED:
+            return
+        _AUTO_REFRESH_STARTED = True
+
+    def _loop():
+        time.sleep(15)
+        while True:
+            try:
+                ck = _load_cookie()
+                if ck and any(ck.get(k) for k in _KEY_KEYS):
+                    if _needs_proactive_refresh(ck):
+                        refresh_cookie(force=False)
+                    else:
+                        exp = check_expired(force=False)
+                        if exp is True and can_refresh(ck):
+                            refresh_cookie(force=False)
+            except Exception:
+                pass
+            time.sleep(7200)
+
+    threading.Thread(target=_loop, name="qq-cookie-refresh", daemon=True).start()
+
+
+def status(verify=True):
+    ck = _load_cookie()
+    ck_str = _cookie_str()
+    has_cookie = bool(ck_str)
+    if not has_cookie:
+        return {"logged_in": False, "has_cookie": False, "expired": False,
+                "can_refresh": False, "uin": ""}
+    refreshable = can_refresh(ck)
+    expired = False
+    if verify:
+        if refreshable and _needs_proactive_refresh(ck):
+            maybe_auto_refresh(force=False)
+            ck = _load_cookie()
+            refreshable = can_refresh(ck)
+        exp = check_expired(force=False)
+        if exp is True and refreshable:
+            if refresh_cookie(force=False).get("ok"):
+                ck = _load_cookie()
+                exp = False
+        expired = bool(exp is True)
+    try:
+        last_rf = int(ck.get("_last_refresh_at") or 0)
+    except (TypeError, ValueError):
+        last_rf = 0
+    try:
+        exp_in = int(ck.get("keyExpiresIn") or 0)
+    except (TypeError, ValueError):
+        exp_in = 0
+    return {
+        "logged_in": has_cookie and not expired,
+        "has_cookie": has_cookie,
+        "expired": expired,
+        "can_refresh": refreshable,
+        "uin": _uin(),
+        "last_refresh_at": last_rf,
+        "key_expires_in": exp_in,
+    }
 
 
 def manual_cookie(raw):
@@ -165,7 +685,9 @@ def manual_cookie(raw):
         return {"error": "未解析到 uin/wxuin, 请粘贴完整 Cookie(含 uin= 与 qqmusic_key=/qm_keyst=)"}
     if not any(ck.get(k) for k in _KEY_KEYS):
         return {"error": "未解析到 qqmusic_key/qm_keyst 等取流密钥, 登录信息不完整"}
-    return {"ok": _save_cookie(ck), "logged_in": bool(_cookie_str())}
+    ck["_saved_at"] = int(time.time())
+    ok = _save_cookie(ck)
+    return {"ok": ok, "logged_in": bool(_cookie_str()), "can_refresh": can_refresh(ck)}
 
 
 def logout():
@@ -173,12 +695,14 @@ def logout():
         os.remove(COOKIE_FILE)
     except OSError:
         pass
+    _reset_auth_cache()
     return {"ok": True}
 
 
 def list_my_playlists():
     """登录歌单: fcg_user_created_diss 需复刻网页精确参数
     (needNewCode=1 + g_tk_new_20200303 + cv/ct + hostuin=自身uin), 否则 disslist 恒空."""
+    maybe_auto_refresh(force=False)
     ck = _cookie_str()
     if not ck:
         return {"error": "未登录"}
@@ -279,32 +803,49 @@ def _qq_resolve_songid(song_mid, ck):
         return ""
 
 
+def _qq_post_auth(url_tpl, extra_fields, referer="https://y.qq.com/n/ryqq/profile/create"):
+    """带自动续期重试的 QQ 音乐写接口 POST."""
+    maybe_auto_refresh(force=False)
+    for attempt in range(2):
+        ck = _cookie_str()
+        if not ck:
+            return {"error": "请先登录 QQ 音乐"}
+        uin = _uin()
+        gk = _gtk_login()
+        form = {
+            "loginUin": uin,
+            "hostUin": "0",
+            "format": "json",
+            "inCharset": "utf8",
+            "outCharset": "utf-8",
+            "notice": "0",
+            "platform": "yqq",
+            "needNewCode": "0",
+            "g_tk": str(gk),
+            "g_tk_new_20200303": str(gk),
+            "utf8": "1",
+            "formsender": "4",
+        }
+        form.update(extra_fields)
+        j = _qq_post_form(url_tpl % gk, form, ck, referer=referer)
+        if isinstance(j, dict) and j.get("code") in _AUTH_EXPIRED_CODES:
+            if attempt == 0 and refresh_cookie(force=True).get("ok"):
+                continue
+            return {"error": "QQ 音乐 Cookie 已过期，请重新登录", "expired": True}
+        return j
+    return {"error": "QQ 音乐 Cookie 已过期，请重新登录", "expired": True}
+
+
 def create_playlist(name):
-    ck = _cookie_str()
-    if not ck:
+    if not _cookie_str():
         return {"error": "请先登录 QQ 音乐"}
     name = str(name or "").strip()[:40]
     if not name:
         return {"error": "歌单名称不能为空"}
-    uin = _uin()
-    gk = _gtk_login()
-    url = "https://c.y.qq.com/splcloud/fcgi-bin/create_playlist.fcg?g_tk=%d" % gk
-    j = _qq_post_form(url, {
-        "loginUin": uin,
-        "hostUin": "0",
-        "format": "json",
-        "inCharset": "utf8",
-        "outCharset": "utf-8",
-        "notice": "0",
-        "platform": "yqq",
-        "needNewCode": "0",
-        "g_tk": str(gk),
-        "g_tk_new_20200303": str(gk),
-        "utf8": "1",
-        "formsender": "4",
-        "source": "103",
-        "dirName": name,
-    }, ck)
+    j = _qq_post_auth(
+        "https://c.y.qq.com/splcloud/fcgi-bin/create_playlist.fcg?g_tk=%d",
+        {"source": "103", "dirName": name},
+    )
     if not isinstance(j, dict):
         return {"error": "创建歌单失败"}
     if j.get("code") not in (0, None) or j.get("error"):
@@ -313,103 +854,57 @@ def create_playlist(name):
 
 
 def rename_playlist(dirid, name):
-    ck = _cookie_str()
-    if not ck:
+    if not _cookie_str():
         return {"error": "请先登录 QQ 音乐"}
     did = str(dirid or "").strip()
     name = str(name or "").strip()[:40]
     if not did or not name:
         return {"error": "歌单参数不完整"}
-    uin = _uin()
-    gk = _gtk_login()
-    url = "https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_moddir.fcg?g_tk=%d" % gk
-    j = _qq_post_form(url, {
-        "loginUin": uin,
-        "hostUin": "0",
-        "format": "json",
-        "inCharset": "utf8",
-        "outCharset": "utf-8",
-        "notice": "0",
-        "platform": "yqq",
-        "needNewCode": "0",
-        "g_tk": str(gk),
-        "g_tk_new_20200303": str(gk),
-        "utf8": "1",
-        "formsender": "4",
-        "source": "103",
-        "dirid": did,
-        "dirName": name,
-    }, ck)
+    j = _qq_post_auth(
+        "https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_moddir.fcg?g_tk=%d",
+        {"source": "103", "dirid": did, "dirName": name},
+    )
     if not isinstance(j, dict) or j.get("code") not in (0, None) or j.get("error"):
         return {"error": str((j or {}).get("msg") or (j or {}).get("error") or ("重命名失败(code=%s)" % (j or {}).get("code")))}
     return {"ok": True, "dirid": did, "name": name}
 
 
 def delete_playlist(dirid):
-    ck = _cookie_str()
-    if not ck:
+    if not _cookie_str():
         return {"error": "请先登录 QQ 音乐"}
     did = str(dirid or "").strip()
     if not did:
         return {"error": "歌单 ID 无效"}
     if did == "201":
         return {"error": "无法删除「我喜欢」默认歌单"}
-    uin = _uin()
-    gk = _gtk_login()
-    url = "https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_deldir.fcg?g_tk=%d" % gk
-    j = _qq_post_form(url, {
-        "loginUin": uin,
-        "hostUin": "0",
-        "format": "json",
-        "inCharset": "utf8",
-        "outCharset": "utf-8",
-        "notice": "0",
-        "platform": "yqq",
-        "needNewCode": "0",
-        "g_tk": str(gk),
-        "g_tk_new_20200303": str(gk),
-        "utf8": "1",
-        "formsender": "4",
-        "source": "103",
-        "dirid": did,
-    }, ck)
+    j = _qq_post_auth(
+        "https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_deldir.fcg?g_tk=%d",
+        {"source": "103", "dirid": did},
+    )
     if not isinstance(j, dict) or j.get("code") not in (0, None) or j.get("error"):
         return {"error": str((j or {}).get("msg") or (j or {}).get("error") or ("删除歌单失败(code=%s)" % (j or {}).get("code")))}
     return {"ok": True}
 
 
 def add_to_playlist(dirid, song_mid):
-    ck = _cookie_str()
-    if not ck:
+    if not _cookie_str():
         return {"error": "请先登录 QQ 音乐"}
     did = str(dirid or "").strip()
     mid = str(song_mid or "").strip()
     if not did or not mid:
         return {"error": "参数不完整"}
-    uin = _uin()
-    gk = _gtk_login()
-    url = "https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_add2songdir.fcg?g_tk=%d" % gk
-    j = _qq_post_form(url, {
-        "loginUin": uin,
-        "hostUin": "0",
-        "format": "json",
-        "inCharset": "utf8",
-        "outCharset": "utf-8",
-        "notice": "0",
-        "platform": "yqq",
-        "needNewCode": "0",
-        "g_tk": str(gk),
-        "g_tk_new_20200303": str(gk),
-        "typelist": "13",
-        "midlist": mid,
-        "dirid": did,
-        "addtype": "",
-        "formsender": "4",
-        "source": "153",
-        "r2": "0",
-        "r3": "1",
-        "utf8": "1",
-    }, ck)
+    j = _qq_post_auth(
+        "https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_add2songdir.fcg?g_tk=%d",
+        {
+            "typelist": "13",
+            "midlist": mid,
+            "dirid": did,
+            "addtype": "",
+            "source": "153",
+            "r2": "0",
+            "r3": "1",
+        },
+    )
     if not isinstance(j, dict) or j.get("error"):
         return {"error": str((j or {}).get("error") or "添加歌曲失败")}
     code = j.get("code")
@@ -430,27 +925,10 @@ def remove_from_playlist(dirid, song_id="", song_mid=""):
         sid = _qq_resolve_songid(song_mid or sid, ck)
     if not did or not sid:
         return {"error": "无法定位该歌曲的 QQ 音乐 ID"}
-    uin = _uin()
-    gk = _gtk_login()
-    url = "https://c.y.qq.com/qzone/fcg-bin/fcg_music_delbatchsong.fcg?g_tk=%d" % gk
-    j = _qq_post_form(url, {
-        "loginUin": uin,
-        "hostUin": "0",
-        "format": "json",
-        "inCharset": "utf8",
-        "outCharset": "utf-8",
-        "notice": "0",
-        "platform": "yqq",
-        "needNewCode": "0",
-        "g_tk": str(gk),
-        "g_tk_new_20200303": str(gk),
-        "dirid": did,
-        "ids": sid,
-        "types": "3",
-        "source": "103",
-        "formsender": "4",
-        "utf8": "1",
-    }, ck)
+    j = _qq_post_auth(
+        "https://c.y.qq.com/qzone/fcg-bin/fcg_music_delbatchsong.fcg?g_tk=%d",
+        {"dirid": did, "ids": sid, "types": "3", "source": "103"},
+    )
     if not isinstance(j, dict) or j.get("code") not in (0, None) or j.get("error"):
         return {"error": str((j or {}).get("msg") or (j or {}).get("error") or ("移除歌曲失败(code=%s)" % (j or {}).get("code")))}
     return {"ok": True}
@@ -851,22 +1329,34 @@ def get_playlist(ref, quick=False):
     登录 Cookie 下可完整读取"我喜欢"等私有歌单. quick=True 供首页可用性探测,
     使用短超时且不重试, 避免阻塞首页加载."""
     ref = ("%s" % ref).strip()
-    ck = _cookie_str()
-    uin = _uin()
-    gk = _gtk_login() if ck else _gtk()
-    url = ("https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg"
-           "?type=1&json=1&utf8=1&onlysong=0&disstid=%s&g_tk=%d&loginUin=%s"
-           "&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0"
-           "&platform=yqq&needNewCode=0" % (urllib.parse.quote(ref), gk, uin if ck else "0"))
-    try:
+    if not quick:
+        maybe_auto_refresh(force=False)
+
+    def _fetch():
+        ck = _cookie_str()
+        uin = _uin()
+        gk = _gtk_login() if ck else _gtk()
+        url = ("https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg"
+               "?type=1&json=1&utf8=1&onlysong=0&disstid=%s&g_tk=%d&loginUin=%s"
+               "&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0"
+               "&platform=yqq&needNewCode=0" % (urllib.parse.quote(ref), gk, uin if ck else "0"))
         if quick:
-            j = _home_get(url, headers=_headers(ck) if ck else QQ_HEADERS)
-        else:
-            j = http_get(url, headers=_headers(ck) if ck else QQ_HEADERS)
+            return ck, _home_get(url, headers=_headers(ck) if ck else QQ_HEADERS)
+        return ck, http_get(url, headers=_headers(ck) if ck else QQ_HEADERS)
+
+    try:
+        ck, j = _fetch()
+        cds = j.get("cdlist") or []
+        if not cds and not quick and ck:
+            if (j.get("code") in _AUTH_EXPIRED_CODES or check_expired(force=False) is True):
+                if refresh_cookie(force=True).get("ok"):
+                    ck, j = _fetch()
+                    cds = j.get("cdlist") or []
     except Exception as e:
         return {"error": "获取歌单失败: %s" % e}
-    cds = j.get("cdlist") or []
     if not cds:
+        if not quick and ck and check_expired(force=False) is True:
+            return {"error": "QQ 音乐 Cookie 已过期，请重新登录"}
         return {"error": "歌单为空或无权限"}
     vec = cds[0].get("songlist") or []
     out = []
@@ -899,28 +1389,29 @@ def get_stream(s, quality="exhigh"):
     q = str(quality or "exhigh").strip().lower()
     plan = _QQ_QUALITY_PLAN.get(q) or _QQ_QUALITY_PLAN["exhigh"]
     guid = _guid()
-    ck = _cookie_str()
-    uin = _uin()
-    gk = _gtk_login() if ck else _gtk()
     h_out = {"Referer": "https://y.qq.com/", "User-Agent": UA}
+    maybe_auto_refresh(force=False)
 
-    def _query_vkey(filenames=None):
+    def _query_vkey(filenames, ck_s, uin_s, gk_i):
         if filenames:
             param = {"guid": guid, "songmid": [mid] * len(filenames), "songtype": [0] * len(filenames),
-                     "filename": filenames, "uin": uin, "loginflag": 1, "platform": "20"}
+                     "filename": filenames, "uin": uin_s, "loginflag": 1, "platform": "20"}
         else:
             param = {"guid": guid, "songmid": [mid], "songtype": [0],
-                     "uin": uin, "loginflag": 1, "platform": "20"}
+                     "uin": uin_s, "loginflag": 1, "platform": "20"}
         data = {"req_0": {"module": "vkey.GetVkeyServer", "method": "CgiGetVkey", "param": param},
-                "comm": {"uin": uin, "format": "json", "ct": 24, "cv": 0}}
+                "comm": {"uin": uin_s, "format": "json", "ct": 24, "cv": 0}}
         url = ("https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&g_tk=%d&loginUin=%s"
                "&hostUin=0&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json"
-               "&needNewCode=0&data=%s" % (gk, uin, urllib.parse.quote(json.dumps(data))))
-        return http_get(url, headers=_headers(ck))
+               "&needNewCode=0&data=%s" % (gk_i, uin_s, urllib.parse.quote(json.dumps(data))))
+        return http_get(url, headers=_headers(ck_s))
 
-    try:
+    def _try_once():
+        ck_s = _cookie_str()
+        uin_s = _uin()
+        gk_i = _gtk_login() if ck_s else _gtk()
         fns = ["%s%s.%s" % (pre, mmid, ext) for pre, ext, _ in plan]
-        j = _query_vkey(fns)
+        j = _query_vkey(fns, ck_s, uin_s, gk_i)
         d = (j.get("req_0") or {}).get("data") or {}
         items = d.get("midurlinfo") or []
         sip = d.get("sip") or []
@@ -929,16 +1420,29 @@ def get_stream(s, quality="exhigh"):
             purl = (it or {}).get("purl") or ""
             if purl:
                 got_q = plan[idx][2] if idx < len(plan) else q
-                return {"url": base + purl, "headers": h_out, "quality": got_q}
-        j2 = _query_vkey(None)
+                return {"url": base + purl, "headers": h_out, "quality": got_q}, ck_s, d
+        j2 = _query_vkey(None, ck_s, uin_s, gk_i)
         d2 = (j2.get("req_0") or {}).get("data") or {}
         items2 = d2.get("midurlinfo") or []
         purl2 = items2[0].get("purl") if items2 else ""
         if purl2:
             sip2 = d2.get("sip") or []
             base2 = sip2[0] if sip2 and sip2[0] else "http://dl.stream.qqmusic.qq.com/"
-            return {"url": base2 + purl2, "headers": h_out, "quality": "standard"}
-        return {"error": "该曲目需要VIP或付费" + ("(Cookie 可能失效)" if ck else "")}
+            return {"url": base2 + purl2, "headers": h_out, "quality": "standard"}, ck_s, d2
+        return None, ck_s, d
+
+    try:
+        res, ck, d = _try_once()
+        if res:
+            return res
+        if ck and not d.get("login_key"):
+            if refresh_cookie(force=True).get("ok"):
+                res2, ck, d = _try_once()
+                if res2:
+                    return res2
+        if ck and check_expired(force=False) is True:
+            return {"error": "QQ 音乐 Cookie 已过期，请重新登录"}
+        return {"error": "该曲目需要VIP或付费" + ("(Cookie 可能失效)" if ck and not d.get("login_key") else "")}
     except Exception as e:
         return {"error": "获取播放地址失败: %s" % e}
 
@@ -955,7 +1459,7 @@ def hq_purl(songmid, quality="M800"):
     ck = _cookie_str()
     uin = _uin()
     gk = _gtk_login() if ck else _gtk()
-    name = "%s%s%s.%s" % (quality, mid, mid, "flac" if quality.startswith("F") else "mp3")
+    name = "%s%s.%s" % (quality, mid, "flac" if quality.startswith("F") else "mp3")
     data = {"req_0": {"module": "vkey.GetVkeyServer", "method": "CgiGetVkey",
                       "param": {"guid": guid, "songmid": [mid], "songtype": [0],
                                 "filename": [name], "uin": uin,

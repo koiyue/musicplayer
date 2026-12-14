@@ -257,12 +257,14 @@
     <button class="modal-close" id="qqlogin-close">✕</button>
     <h3>QQ音乐登录</h3>
     <div class="login-pane" id="pane-qq">
+      <p class="qr-tip hidden" id="qq-status-tip"></p>
       <button class="wide-btn" id="qq-native">在应用内登录（推荐，自动写入）</button>
-      <p class="qr-tip">在弹出的官方页面中扫码或账号登录 QQ 音乐，完成后自动保存登录态，无需手动复制 Cookie</p>
+      <p class="qr-tip">在弹出的官方页面中扫码或账号登录 QQ 音乐，完成后自动保存登录态与续期凭证，无需手动复制 Cookie</p>
       <p class="qr-tip err" id="qq-native-msg"></p>
       <p class="qr-tip">或手动粘贴 Cookie：在电脑浏览器登录 y.qq.com 后，按 F12 打开开发者工具，在 Network 任意请求的 Request Headers 中复制完整 Cookie 粘贴到下方（需包含 uin= 与 qqmusic_key= 或 qm_keyst=）</p>
       <textarea id="qq-cookie-input" rows="4" placeholder="uin=123456789; qqmusic_key=Q_H_L_...; qm_keyst=Q_H_L_..."></textarea>
       <button class="wide-btn" id="qq-cookie-save">保存登录</button>
+      <button class="wide-btn ghost hidden" id="qq-refresh" style="margin-top:8px">立即续期 Cookie</button>
       <button class="wide-btn hidden" id="qq-logout" style="margin-top:8px">退出登录</button>
       <p class="qr-tip err" id="qq-cookie-msg"></p>
     </div>

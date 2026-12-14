@@ -6751,9 +6751,15 @@ async function loadHistoryView() {
 }
 
 function loginRowHtml(key, name) {
+  const st = (state.login && state.login[key]) || {};
   const ok = loggedIn(key);
   const who = loginWho(key);
-  const right = ok ? ("已登录" + (who ? " · " + esc(who) : "")) : "未登录 ›";
+  let right = "未登录 ›";
+  if (ok) {
+    right = "已登录" + (key === "qq" && st.can_refresh ? " · 自动续期" : (who ? " · " + esc(who) : ""));
+  } else if (key === "qq" && st.expired) {
+    right = "已过期，请重登 ›";
+  }
   return '<button class="login-row" data-src="' + key + '">' +
     '<span class="login-left">' + esc(name) + (ok ? '<i class="on-dot"></i>' : "") + "</span>" +
     '<span class="login-state' + (ok ? " on" : "") + '">' + right + "</span></button>";
@@ -6806,19 +6812,47 @@ function renderLoginList() {
 
 function renderLoginSource(key) {
   const name = SRC_NAME[key] || key;
+  const st = (state.login && state.login[key]) || {};
   const isLogged = loggedIn(key);
+  const hasCookie = isLogged || !!st.has_cookie;
   const logoutMap = { netease: "/api/netease/logout", qq: "/api/qq/logout", bilibili: "/api/bili/logout", douyin: "/api/douyin/logout", douyu: "/api/douyu/logout" };
+  let qqNote = "";
+  if (key === "qq") {
+    if (st.expired) qqNote = '<p class="login-note" style="color:var(--accent,#e25574)">当前 Cookie 已过期，请重新登录（重新登录后会自动保存续期凭证）。</p>';
+    else if (isLogged && st.can_refresh) qqNote = '<p class="login-note">已开启自动续期，登录态临期时将自动刷新。</p>';
+    else if (isLogged) qqNote = '<p class="login-note">当前 Cookie 缺少续期凭证，重新登录后可启用自动续期。</p>';
+  }
   $("login-body").innerHTML =
     '<div class="login-panel"><div class="login-tip">' + esc(name) + " 登录方式</div>" +
+    qqNote +
     '<button id="lg-web" type="button" class="login-big primary">网页登录（账号 / 密码）</button>' +
     (key === "netease" ? '<button id="lg-phone" type="button" class="login-big">手机号验证码登录（官方页面）</button>' : "") +
-    (isLogged && logoutMap[key] ? '<button id="lg-logout" type="button" class="login-big">退出登录</button>' : "") +
+    (key === "qq" && st.has_cookie && st.can_refresh ? '<button id="lg-qq-refresh" type="button" class="login-big">立即续期 Cookie</button>' : "") +
+    (hasCookie && logoutMap[key] ? '<button id="lg-logout" type="button" class="login-big">退出登录</button>' : "") +
     '<button id="lg-back" type="button" class="login-big">返回</button>' +
     '<p class="login-note">网页登录由官方页面处理账号密码和验证码，登录成功后自动保存。</p></div>';
   $("lg-web").onclick = () => openWebLogin(key);
   const lgPhone = $("lg-phone");
   // 与桌面端一致: 验证码登录走官方登录组件(应用内打开官方页面并自动停在手机号表单)
   if (lgPhone) lgPhone.onclick = () => openWebLogin("netease");
+  const lgRef = $("lg-qq-refresh");
+  if (lgRef) {
+    lgRef.onclick = async () => {
+      lgRef.disabled = true;
+      lgRef.textContent = "续期中…";
+      try {
+        const r = await fetch("/api/qq/refresh", { method: "POST", headers: { "Content-Type": "application/json", "X-MH-Token": TOKEN }, body: "{}" });
+        const j = await r.json();
+        toast(j && j.ok ? "QQ 音乐 Cookie 续期成功" : ((j && j.error) || "续期失败，请重新登录"));
+        await refreshLoginStatus();
+        renderLoginSource(key);
+      } catch (e) {
+        toast("续期失败");
+        lgRef.disabled = false;
+        lgRef.textContent = "立即续期 Cookie";
+      }
+    };
+  }
   const lgOut = $("lg-logout");
   if (lgOut && logoutMap[key]) {
     lgOut.onclick = async () => {

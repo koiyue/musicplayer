@@ -5806,7 +5806,8 @@ async function refreshLoginState() {
     const j = await api("/api/netease/status");
     state.loggedIn = !!(j.logged_in || j.nickname);
     const q = await api("/api/qq/status");
-    state.qqLoggedIn = !!(q.logged_in || q.uin);
+    state.qqStatus = q || {};
+    state.qqLoggedIn = !!(q && q.logged_in && !q.expired);
     const b = await api("/api/bili/status");
     state.biliLoggedIn = !!(b.logged_in);
     state.biliVip = !!(b.vip);
@@ -5817,7 +5818,9 @@ async function refreshLoginState() {
     state.douyuUname = dyu.uname || "";
     const bl = $("btn-login"), bq = $("btn-qqlogin"), bb = $("btn-bililogin"), bd = $("btn-douyinlogin"), bdyu = $("btn-douyulogin");
     bl.title = state.loggedIn ? "网易云账号（已登录）" : "网易云登录";
-    bq.title = state.qqLoggedIn ? "QQ音乐账号（已登录）" : "QQ音乐登录";
+    bq.title = state.qqLoggedIn
+      ? ("QQ音乐账号（已登录" + (q.can_refresh ? " · 自动续期" : "") + "）")
+      : (q && q.expired ? "QQ音乐账号（Cookie 已过期，请重新登录）" : "QQ音乐登录");
     bb.title = state.biliLoggedIn ? ("哔哩哔哩账号（已登录" + (state.biliVip ? " · 大会员" : "") + "）") : "哔哩哔哩登录";
     if (bd) bd.title = state.douyinLoggedIn ? "抖音 Cookie（已配置）" : "抖音 Cookie";
     if (bdyu) bdyu.title = state.douyuLoggedIn ? ("斗鱼账号（已登录" + (state.douyuUname ? " · " + state.douyuUname : "") + "）") : "斗鱼登录";
@@ -5832,12 +5835,63 @@ async function refreshLoginState() {
 }
 
 // ---------------- QQ音乐登录 ----------------
-$("btn-qqlogin").addEventListener("click", () => {
+function updateQqModalState() {
+  const qs = state.qqStatus || {};
+  const tip = $("qq-status-tip");
+  const btnRef = $("qq-refresh");
+  if (tip) {
+    if (qs.expired) {
+      tip.textContent = "当前 QQ 音乐 Cookie 已过期，请重新登录（重新登录后会自动保存续期凭证）";
+      tip.className = "qr-tip err";
+    } else if (state.qqLoggedIn && qs.can_refresh) {
+      tip.textContent = "已登录 · 已开启自动续期";
+      tip.className = "qr-tip";
+    } else if (state.qqLoggedIn) {
+      tip.textContent = "已登录 · 当前 Cookie 缺少续期凭证，重新登录后可启用自动续期";
+      tip.className = "qr-tip";
+    } else {
+      tip.textContent = "";
+      tip.className = "qr-tip hidden";
+    }
+  }
+  if (btnRef) btnRef.classList.toggle("hidden", !(qs.has_cookie && qs.can_refresh));
+  $("qq-logout").classList.toggle("hidden", !(state.qqLoggedIn || qs.has_cookie));
+}
+$("btn-qqlogin").addEventListener("click", async () => {
   $("qqlogin-modal").classList.remove("hidden");
   $("qq-cookie-msg").textContent = "";
   $("qq-native-msg").textContent = "";
-  $("qq-logout").classList.toggle("hidden", !state.qqLoggedIn);
+  updateQqModalState();
+  await refreshLoginState();
+  updateQqModalState();
 });
+if ($("qq-refresh")) {
+  $("qq-refresh").addEventListener("click", async () => {
+    const btn = $("qq-refresh");
+    const msg = $("qq-cookie-msg");
+    btn.disabled = true;
+    msg.textContent = "正在续期 QQ 音乐 Cookie…";
+    try {
+      const r = await fetch("/api/qq/refresh", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+      });
+      const j = await r.json();
+      if (j && j.ok) {
+        msg.textContent = "续期成功 ✓";
+        await refreshLoginState();
+        updateQqModalState();
+      } else {
+        msg.textContent = (j && j.error) || "续期失败，请重新登录";
+        await refreshLoginState();
+        updateQqModalState();
+      }
+    } catch (e) {
+      msg.textContent = "续期失败: " + e;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
 $("qq-native").addEventListener("click", async () => {
   const msg = $("qq-native-msg");
   const bridge = window.pywebview && window.pywebview.api;

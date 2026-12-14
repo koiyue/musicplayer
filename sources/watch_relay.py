@@ -24,6 +24,7 @@ import sqlite3
 import threading
 import time
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -392,7 +393,7 @@ def sanitize_cookies(raw):
             vs = str(v or "").strip()[:2048]
             if ks and vs and "\r" not in ks and "\n" not in ks and "\r" not in vs and "\n" not in vs:
                 clean[ks] = vs
-            if len(clean) >= 32:
+            if len(clean) >= 48:
                 break
         if clean:
             out[plat] = clean
@@ -400,6 +401,219 @@ def sanitize_cookies(raw):
     if len(encoded) > COOKIE_MAX_JSON:
         raise ValueError("Cookie 数据过大")
     return out
+
+
+# ---------- 持久房间 QQ 音乐 Cookie 服务端自动续期(纯标准库) ----------
+
+_QQ_ZZC_P1 = (23, 14, 6, 36, 16, 7, 19)
+_QQ_ZZC_P2 = (16, 1, 32, 12, 19, 27, 8, 5)
+_QQ_ZZC_SCR = (89, 39, 179, 150, 218, 82, 58, 252, 177, 52, 186, 123, 120, 64, 242, 133, 143, 161, 121, 179)
+_QQ_KEY_KEYS = ("qqmusic_key", "qm_keyst", "music_key", "skey", "qm36")
+_QQ_NON_HEADER_KEYS = frozenset((
+    "refresh_key", "musickeyCreateTime", "keyExpiresIn", "expired_at",
+    "str_musicid", "openid", "unionid", "access_token", "refresh_token",
+))
+_QQ_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+
+
+def _qq_zzc_sign(payload_bytes):
+    h = hashlib.sha1(payload_bytes).hexdigest().upper()
+    p1 = "".join(h[i] for i in _QQ_ZZC_P1)
+    p2 = "".join(h[i] for i in _QQ_ZZC_P2)
+    p3 = bytes(v ^ int(h[i * 2:i * 2 + 2], 16) for i, v in enumerate(_QQ_ZZC_SCR))
+    b64 = re.sub(rb"[\\/+=]", b"", base64.b64encode(p3)).decode("utf-8")
+    return ("zzc%s%s%s" % (p1, b64, p2)).lower()
+
+
+def _qq_uin(ck):
+    u = str((ck or {}).get("uin") or (ck or {}).get("p_uin") or (ck or {}).get("luin") or (ck or {}).get("wxuin") or "")
+    m = re.match(r"^[ouOU]0*(\d+)$", u.strip())
+    return (m.group(1) if m else u.strip()) or "0"
+
+
+def _qq_gtk(skey):
+    h = 5381
+    for ch in (skey or ""):
+        h = (h + ((h << 5) & 0xFFFFFFFF) + ord(ch)) & 0xFFFFFFFF
+    return h & 0x7fffffff
+
+
+def _qq_tme_login_type(ck):
+    key = str((ck or {}).get("qqmusic_key") or (ck or {}).get("qm_keyst") or (ck or {}).get("music_key") or "")
+    if key.startswith("W_X"):
+        return 1
+    if key.startswith("Q_H_L"):
+        return 2
+    if (ck or {}).get("wxrefresh_token") or (ck or {}).get("wxopenid") or (ck or {}).get("wxuin"):
+        return 1
+    if (ck or {}).get("psrf_qqrefresh_token") or (ck or {}).get("psrf_qqopenid"):
+        return 2
+    tme = str((ck or {}).get("tmeLoginType") or "").strip()
+    if tme in ("1", "2"):
+        return int(tme)
+    lt = str((ck or {}).get("login_type") or "").strip()
+    return 1 if lt == "2" else 2
+
+
+def _qq_can_refresh(ck):
+    if not isinstance(ck, dict) or not any(ck.get(k) for k in _QQ_KEY_KEYS):
+        return False
+    return bool(
+        ck.get("refresh_key")
+        or ck.get("wxrefresh_token")
+        or ck.get("psrf_qqrefresh_token")
+        or ck.get("refresh_token")
+    )
+
+
+def _qq_needs_refresh(ck):
+    if not _qq_can_refresh(ck):
+        return False
+    created = 0
+    for k in ("musickeyCreateTime", "psrf_musickey_createtime"):
+        v = ck.get(k)
+        if v:
+            try:
+                ts = int(v)
+                if ts > 1_000_000_000:
+                    created = ts
+                    break
+            except (TypeError, ValueError):
+                pass
+    if created <= 0:
+        return True
+    age = time.time() - created
+    try:
+        exp_in = int(ck.get("keyExpiresIn") or 0)
+    except (TypeError, ValueError):
+        exp_in = 0
+    if exp_in > 0:
+        threshold = max(3600, min(exp_in - 6 * 3600, int(exp_in * 0.6)))
+        return age >= threshold
+    return age >= 12 * 3600
+
+
+def _qq_refresh_cookie_dict(ck, timeout=10):
+    """纯标准库调用 QQ 音乐 LoginServer.Login 刷新持久房 QQ Cookie, 成功返回新字典."""
+    if not _qq_can_refresh(ck):
+        return None
+    uin = _qq_uin(ck)
+    key = str(ck.get("qqmusic_key") or ck.get("qm_keyst") or ck.get("music_key") or "")
+    gk = _qq_gtk(key)
+    tme_type = _qq_tme_login_type(ck)
+    if tme_type == 1:
+        param = {
+            "openid": str(ck.get("wxopenid") or ck.get("openid") or ""),
+            "refresh_token": str(ck.get("wxrefresh_token") or ck.get("refresh_token") or ""),
+            "str_musicid": str(ck.get("str_musicid") or uin),
+            "musickey": key,
+            "unionid": str(ck.get("wxunionid") or ck.get("unionid") or ""),
+            "refresh_key": str(ck.get("refresh_key") or ""),
+            "loginMode": 2,
+        }
+    else:
+        try:
+            musicid_int = int(uin)
+        except (TypeError, ValueError):
+            musicid_int = 0
+        try:
+            expired_in = int(ck.get("psrf_access_token_expiresAt") or ck.get("expired_at") or 0)
+        except (TypeError, ValueError):
+            expired_in = 0
+        param = {
+            "openid": str(ck.get("psrf_qqopenid") or ck.get("openid") or ""),
+            "access_token": str(ck.get("psrf_qqaccess_token") or ck.get("access_token") or ""),
+            "refresh_token": str(ck.get("psrf_qqrefresh_token") or ck.get("refresh_token") or ""),
+            "expired_in": expired_in,
+            "musicid": musicid_int,
+            "musickey": key,
+            "refresh_key": str(ck.get("refresh_key") or ""),
+            "loginMode": 2,
+        }
+    payload = {
+        "comm": {
+            "ct": "24", "cv": "4747474", "platform": "yqq.json", "chid": "0",
+            "uin": str(uin), "authst": key, "g_tk": str(gk), "g_tk_new_20200303": str(gk),
+            "format": "json", "inCharset": "utf-8", "outCharset": "utf-8",
+            "notice": "0", "need_new_code": "1", "tmeLoginType": str(tme_type),
+        },
+        "req_0": {
+            "module": "music.login.LoginServer",
+            "method": "Login",
+            "param": param,
+        },
+    }
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    url = "https://u.y.qq.com/cgi-bin/musics.fcg?_=%d&sign=%s" % (int(time.time() * 1000), _qq_zzc_sign(raw))
+    ck_header = "; ".join(
+        "%s=%s" % (k, v)
+        for k, v in ck.items()
+        if v and not str(k).startswith("_") and k not in _QQ_NON_HEADER_KEYS
+    )
+    headers = {
+        "Referer": "https://y.qq.com/",
+        "Origin": "https://y.qq.com",
+        "User-Agent": _QQ_UA,
+        "Content-Type": "application/json; charset=UTF-8",
+    }
+    if ck_header:
+        headers["Cookie"] = ck_header
+    req = urllib.request.Request(url, data=raw, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            j = json.loads(resp.read(256 * 1024).decode("utf-8", "replace"))
+    except Exception:
+        return None
+    req0 = j.get("req_0") if isinstance(j, dict) else None
+    if not isinstance(req0, dict) or req0.get("code") != 0:
+        return None
+    data = req0.get("data") if isinstance(req0.get("data"), dict) else {}
+    new_key = str(data.get("musickey") or "").strip()
+    if not new_key:
+        return None
+    now_ts = int(time.time())
+    updated = dict(ck)
+    updated["qqmusic_key"] = new_key
+    updated["qm_keyst"] = new_key
+    ctime = int(data.get("musickeyCreateTime") or now_ts)
+    updated["psrf_musickey_createtime"] = str(ctime)
+    updated["musickeyCreateTime"] = str(ctime)
+    if data.get("keyExpiresIn"):
+        updated["keyExpiresIn"] = str(data["keyExpiresIn"])
+    if data.get("refresh_key"):
+        updated["refresh_key"] = str(data["refresh_key"])
+    if data.get("refresh_token"):
+        rt = str(data["refresh_token"])
+        updated["refresh_token"] = rt
+        updated["wxrefresh_token" if tme_type == 1 else "psrf_qqrefresh_token"] = rt
+    if data.get("access_token"):
+        at = str(data["access_token"])
+        updated["access_token"] = at
+        updated["psrf_qqaccess_token"] = at
+    if data.get("expired_at"):
+        ea = str(data["expired_at"])
+        updated["expired_at"] = ea
+        updated["psrf_access_token_expiresAt"] = ea
+    if data.get("openid"):
+        oid = str(data["openid"])
+        updated["openid"] = oid
+        updated["wxopenid" if tme_type == 1 else "psrf_qqopenid"] = oid
+    if data.get("unionid"):
+        uid_s = str(data["unionid"])
+        updated["unionid"] = uid_s
+        updated["wxunionid" if tme_type == 1 else "psrf_qqunionid"] = uid_s
+    if data.get("encryptUin"):
+        updated["euin"] = str(data["encryptUin"])
+    new_uid = str(data.get("str_musicid") or data.get("musicid") or "").strip()
+    if new_uid and new_uid != "0":
+        updated["str_musicid"] = new_uid
+        updated["uin"] = new_uid
+        if tme_type == 1:
+            updated["wxuin"] = new_uid
+    if data.get("loginType"):
+        updated["tmeLoginType"] = str(data["loginType"])
+    return updated
 
 
 def default_db_path():
@@ -870,6 +1084,8 @@ class PersistentRoom:
         self.revoked = set()
         self.deleted = False
         self.cond = threading.Condition(threading.RLock())
+        self._qq_refresh_lock = threading.Lock()
+        self._qq_refresh_fail_at = 0.0
         # 兼容升级前已创建的持久房间: 若 kook_members 尚为空, 补录创建者为首位永久成员
         if self.owner_token_hash and self.store.count_members(self.room_id) == 0:
             self.store.upsert_member(
@@ -1385,16 +1601,67 @@ class PersistentRoom:
             if not envelope or not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", nonce):
                 return {"ok": False, "error": "加密 Cookie 信封无效"}
             try:
-                cookies = sanitize_cookies(open_wire("upload|%s|%s" % (self.room_id, nonce), envelope))
+                incoming = sanitize_cookies(open_wire("upload|%s|%s" % (self.room_id, nonce), envelope))
+                if body.get("merge") and self.cookie_enc:
+                    merged = self.store.decrypt_cookies(self.room_id, self.cookie_enc) or {}
+                    merged.update(incoming)
+                    cookies = sanitize_cookies(merged)
+                else:
+                    cookies = incoming
                 cookie_enc = self.store.encrypt_cookies(self.room_id, cookies)
             except ValueError as e:
                 return {"ok": False, "error": "Cookie 校验失败: %s" % e}
             self.cookie_enc = cookie_enc
+            self._qq_refresh_fail_at = 0.0
             self.store.save_cookie_enc(self.room_id, cookie_enc)
             self._event_locked("cookie-updated", {"hasCookie": bool(cookie_enc), "by": rec["name"]})
             return {"ok": True, "hasCookie": bool(cookie_enc), "platforms": list(cookies)}
 
+    def maybe_refresh_qq_cookie(self, force=False):
+        """在持久房服务端静默续期 QQ 音乐 Cookie(网络请求在房间锁外执行, 不阻塞聊天/同步)."""
+        if not self._qq_refresh_lock.acquire(blocking=False):
+            return False
+        try:
+            with self.cond:
+                if self.deleted or not self.cookie_enc:
+                    return False
+                if not force and (time.monotonic() - self._qq_refresh_fail_at) < 3600.0:
+                    return False
+                cookies = self.store.decrypt_cookies(self.room_id, self.cookie_enc) or {}
+                qq_ck = cookies.get("qq")
+            if not isinstance(qq_ck, dict) or not _qq_can_refresh(qq_ck):
+                return False
+            if not force and not _qq_needs_refresh(qq_ck):
+                return False
+            old_uin = _qq_uin(qq_ck)
+            updated_qq = _qq_refresh_cookie_dict(qq_ck, timeout=10)
+            if not updated_qq:
+                self._qq_refresh_fail_at = time.monotonic()
+                return False
+            with self.cond:
+                if self.deleted:
+                    return False
+                latest = self.store.decrypt_cookies(self.room_id, self.cookie_enc) if self.cookie_enc else {}
+                cur_qq = latest.get("qq") if isinstance(latest, dict) else None
+                # 防止网络请求期间房主已手动更换成另一账号
+                if isinstance(cur_qq, dict) and old_uin and _qq_uin(cur_qq) != old_uin:
+                    return False
+                latest = dict(latest) if isinstance(latest, dict) else {}
+                latest["qq"] = updated_qq
+                cookie_enc = self.store.encrypt_cookies(self.room_id, sanitize_cookies(latest))
+                self.cookie_enc = cookie_enc
+                self._qq_refresh_fail_at = 0.0
+                self.store.save_cookie_enc(self.room_id, cookie_enc)
+                self._event_locked("cookie-updated", {"hasCookie": True, "by": "auto-refresh"})
+            return True
+        except Exception:
+            self._qq_refresh_fail_at = time.monotonic()
+            return False
+        finally:
+            self._qq_refresh_lock.release()
+
     def cookie_grant(self, sid, body):
+        need_bg_refresh = False
         with self.cond:
             rec = self._session_locked(sid)
             if not rec:
@@ -1410,9 +1677,14 @@ class PersistentRoom:
             cookies = self.store.decrypt_cookies(self.room_id, self.cookie_enc)
             if not cookies:
                 return {"ok": True, "hasCookie": False, "cookieEnvelope": ""}
+            qq_ck = cookies.get("qq")
+            if isinstance(qq_ck, dict) and _qq_needs_refresh(qq_ck):
+                need_bg_refresh = True
             ctx = "grant|%s|%s|%s|%s" % (self.code, sid, mkey, nonce)
             envelope = seal_wire(ctx, cookies)
-            return {"ok": True, "hasCookie": True, "cookieEnvelope": envelope}
+        if need_bg_refresh:
+            threading.Thread(target=self.maybe_refresh_qq_cookie, daemon=True).start()
+        return {"ok": True, "hasCookie": True, "cookieEnvelope": envelope}
 
     def leave(self, sid):
         with self.cond:
@@ -1588,6 +1860,24 @@ class RelayServer(ThreadingHTTPServer):
         for row in self.store.load_all_rooms():
             self.kook_rooms[row["code"]] = PersistentRoom(self.store, row)
         threading.Thread(target=self._janitor_loop, daemon=True).start()
+        threading.Thread(target=self._cookie_refresh_loop, daemon=True).start()
+
+    def _cookie_refresh_loop(self):
+        """定期巡检所有 KOOK 持久房间的 QQ 音乐 Cookie, 即使全员离线也保持 24/7 自动续期."""
+        if self._stop.wait(30.0):
+            return
+        while True:
+            with self.lock:
+                krooms = list(self.kook_rooms.values())
+            for r in krooms:
+                if self._stop.is_set():
+                    return
+                try:
+                    r.maybe_refresh_qq_cookie(force=False)
+                except Exception:
+                    pass
+            if self._stop.wait(1800.0):
+                return
 
     def server_bind(self):
         if self.address_family == socket.AF_INET6:

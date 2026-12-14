@@ -3030,6 +3030,7 @@ class Api:
                     # Cookie; 主动按站点读取(当前页 Cookie 优先)
                     if source == "qq":
                         urls = ("https://y.qq.com/", "https://music.qq.com/",
+                                "https://c.y.qq.com/", "https://u.y.qq.com/",
                                 "https://open.weixin.qq.com/")
                     elif source in ("netease_qr", "netease_phone"):
                         urls = ("https://music.163.com/",)
@@ -3048,6 +3049,14 @@ class Api:
                         if all_ck:
                             extra = dict(extra or {})
                             extra.update(all_ck)
+                    elif source == "qq":
+                        # 补充抓取 .qq.com 域下可能为 httpOnly 的自动续期凭证(wxrefresh_token / psrf_qqrefresh_token 等)
+                        all_qq = _cdp_all_cookies(win, needle="qq.com")
+                        if all_qq:
+                            merged = dict(all_qq)
+                            if extra:
+                                merged.update(extra)
+                            extra = merged
                     if extra:
                         if source == "douyu":
                             found.update(extra)  # 主站正式 Cookie 覆盖登录页临时值

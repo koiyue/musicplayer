@@ -655,10 +655,20 @@ def _probe_cookie(platform, ck):
             except (TypeError, ValueError):
                 return True, False, uid
         if platform == "qq":
-            with qq.use_cookie(ck):
+            refreshed_box = {}
+            with qq.use_cookie(ck, on_update=lambda u: refreshed_box.update(u)):
                 uin = str(qq._uin() or "").lstrip("0")
                 if not uin or not qq._cookie_str():
                     return False, False, ""
+                exp = qq.check_expired(force=True)
+                if exp is True:
+                    if qq.can_refresh() and qq.refresh_cookie(force=True).get("ok"):
+                        if refreshed_box:
+                            ck.clear()
+                            ck.update(refreshed_box)
+                        uin = str(qq._uin() or uin).lstrip("0")
+                    else:
+                        return False, False, uin
                 out = qq.list_my_playlists()
                 if "error" in out:
                     # 歌单接口失败多为风控/网络, 有取流密钥就当作可用
@@ -856,9 +866,81 @@ def _watch_cache_host_cookies(payload):
     return True
 
 
+def _kook_push_cookies_bg(sid, code, room_id, relay_url, merged_cookies):
+    """后台把续期后的房间 Cookie 写回 KOOK 持久房(静默失败, 不阻塞播放)."""
+    if not (sid and code and room_id and isinstance(merged_cookies, dict) and merged_cookies):
+        return
+
+    def _run():
+        try:
+            nonce = secrets.token_urlsafe(16)
+            envelope = watch_relay.seal_wire("upload|%s|%s" % (room_id, nonce), merged_cookies)
+            status, data = _relay_json_request(
+                "POST",
+                "/w/%s/api/watch/cookie" % code,
+                {"session": sid, "cookieEnvelope": envelope, "cookieNonce": nonce, "merge": True},
+                timeout=10,
+                relay_url=relay_url or None,
+            )
+            if status == 200 and isinstance(data, dict) and data.get("ok"):
+                _watch_log("已回写续期后的 QQ Cookie 到持久房 room=%s" % room_id)
+        except Exception as e:
+            _watch_log("回写续期 Cookie 失败 room=%s err=%s" % (room_id, e))
+
+    threading.Thread(target=_run, name="watch-qq-cookie-sync", daemon=True).start()
+
+
+def _on_watch_qq_cookie_refreshed(sid, updated_qq):
+    """一起看房间内 QQ Cookie 续期成功: 立刻更新内存缓存并异步回写持久房."""
+    if not sid or not isinstance(updated_qq, dict) or not updated_qq:
+        return
+    push_args = None
+    with _watch_kook_lock:
+        rec = _watch_kook_cookies.get(str(sid))
+        if isinstance(rec, dict):
+            cookies = dict(rec.get("cookies") or {})
+            cookies["qq"] = dict(updated_qq)
+            rec["cookies"] = cookies
+            code = str(rec.get("code") or "")
+            rid = str(rec.get("roomId") or "")
+            rurl = str(rec.get("relayUrl") or "")
+            if code and rid:
+                push_args = (str(sid), code, rid, rurl, dict(cookies))
+    _watch_log("一起看 QQ Cookie 自动续期成功 session=%s" % sid)
+    if push_args:
+        _kook_push_cookies_bg(*push_args)
+
+
+def _on_local_qq_cookie_refreshed(updated_qq):
+    """本机 QQ Cookie 自动续期后, 同步刷新当前所在一起看房间内同账号的 QQ Cookie."""
+    if not isinstance(updated_qq, dict) or not updated_qq:
+        return
+    my_uin = str(qq._uin_of(updated_qq) or "").lstrip("0")
+    if not my_uin:
+        return
+    pushes = []
+    with _watch_kook_lock:
+        for sid, rec in list(_watch_kook_cookies.items()):
+            if not isinstance(rec, dict):
+                continue
+            cookies = dict(rec.get("cookies") or {})
+            cur_qq = cookies.get("qq")
+            cur_uin = str(qq._uin_of(cur_qq) or "").lstrip("0") if isinstance(cur_qq, dict) else ""
+            if cur_uin and cur_uin == my_uin:
+                cookies["qq"] = dict(updated_qq)
+                rec["cookies"] = cookies
+                code = str(rec.get("code") or "")
+                rid = str(rec.get("roomId") or "")
+                rurl = str(rec.get("relayUrl") or "")
+                if code and rid:
+                    pushes.append((str(sid), code, rid, rurl, dict(cookies)))
+    for args in pushes:
+        _kook_push_cookies_bg(*args)
+
+
 @contextlib.contextmanager
 def _use_kook_cookies(sid):
-    """为 KOOK 持久房间的媒体/元数据请求临时注入内存解密的房间 Cookie(仅覆盖房间有提供的平台)."""
+    """为一起看房间的媒体/元数据请求临时注入内存解密的房间 Cookie(仅覆盖房间有提供的平台)."""
     if not sid:
         yield
         return
@@ -873,7 +955,11 @@ def _use_kook_cookies(sid):
         for plat, ck in cookies.items():
             mod = mod_map.get(plat)
             if mod and isinstance(ck, dict) and ck:
-                stack.enter_context(mod.use_cookie(ck))
+                if plat == "qq":
+                    stack.enter_context(qq.use_cookie(
+                        ck, on_update=lambda u, _s=str(sid): _on_watch_qq_cookie_refreshed(_s, u)))
+                else:
+                    stack.enter_context(mod.use_cookie(ck))
         yield
 
 
@@ -1065,10 +1151,21 @@ def _kook_fetch_and_cache_cookies(code, sid, media_key, room_id="", relay_url=No
         _watch_kook_cookies[str(sid)] = {
             "code": str(code),
             "roomId": str(room_id or ""),
+            "relayUrl": str(relay_url or ""),
             "cookies": cookies if isinstance(cookies, dict) else {},
         }
     _watch_log("持久房间账号缓存 sid=%s platforms=%s"
                % (sid, ",".join(sorted(cookies)) if isinstance(cookies, dict) else "-"))
+    if isinstance(cookies, dict) and isinstance(cookies.get("qq"), dict):
+        qq_ck = cookies["qq"]
+        if qq.can_refresh(qq_ck) and qq._needs_proactive_refresh(qq_ck):
+            def _bg_refresh(_sid=str(sid)):
+                try:
+                    with _use_kook_cookies(_sid):
+                        qq.maybe_auto_refresh(force=False)
+                except Exception:
+                    pass
+            threading.Thread(target=_bg_refresh, name="watch-qq-proactive", daemon=True).start()
     return bool(cookies)
 
 
@@ -1116,6 +1213,7 @@ def _kook_sync_cookies_to_room(code, sid, room_id, relay_url=None):
             _watch_kook_cookies[str(sid)] = {
                 "code": str(code),
                 "roomId": str(room_id or ""),
+                "relayUrl": str(relay_url or ""),
                 "cookies": cookies,
             }
         _watch_cookie_meta_save(room_id, meta)
@@ -4369,6 +4467,7 @@ class Handler(BaseHTTPRequestHandler):
                     _watch_kook_cookies[new_sid] = {
                         "code": new_code,
                         "roomId": str(joined.get("roomId") or room_id),
+                        "relayUrl": str(target_node.get("url") or ""),
                         "cookies": (prev_ck.get("cookies") if isinstance(prev_ck, dict) else {}) or {},
                     }
             if new_sid and joined.get("hasCookie") and joined.get("mediaKey"):
@@ -4473,6 +4572,7 @@ class Handler(BaseHTTPRequestHandler):
                         _watch_kook_cookies[ksid] = {
                             "code": code,
                             "roomId": str(out.get("roomId") or ""),
+                            "relayUrl": str(node.get("url") or ""),
                             "cookies": cookies,
                         }
                     out["relayUrl"] = "relay://%s/%s" % (node["id"], code)
@@ -4677,6 +4777,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, netease.logout())
         if path == "/api/qq/manual":
             return self._send(200, qq.manual_cookie(body.get("cookie", "")))
+        if path == "/api/qq/refresh":
+            return self._send(200, qq.refresh_cookie(force=True))
         if path == "/api/qq/logout":
             return self._send(200, qq.logout())
         if path == "/api/bili/logout":
@@ -5300,7 +5402,12 @@ class Handler(BaseHTTPRequestHandler):
                                     relay_url="%s://%s" % (target.scheme, target.netloc))
                             else:
                                 with _watch_kook_lock:
-                                    _watch_kook_cookies[ksid] = {"code": rcode, "roomId": rid, "cookies": {}}
+                                    _watch_kook_cookies[ksid] = {
+                                        "code": rcode,
+                                        "roomId": rid,
+                                        "relayUrl": "%s://%s" % (target.scheme, target.netloc),
+                                        "cookies": {},
+                                    }
                     elif endpoint in ("join", "resume"):
                         # 即时服务器房间(非持久): 房主把账号信封随入房响应带回来, 解开后本机取流
                         _watch_cache_host_cookies(parsed_resp)
@@ -6224,6 +6331,11 @@ def serve_auto(preferred=8787):
         pass
     _dl_restore()
     try:
+        qq.register_refresh_hook(_on_local_qq_cookie_refreshed)
+        qq.start_auto_refresh_loop()
+    except Exception:
+        pass
+    try:
         discovery.start()
     except Exception:
         pass
@@ -6251,6 +6363,11 @@ def serve(port):
     except Exception:
         pass
     _dl_restore()
+    try:
+        qq.register_refresh_hook(_on_local_qq_cookie_refreshed)
+        qq.start_auto_refresh_loop()
+    except Exception:
+        pass
     # 启动即开始局域网发现监听(供一起看房间列表使用)
     try:
         discovery.start()
