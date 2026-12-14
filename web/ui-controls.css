@@ -6,16 +6,16 @@
 }
 
 :root {
-  --field-bg: var(--bg3, var(--card));
-  --field-border: var(--line);
+  --field-bg: rgba(18, 18, 26, .42);
+  --field-border: rgba(255, 255, 255, .15);
   --field-text: var(--fg, var(--text));
   --field-muted: var(--fg-dim, var(--sub));
   --field-accent: var(--accent, var(--acc));
   --field-height: 38px;
   --field-radius: 10px;
-  --field-inset: none;
-  --select-menu-bg: var(--bg2);
-  --select-menu-hover: var(--hover, var(--card));
+  --field-inset: inset 0 1px 0 rgba(255, 255, 255, .08);
+  --select-menu-bg: rgba(18, 18, 26, .74);
+  --select-menu-hover: rgba(255, 255, 255, .12);
 }
 
 :root[data-appearance^="capsule"] {
@@ -131,10 +131,12 @@
   background: var(--glass-skin-shade);
 }
 
-[data-appearance^="capsule"] #player { background: var(--glass-player-surface); }
 [data-appearance="capsule-light"] #player {
+  background: rgba(249, 251, 255, .42);
   border-color: var(--glass-edge);
-  box-shadow: var(--glass-shadow);
+  box-shadow: 0 8px 24px rgba(39, 54, 89, .12), inset 0 1px 0 rgba(255, 255, 255, .55);
+  -webkit-backdrop-filter: blur(12px) saturate(135%);
+  backdrop-filter: blur(12px) saturate(135%);
 }
 [data-appearance="capsule-light"] #pbar::before { background: rgba(44,58,79,.20); }
 [data-appearance="capsule-light"] :is(.card .cov, .row .cov, #pcover, #karaoke-cover) {
@@ -199,6 +201,8 @@
   background: var(--field-bg);
   color: var(--field-text);
   box-shadow: var(--field-inset);
+  -webkit-backdrop-filter: blur(12px) saturate(135%);
+  backdrop-filter: blur(12px) saturate(135%);
   outline: none;
 }
 
@@ -671,5 +675,45 @@ textarea { width: 100%; }
 }
 .mh-upd-btn.primary {
   background: var(--accent, var(--acc, #fb7299)); border-color: transparent; color: #fff;
+}
+
+/* 经典模式共用组件统一轻透磨砂材质(与顶栏/播放器一致) */
+:root:not([data-appearance="capsule-light"]) :is(.mh-cfm-box, .mh-upd-box) {
+  background: rgba(18, 18, 26, .68);
+  border-color: rgba(255, 255, 255, .15);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, .46), inset 0 1px 0 rgba(255, 255, 255, .10);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
+  backdrop-filter: blur(16px) saturate(140%);
+}
+:root:not([data-appearance="capsule-light"]) :is(.watch-relay-card, .watch-relay-row, .mh-upd-notes) {
+  background: rgba(18, 18, 26, .42);
+  border-color: rgba(255, 255, 255, .13);
+  -webkit-backdrop-filter: blur(12px) saturate(135%);
+  backdrop-filter: blur(12px) saturate(135%);
+}
+:root:not([data-appearance="capsule-light"]) .watch-mini-btn {
+  background: rgba(255, 255, 255, .08) !important;
+  border-color: rgba(255, 255, 255, .16) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .08);
+  -webkit-backdrop-filter: blur(12px) saturate(135%);
+  backdrop-filter: blur(12px) saturate(135%);
+}
+:root:not([data-appearance="capsule-light"]) .watch-mini-btn.primary {
+  background: rgba(251, 114, 153, .16) !important;
+  border-color: rgba(251, 114, 153, .62) !important;
+  color: #ff8fb0 !important;
+}
+:root:not([data-appearance="capsule-light"]) :is(.mh-upd-btn:not(.primary), .mh-cfm-btn.cancel) {
+  background: rgba(255, 255, 255, .08);
+  border-color: rgba(255, 255, 255, .16);
+  color: var(--fg, var(--text, #eef0f6));
+}
+:root:not([data-appearance="capsule-light"]) :is(#watch-room-close, #watch-room-chat-details) {
+  background: rgba(255, 255, 255, .10);
+  color: #eef0f6;
+  border: 1px solid rgba(255, 255, 255, .14);
+}
+:root:not([data-appearance="capsule-light"]) :is(#watch-room-close, #watch-room-chat-details):hover {
+  background: rgba(255, 255, 255, .18);
 }
 .mh-upd-btn:disabled { opacity: .5; cursor: default; }

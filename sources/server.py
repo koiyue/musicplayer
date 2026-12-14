@@ -1792,7 +1792,12 @@ def _validate_skin(v):
     return None
 
 
-_APPEARANCE_STYLES = ("classic", "capsule", "capsule-light")
+_APPEARANCE_STYLES = ("classic", "capsule-light")
+
+
+def _normalize_appearance(v):
+    """已移除黑色胶囊玻璃(capsule), 历史配置自动回退到 classic."""
+    return "capsule-light" if v == "capsule-light" else "classic"
 
 
 def _validate_settings(obj):
@@ -1814,7 +1819,7 @@ def _validate_settings(obj):
         err = _validate_skin(obj["skin"])
         if err:
             return err
-    if "appearance" in obj and obj["appearance"] not in _APPEARANCE_STYLES:
+    if "appearance" in obj and obj["appearance"] not in _APPEARANCE_STYLES and obj["appearance"] != "capsule":
         return "appearance:invalid_style"
     if "biliAnonymous" in obj and not isinstance(obj["biliAnonymous"], bool):
         return "biliAnonymous:invalid_type"
@@ -3806,14 +3811,17 @@ class Handler(BaseHTTPRequestHandler):
             with _queue_lock:
                 return self._send(200, _load_queue())
         if path == "/api/settings":
-            return self._send(200, _load_settings())
+            st = _load_settings()
+            if "appearance" in st:
+                st = dict(st, appearance=_normalize_appearance(st.get("appearance")))
+            return self._send(200, st)
         if path == "/api/appearance":
             st = _load_settings()
             cols = st.get("biliFeedCols")
             if not isinstance(cols, int) or isinstance(cols, bool) or cols not in (1, 2, 3, 4, 5):
                 cols = 2
             return self._send(200, {
-                "appearance": st.get("appearance", "classic"),
+                "appearance": _normalize_appearance(st.get("appearance", "classic")),
                 "biliAnonymous": bool(st.get("biliAnonymous", False)),
                 "biliFeedCols": cols,
                 "proxy": _normalize_proxy_out(st.get("proxy")),
@@ -4538,6 +4546,8 @@ class Handler(BaseHTTPRequestHandler):
             err = _validate_settings(body)
             if err:
                 return self._send(400, {"error": "设置数据无效: " + err})
+            if "appearance" in body:
+                body = dict(body, appearance=_normalize_appearance(body.get("appearance")))
             _save_settings(body)
             if "proxy" in body:
                 try:
@@ -4548,9 +4558,10 @@ class Handler(BaseHTTPRequestHandler):
                 updater.configure_github_accel(body["githubAccel"])
             return self._send(200, {"ok": True})
         if path == "/api/appearance":
-            appearance = body.get("appearance")
-            if appearance not in _APPEARANCE_STYLES:
+            raw_appearance = body.get("appearance")
+            if raw_appearance not in _APPEARANCE_STYLES and raw_appearance != "capsule":
                 return self._send(400, {"error": "界面样式无效"})
+            appearance = _normalize_appearance(raw_appearance)
             patch = {"appearance": appearance}
             if "biliAnonymous" in body:
                 if not isinstance(body["biliAnonymous"], bool):
@@ -4590,7 +4601,7 @@ class Handler(BaseHTTPRequestHandler):
                 saved_cols = 2
             return self._send(200, {
                 "ok": True,
-                "appearance": st.get("appearance", appearance),
+                "appearance": _normalize_appearance(st.get("appearance", appearance)),
                 "biliAnonymous": bool(st.get("biliAnonymous", False)),
                 "biliFeedCols": saved_cols,
                 "proxy": _normalize_proxy_out(st.get("proxy")),

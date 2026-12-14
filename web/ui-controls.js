@@ -62,7 +62,7 @@
   }
 
   function normalizeAppearance(value) {
-    return value === "capsule" || value === "capsule-light" ? value : "classic";
+    return value === "capsule-light" ? "capsule-light" : "classic";
   }
   function applyAppearance(value) {
     document.documentElement.dataset.appearance = normalizeAppearance(value);
