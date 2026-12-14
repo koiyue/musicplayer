@@ -68,11 +68,14 @@ class MainActivity : Activity() {
 
     private lateinit var root: FrameLayout
     private lateinit var webView: WebView
+    private lateinit var statusBarScrim: View
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var systemUiBeforeFullscreen: Int? = null
     private var videoImmersive = false
     private var statusBarLight = false
+    private var statusBarAppearance = "classic"
+    private var statusBarDarkOverlay = false
     private var safeTopPx = 0
     private var safeBottomPx = 0
     private var safeLeftPx = 0
@@ -125,23 +128,37 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun setStatusBarLight(light: Boolean) {
             runOnUiThread {
-                if (statusBarLight != light) {
-                    statusBarLight = light
-                    applySystemBarAppearance()
-                }
+                statusBarLight = light
+                statusBarAppearance = if (light) "capsule-light" else "classic"
+                statusBarDarkOverlay = false
+                applySystemBarAppearance()
             }
         }
 
-        /** 返回当前系统安全区(CSS px), 供前端首屏同步设置 --safe-top / --safe-bottom. */
+        /** 根据设置中的界面样式同步 50% 透明状态栏底色与深/浅图标颜色. */
+        @JavascriptInterface
+        fun setStatusBarStyle(appearance: String, darkOverlay: Boolean) {
+            runOnUiThread {
+                val norm = when (appearance) {
+                    "capsule-light", "capsule", "classic" -> appearance
+                    else -> "classic"
+                }
+                statusBarAppearance = norm
+                statusBarDarkOverlay = darkOverlay
+                statusBarLight = (norm == "capsule-light") && !darkOverlay
+                applySystemBarAppearance()
+            }
+        }
+
+        /** 返回当前系统安全区(CSS px), 顶部按需不留安全区间距(top=0). */
         @JavascriptInterface
         fun getSafeAreaInsets(): String {
             val d = resources.displayMetrics.density.coerceAtLeast(1f)
-            val top = if (videoImmersive) 0f else (safeTopPx / d)
             val bottom = if (videoImmersive || imeOpenNow) 0f else (safeBottomPx / d)
             val left = if (videoImmersive) 0f else (safeLeftPx / d)
             val right = if (videoImmersive) 0f else (safeRightPx / d)
             return JSONObject()
-                .put("top", Math.round(top * 10f) / 10.0)
+                .put("top", 0.0)
                 .put("bottom", Math.round(bottom * 10f) / 10.0)
                 .put("left", Math.round(left * 10f) / 10.0)
                 .put("right", Math.round(right * 10f) / 10.0)
@@ -435,6 +452,21 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
+        // 原生 50% 透明状态栏遮罩层(不拦截点击, 随界面样式自动切换底色, 全机型兼容)
+        statusBarScrim = View(this).apply {
+            isClickable = false
+            isFocusable = false
+            setBackgroundColor(0x8012121A.toInt())
+            visibility = View.GONE
+        }
+        root.addView(
+            statusBarScrim,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                Gravity.TOP
+            )
+        )
         setContentView(root)
         setupEdgeToEdge()
 
@@ -588,7 +620,7 @@ class MainActivity : Activity() {
         applySystemBarAppearance()
 
         root.setOnApplyWindowInsetsListener { v, insets ->
-            var imeBottom = 0
+            val imeBottom: Int
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val bars = insets.getInsets(
                     WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
@@ -621,14 +653,34 @@ class MainActivity : Activity() {
             if (v.paddingBottom != imeBottom || v.paddingTop != 0 || v.paddingLeft != 0 || v.paddingRight != 0) {
                 v.setPadding(0, 0, 0, imeBottom)
             }
+            updateStatusBarScrim()
             pushSafeAreaInsetsToWeb()
             insets
         }
         root.requestApplyInsets()
     }
 
+    private fun updateStatusBarScrim() {
+        if (!::statusBarScrim.isInitialized) return
+        val lp = statusBarScrim.layoutParams as? FrameLayout.LayoutParams
+        if (lp != null && lp.height != safeTopPx) {
+            lp.height = safeTopPx
+            statusBarScrim.layoutParams = lp
+        }
+        val scrimColor = when {
+            loginOverlay != null -> 0x8012121A.toInt()
+            statusBarDarkOverlay -> 0x80000000.toInt()
+            statusBarAppearance == "capsule-light" -> 0x80F9FBFF.toInt()
+            statusBarAppearance == "capsule" -> 0x8013131D.toInt()
+            else -> 0x8012121A.toInt()
+        }
+        statusBarScrim.setBackgroundColor(scrimColor)
+        statusBarScrim.visibility = if (videoImmersive || safeTopPx <= 0) View.GONE else View.VISIBLE
+    }
+
     @Suppress("DEPRECATION")
     private fun applySystemBarAppearance() {
+        updateStatusBarScrim()
         val light = statusBarLight && !videoImmersive && loginOverlay == null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val ctrl = window.insetsController ?: return
@@ -656,12 +708,11 @@ class MainActivity : Activity() {
     private fun pushSafeAreaInsetsToWeb() {
         if (!webPageLoaded || !::webView.isInitialized) return
         val d = resources.displayMetrics.density.coerceAtLeast(1f)
-        val top = if (videoImmersive) 0.0 else (Math.round((safeTopPx / d) * 10f) / 10.0)
         val bottom = if (videoImmersive || imeOpenNow) 0.0 else (Math.round((safeBottomPx / d) * 10f) / 10.0)
         val left = if (videoImmersive) 0.0 else (Math.round((safeLeftPx / d) * 10f) / 10.0)
         val right = if (videoImmersive) 0.0 else (Math.round((safeRightPx / d) * 10f) / 10.0)
         val js = "(function(){var r=document.documentElement.style;" +
-            "r.setProperty('--safe-top','${top}px');" +
+            "r.setProperty('--safe-top','0px');" +
             "r.setProperty('--safe-bottom','${bottom}px');" +
             "r.setProperty('--safe-left','${left}px');" +
             "r.setProperty('--safe-right','${right}px');" +

@@ -7,7 +7,7 @@
   --sub: #9aa0b4;
   --acc: #fb7299;
   --player-h: 128px;
-  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-top: 0px;
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
@@ -120,7 +120,7 @@ body.skin-active :is(#sources, #tabs, #view, #pullhint) {
 #top {
   position: sticky; top: 0; z-index: 20;
   display: flex; align-items: center; justify-content: space-between;
-  padding: calc(10px + var(--safe-top)) 16px 8px;
+  padding: 0 16px 8px;
   background: linear-gradient(180deg, rgba(18,18,26,.98), rgba(18,18,26,.82));
   backdrop-filter: blur(8px);
 }

@@ -70,15 +70,19 @@ function syncNativeSafeArea() {
   } catch (e) {}
 }
 function syncNativeStatusBar() {
-  if (!window.MHNative || typeof window.MHNative.setStatusBarLight !== "function") return;
+  if (!window.MHNative) return;
   try {
     const app = document.documentElement.dataset.appearance || "classic";
     const videoEl = document.getElementById("videopage");
     const liveEl = document.getElementById("bili-live-overlay");
     const videoOpen = !!(videoEl && !videoEl.classList.contains("hidden"));
     const liveOpen = !!(liveEl && !liveEl.classList.contains("hidden"));
-    const isLight = (app === "capsule-light") && !videoOpen && !liveOpen;
-    window.MHNative.setStatusBarLight(isLight);
+    const darkOverlay = videoOpen || liveOpen;
+    if (typeof window.MHNative.setStatusBarStyle === "function") {
+      window.MHNative.setStatusBarStyle(app, darkOverlay);
+    } else if (typeof window.MHNative.setStatusBarLight === "function") {
+      window.MHNative.setStatusBarLight(app === "capsule-light" && !darkOverlay);
+    }
   } catch (e) {}
 }
 syncNativeSafeArea();
