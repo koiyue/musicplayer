@@ -54,6 +54,54 @@ function toast(msg, ms) {
 }
 
 const {applyAppearance, normalizeAppearance, refreshSelects, closeSelect} = window.MusicHubControls;
+
+// 沉浸式状态栏: 首屏同步原生安全区(避免 WebView 下 env(safe-area-inset-*) 为 0)并自动切换深/浅状态栏图标
+function syncNativeSafeArea() {
+  if (!window.MHNative || typeof window.MHNative.getSafeAreaInsets !== "function") return;
+  try {
+    const raw = window.MHNative.getSafeAreaInsets();
+    const ins = raw ? JSON.parse(raw) : null;
+    if (!ins || typeof ins !== "object") return;
+    const st = document.documentElement.style;
+    if (Number.isFinite(ins.top)) st.setProperty("--safe-top", ins.top + "px");
+    if (Number.isFinite(ins.bottom)) st.setProperty("--safe-bottom", ins.bottom + "px");
+    if (Number.isFinite(ins.left)) st.setProperty("--safe-left", ins.left + "px");
+    if (Number.isFinite(ins.right)) st.setProperty("--safe-right", ins.right + "px");
+  } catch (e) {}
+}
+function syncNativeStatusBar() {
+  if (!window.MHNative || typeof window.MHNative.setStatusBarLight !== "function") return;
+  try {
+    const app = document.documentElement.dataset.appearance || "classic";
+    const videoEl = document.getElementById("videopage");
+    const liveEl = document.getElementById("bili-live-overlay");
+    const videoOpen = !!(videoEl && !videoEl.classList.contains("hidden"));
+    const liveOpen = !!(liveEl && !liveEl.classList.contains("hidden"));
+    const isLight = (app === "capsule-light") && !videoOpen && !liveOpen;
+    window.MHNative.setStatusBarLight(isLight);
+  } catch (e) {}
+}
+syncNativeSafeArea();
+syncNativeStatusBar();
+if (window.MHNative && typeof MutationObserver === "function") {
+  const _sbObs = new MutationObserver(() => syncNativeStatusBar());
+  _sbObs.observe(document.documentElement, {attributes: true, attributeFilter: ["data-appearance"]});
+  const _watchEl = (el) => {
+    if (el) _sbObs.observe(el, {attributes: true, attributeFilter: ["class"]});
+  };
+  _watchEl(document.getElementById("videopage"));
+  _watchEl(document.getElementById("bili-live-overlay"));
+  new MutationObserver((muts) => {
+    for (const m of muts) {
+      for (const n of m.addedNodes || []) {
+        if (n && n.id === "bili-live-overlay") {
+          _watchEl(n);
+          syncNativeStatusBar();
+        }
+      }
+    }
+  }).observe(document.body, {childList: true});
+}
 const DEFAULT_PROXY = {mode: "system", http: "", https: ""};
 const DEFAULT_GITHUB_ACCEL = {mode: "auto", mirror: ""};
 const DEFAULT_SKIN = {enabled: false, type: "", url: "", data: "", fit: "cover", name: "", size: 0};

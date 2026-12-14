@@ -2,8 +2,9 @@
 <resources>
     <style name="BaseAppTheme" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">#12121A</item>
-        <item name="android:statusBarColor">#12121A</item>
-        <item name="android:navigationBarColor">#12121A</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
         <item name="android:windowLightStatusBar">false</item>
     </style>
     <style name="AppTheme" parent="BaseAppTheme" />

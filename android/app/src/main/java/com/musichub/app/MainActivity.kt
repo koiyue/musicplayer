@@ -32,6 +32,8 @@ import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -69,6 +71,14 @@ class MainActivity : Activity() {
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var systemUiBeforeFullscreen: Int? = null
+    private var videoImmersive = false
+    private var statusBarLight = false
+    private var safeTopPx = 0
+    private var safeBottomPx = 0
+    private var safeLeftPx = 0
+    private var safeRightPx = 0
+    private var imeOpenNow = false
+    private var webPageLoaded = false
     private var watchMulticastLock: WifiManager.MulticastLock? = null
     private var watchDiscoveryRequested = false
     private var fileCallback: ValueCallback<Array<Uri>>? = null
@@ -109,6 +119,33 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun setVideoImmersive(enabled: Boolean) {
             runOnUiThread { setVideoSystemBarsHidden(enabled) }
+        }
+
+        /** 根据当前页面主题明暗切换系统状态栏/导航栏图标颜色(light=true 时使用深色图标). */
+        @JavascriptInterface
+        fun setStatusBarLight(light: Boolean) {
+            runOnUiThread {
+                if (statusBarLight != light) {
+                    statusBarLight = light
+                    applySystemBarAppearance()
+                }
+            }
+        }
+
+        /** 返回当前系统安全区(CSS px), 供前端首屏同步设置 --safe-top / --safe-bottom. */
+        @JavascriptInterface
+        fun getSafeAreaInsets(): String {
+            val d = resources.displayMetrics.density.coerceAtLeast(1f)
+            val top = if (videoImmersive) 0f else (safeTopPx / d)
+            val bottom = if (videoImmersive || imeOpenNow) 0f else (safeBottomPx / d)
+            val left = if (videoImmersive) 0f else (safeLeftPx / d)
+            val right = if (videoImmersive) 0f else (safeRightPx / d)
+            return JSONObject()
+                .put("top", Math.round(top * 10f) / 10.0)
+                .put("bottom", Math.round(bottom * 10f) / 10.0)
+                .put("left", Math.round(left * 10f) / 10.0)
+                .put("right", Math.round(right * 10f) / 10.0)
+                .toString()
         }
 
         @JavascriptInterface
@@ -399,6 +436,7 @@ class MainActivity : Activity() {
             )
         )
         setContentView(root)
+        setupEdgeToEdge()
 
         webView.settings.apply {
             javaScriptEnabled = true
@@ -417,6 +455,11 @@ class MainActivity : Activity() {
         setupMediaSession()
 
         webView.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView, url: String?) {
+                webPageLoaded = true
+                pushSafeAreaInsetsToWeb()
+            }
+
             override fun shouldOverrideUrlLoading(
                 view: WebView,
                 request: WebResourceRequest
@@ -526,21 +569,137 @@ class MainActivity : Activity() {
     }
 
     @Suppress("DEPRECATION")
+    private fun setupEdgeToEdge() {
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+        } else {
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            )
+        }
+        applySystemBarAppearance()
+
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            var imeBottom = 0
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+                )
+                val ime = insets.getInsets(WindowInsets.Type.ime())
+                safeTopPx = bars.top
+                safeBottomPx = bars.bottom
+                safeLeftPx = bars.left
+                safeRightPx = bars.right
+                imeBottom = ime.bottom
+            } else {
+                val cut = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) insets.displayCutout else null
+                val sysTop = insets.systemWindowInsetTop
+                val sysBottom = insets.systemWindowInsetBottom
+                val sysLeft = insets.systemWindowInsetLeft
+                val sysRight = insets.systemWindowInsetRight
+                val stableBottom = insets.stableInsetBottom
+                safeTopPx = maxOf(sysTop, cut?.safeInsetTop ?: 0)
+                safeLeftPx = maxOf(sysLeft, cut?.safeInsetLeft ?: 0)
+                safeRightPx = maxOf(sysRight, cut?.safeInsetRight ?: 0)
+                if (sysBottom > stableBottom + dp(80)) {
+                    imeBottom = sysBottom
+                    safeBottomPx = 0
+                } else {
+                    imeBottom = 0
+                    safeBottomPx = maxOf(sysBottom, cut?.safeInsetBottom ?: 0)
+                }
+            }
+            imeOpenNow = imeBottom > 0
+            if (v.paddingBottom != imeBottom || v.paddingTop != 0 || v.paddingLeft != 0 || v.paddingRight != 0) {
+                v.setPadding(0, 0, 0, imeBottom)
+            }
+            pushSafeAreaInsetsToWeb()
+            insets
+        }
+        root.requestApplyInsets()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applySystemBarAppearance() {
+        val light = statusBarLight && !videoImmersive && loginOverlay == null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val ctrl = window.insetsController ?: return
+            val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            ctrl.setSystemBarsAppearance(if (light) mask else 0, mask)
+        } else {
+            var flags = window.decorView.systemUiVisibility
+            flags = if (light) {
+                flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            } else {
+                flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                flags = if (light) {
+                    flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                } else {
+                    flags and View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+                }
+            }
+            window.decorView.systemUiVisibility = flags
+        }
+    }
+
+    private fun pushSafeAreaInsetsToWeb() {
+        if (!webPageLoaded || !::webView.isInitialized) return
+        val d = resources.displayMetrics.density.coerceAtLeast(1f)
+        val top = if (videoImmersive) 0.0 else (Math.round((safeTopPx / d) * 10f) / 10.0)
+        val bottom = if (videoImmersive || imeOpenNow) 0.0 else (Math.round((safeBottomPx / d) * 10f) / 10.0)
+        val left = if (videoImmersive) 0.0 else (Math.round((safeLeftPx / d) * 10f) / 10.0)
+        val right = if (videoImmersive) 0.0 else (Math.round((safeRightPx / d) * 10f) / 10.0)
+        val js = "(function(){var r=document.documentElement.style;" +
+            "r.setProperty('--safe-top','${top}px');" +
+            "r.setProperty('--safe-bottom','${bottom}px');" +
+            "r.setProperty('--safe-left','${left}px');" +
+            "r.setProperty('--safe-right','${right}px');" +
+            "})()"
+        webView.evaluateJavascript(js, null)
+    }
+
+    @Suppress("DEPRECATION")
     private fun setVideoSystemBarsHidden(hidden: Boolean) {
+        videoImmersive = hidden
         val decor = window.decorView
         if (hidden) {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            if (systemUiBeforeFullscreen == null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.insetsController?.apply {
+                    systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    hide(WindowInsets.Type.systemBars())
+                }
+            } else if (systemUiBeforeFullscreen == null) {
                 systemUiBeforeFullscreen = decor.systemUiVisibility
                 decor.systemUiVisibility = decor.systemUiVisibility or View.SYSTEM_UI_FLAG_FULLSCREEN or
                     View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
             }
         } else {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            val previous = systemUiBeforeFullscreen ?: return
-            systemUiBeforeFullscreen = null
-            decor.systemUiVisibility = previous
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.insetsController?.show(WindowInsets.Type.systemBars())
+            } else {
+                val previous = systemUiBeforeFullscreen
+                systemUiBeforeFullscreen = null
+                if (previous != null) {
+                    decor.systemUiVisibility = previous
+                }
+            }
         }
+        applySystemBarAppearance()
+        pushSafeAreaInsetsToWeb()
+        root.requestApplyInsets()
     }
 
     private fun setWatchMulticastLock(enabled: Boolean) {
@@ -589,7 +748,7 @@ class MainActivity : Activity() {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(8), dp(8), dp(8))
+            setPadding(dp(12), safeTopPx + dp(8), dp(8), dp(8))
             setBackgroundColor(Color.parseColor("#12121A"))
         }
         val title = TextView(this).apply {
@@ -648,6 +807,7 @@ class MainActivity : Activity() {
         loginOverlay = overlay
         loginWebView = wv
         webView.visibility = View.GONE
+        applySystemBarAppearance()
 
         cancel.setOnClickListener { closeWebLogin() }
         done.setOnClickListener {
@@ -898,6 +1058,7 @@ class MainActivity : Activity() {
             }
         }
         webView.visibility = View.VISIBLE
+        applySystemBarAppearance()
     }
 
     // ---------- 系统媒体通知 / 锁屏控制 ----------
