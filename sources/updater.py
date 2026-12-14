@@ -566,6 +566,63 @@ def _cleanup_old_updates(updates_dir, keep_name):
         pass
 
 
+_PKG_VER_RE = re.compile(r"(\d+(?:\.\d+){1,4})")
+
+
+def cleanup_installed_updates(data_dir, current_version):
+    """启动时自动清理已安装完成或过期的更新包与临时残留(安卓 APK / Windows 安装包通用).
+
+    规则:
+    - 总是清理中断下载残留(*.part)、旧版更新脚本(apply_update.bat)和临时解压目录(stage/);
+    - 对 updates/ 下的安装包(.apk/.zip/.exe/.msi), 提取文件名版本号:
+      若版本 <= 当前运行版本(已安装完成或过时)则自动删除;
+      若版本 > 当前运行版本(刚下载完尚未安装)则保留, 避免重复下载;
+      无版本号的包在超过 24 小时后视为残留自动清理。
+    返回已清理的文件/目录数量。
+    """
+    updates_dir = os.path.join(str(data_dir or ""), "updates")
+    if not os.path.isdir(updates_dir):
+        return 0
+    removed = 0
+    now_ts = time.time()
+    try:
+        entries = list(os.listdir(updates_dir))
+    except OSError:
+        return 0
+    for name in entries:
+        fp = os.path.join(updates_dir, name)
+        low = name.lower()
+        try:
+            if os.path.isdir(fp):
+                if low == "stage":
+                    shutil.rmtree(fp, ignore_errors=True)
+                    removed += 1
+                continue
+            if not os.path.isfile(fp):
+                continue
+            if low.endswith(".part") or low == "apply_update.bat":
+                os.remove(fp)
+                removed += 1
+                continue
+            if low.endswith((".apk", ".zip", ".exe", ".msi")):
+                m = _PKG_VER_RE.search(name)
+                if m:
+                    if not is_newer_version(m.group(1), current_version):
+                        os.remove(fp)
+                        removed += 1
+                else:
+                    try:
+                        age = now_ts - os.path.getmtime(fp)
+                    except OSError:
+                        age = 0
+                    if age > 86400:
+                        os.remove(fp)
+                        removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def _probe_download_candidate(entry, timeout=4.5):
     """快速探测下载通道是否可达且返回二进制内容(非 HTML 错误页)."""
     label, prefix, url = entry
@@ -823,10 +880,11 @@ def install_desktop_update(file_path, data_dir):
                 "  goto wait\r\n"
                 ")\r\n"
                 "robocopy \"%s\" \"%s\" /E /XD data /R:3 /W:1 >nul\r\n"
-                "%s\r\n"
                 "rmdir /S /Q \"%s\" >nul 2>&1\r\n"
+                "del /F /Q \"%s\" >nul 2>&1\r\n"
+                "%s\r\n"
                 "del \"%%~f0\" >nul 2>&1\r\n"
-            ) % (pid, pid, src_root, app_dir, relaunch, stage_dir)
+            ) % (pid, pid, src_root, app_dir, stage_dir, fp, relaunch)
             with open(bat_path, "w", encoding="utf-8") as f:
                 f.write(script)
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)

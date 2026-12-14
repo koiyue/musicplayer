@@ -22,6 +22,8 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve tag & verify encrypted relays.json
         id: meta
@@ -39,17 +41,51 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           VER: ${{ steps.meta.outputs.version }}
         run: |
-          NOTES=$(printf '%s\n' \
-            "Galaxveil $TAG" \
-            "" \
-            "- 内置加密 relays.json 节点配置（支持在「一起看」首页单独点击「更新节点」热更新）" \
-            "- 支持应用内下载更新包与 SHA-256 校验安装（中国大陆多镜像加速，可选择暂不更新）" \
-            "- 统一安卓固定签名证书，支持无损覆盖安装更新" \
-            "- 全流量统一走应用内代理设置（含一起看房间服务器与直播弹幕）")
+          python3 - <<'PY'
+          import os, subprocess
+
+          tag = os.environ["TAG"]
+
+          def run_git(*args):
+              try:
+                  return subprocess.check_output(["git", *args], text=True, stderr=subprocess.DEVNULL).strip()
+              except Exception:
+                  return ""
+
+          # 1. 优先使用带注释的 Git Tag 正文(仅包含当前版本的更新说明)
+          tag_msg = run_git("tag", "-l", "--format=%(contents)", tag)
+          tag_lines = [ln.rstrip() for ln in tag_msg.splitlines()]
+          meaningful = [ln for ln in tag_lines if ln.strip() and ln.strip().lower() not in (f"release {tag.lower()}", tag.lower())]
+
+          if meaningful and (len(meaningful) > 1 or any(ln.lstrip().startswith(("-", "*", "•")) for ln in meaningful)):
+              notes = "\n".join(tag_lines).strip()
+              if not notes.startswith("Galaxveil "):
+                  notes = f"Galaxveil {tag}\n\n{notes}"
+          else:
+              # 2. 否则自动提取自上一个 v* Tag 以来的本次提交记录
+              prev_tag = run_git("describe", "--tags", "--abbrev=0", "--match", "v*", f"{tag}^")
+              rev_range = f"{prev_tag}..{tag}" if prev_tag else f"{tag}~1..{tag}"
+              raw_log = run_git("log", rev_range, "--no-merges", "--pretty=format:%s")
+              bullets = []
+              for line in raw_log.splitlines():
+                  s = line.strip()
+                  if not s:
+                      continue
+                  bullets.append(f"- {s}")
+              if not bullets:
+                  subj = run_git("log", "-1", "--pretty=format:%s", tag)
+                  bullets = [f"- {subj or '常规更新与问题修复'}"]
+              notes = f"Galaxveil {tag}\n\n" + "\n".join(bullets)
+
+          with open("release_notes.md", "w", encoding="utf-8") as f:
+              f.write(notes + "\n")
+          print("Release notes:\n" + notes)
+          PY
           if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file release_notes.md
             gh release upload "$TAG" relays.json --clobber
           else
-            gh release create "$TAG" relays.json --title "Galaxveil $TAG" --notes "$NOTES"
+            gh release create "$TAG" relays.json --title "Galaxveil $TAG" --notes-file release_notes.md
           fi
 
   build-android:

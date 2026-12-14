@@ -6027,6 +6027,11 @@ def serve_auto(preferred=8787):
     _boot_st = _load_settings()
     common.configure_proxy(_boot_st.get("proxy"))
     updater.configure_github_accel(_boot_st.get("githubAccel"))
+    try:
+        from .version import VERSION as _BOOT_VERSION
+        updater.cleanup_installed_updates(DATA_DIR, _BOOT_VERSION)
+    except Exception:
+        pass
     _dl_restore()
     try:
         discovery.start()
@@ -6049,6 +6054,11 @@ def serve(port):
     _boot_st = _load_settings()
     common.configure_proxy(_boot_st.get("proxy"))
     updater.configure_github_accel(_boot_st.get("githubAccel"))
+    try:
+        from .version import VERSION as _BOOT_VERSION
+        updater.cleanup_installed_updates(DATA_DIR, _BOOT_VERSION)
+    except Exception:
+        pass
     _dl_restore()
     # 启动即开始局域网发现监听(供一起看房间列表使用)
     try:
