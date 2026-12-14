@@ -654,8 +654,24 @@ class KookStore:
         with self._lock:
             self._conn.execute("DELETE FROM kook_members WHERE room_id = ?", (room_id,))
             self._conn.execute("DELETE FROM kook_chat WHERE room_id = ?", (room_id,))
-            self._conn.execute("DELETE FROM kook_rooms WHERE room_id = ?", (room_id,))
+            cur = self._conn.execute("DELETE FROM kook_rooms WHERE room_id = ?", (room_id,))
             self._conn.commit()
+            return cur.rowcount
+
+    def list_room_ids(self):
+        with self._lock:
+            rows = self._conn.execute("SELECT room_id FROM kook_rooms").fetchall()
+        return {str(r["room_id"]) for r in rows}
+
+    def list_rooms_summary(self):
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT r.room_id, r.name, r.code, r.member_limit, r.created_at, r.updated_at,
+                          (SELECT COUNT(*) FROM kook_members m WHERE m.room_id = r.room_id) AS member_count
+                   FROM kook_rooms r
+                   ORDER BY r.created_at ASC"""
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def get_member_by_hash(self, room_id, token_hash):
         if not room_id or not token_hash:
@@ -865,6 +881,10 @@ class PersistentRoom:
             song = self.state.get("song") or {}
             online_cnt = len(self.sessions)
             member_cnt = max(online_cnt, self.store.count_members(self.room_id))
+            owner_tag = (
+                hashlib.sha256(("owner-tag|" + self.owner_token_hash).encode("ascii")).hexdigest()[:16]
+                if self.owner_token_hash else ""
+            )
             return {
                 "code": self.code,
                 "roomId": self.room_id,
@@ -877,6 +897,7 @@ class PersistentRoom:
                 "memberLimit": self.member_limit or MAX_MEMBERS,
                 "hasPassword": bool(self.password_hash),
                 "hasCookie": bool(self.cookie_enc),
+                "ownerTag": owner_tag,
             }
 
     def _members_locked(self, sid):
@@ -1578,8 +1599,23 @@ class RelayServer(ThreadingHTTPServer):
 
     def _janitor_loop(self):
         while not self._stop.wait(5.0):
+            # 同步外部 CLI (--delete-room) 对 SQLite 的删除操作, 无需重启服务即可生效
+            try:
+                db_ids = self.store.list_room_ids()
+            except Exception:
+                db_ids = None
+            removed = []
             with self.lock:
+                if db_ids is not None:
+                    for code in list(self.kook_rooms.keys()):
+                        if self.kook_rooms[code].room_id not in db_ids:
+                            removed.append(self.kook_rooms.pop(code))
                 krooms = list(self.kook_rooms.values())
+            for r in removed:
+                try:
+                    r.mark_deleted()
+                except Exception:
+                    pass
             for r in krooms:
                 try:
                     r.expire_idle()
@@ -1644,7 +1680,11 @@ class RelayServer(ThreadingHTTPServer):
 
         salt = secrets.token_bytes(16) if password else b""
         pw_hash = _password_hash(password, salt) if salt else b""
-        owner_token = secrets.token_urlsafe(24)
+        req_owner_tok = str(body.get("ownerToken") or "").strip()
+        if re.fullmatch(r"[A-Za-z0-9_-]{24,128}", req_owner_tok):
+            owner_token = req_owner_tok
+        else:
+            owner_token = secrets.token_urlsafe(24)
         owner_hash = _token_hash(owner_token)
         init_state = new_state()
 
@@ -2205,7 +2245,39 @@ def main():
     parser.add_argument("--out", default="", help="配合 --pack-relays 指定输出文件路径")
     parser.add_argument("--version", type=int, default=None, help="配合 --pack-relays 指定整数版本号")
     parser.add_argument("--verify-relays", default="", help="校验并查看加密 relays.json 内容")
+    parser.add_argument("--list-rooms", action="store_true", help="列出数据库中的所有 KOOK 持久房间 ID 与名称")
+    parser.add_argument("--delete-room", default="", help="按房间 ID(room_id) 删除指定 KOOK 持久房间(运行中服务 5 秒内自动同步)")
     args = parser.parse_args()
+    if args.list_rooms:
+        store = KookStore(args.db)
+        try:
+            rows = store.list_rooms_summary()
+            if not rows:
+                print("当前没有任何持久房间 (db=%s)" % args.db)
+            else:
+                print("共 %d 个持久房间 (db=%s):" % (len(rows), args.db))
+                for r in rows:
+                    ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(r.get("updated_at") or 0)))
+                    print("  ID: %-20s  名称: %-16s  成员数: %d  最后更新: %s" % (
+                        r["room_id"], r["name"], int(r.get("member_count") or 0), ts))
+        finally:
+            store.close()
+        return
+    if args.delete_room:
+        target_id = str(args.delete_room).strip()
+        store = KookStore(args.db)
+        try:
+            rows = store.list_rooms_summary()
+            found = next((r for r in rows if r["room_id"] == target_id), None)
+            if not found:
+                print("未找到 ID 为 '%s' 的持久房间 (db=%s)" % (target_id, args.db))
+                sys.exit(1)
+            store.delete_room(target_id)
+            print("已删除持久房间: ID=%s 名称=%s (运行中的 watch_relay.py 将在 5 秒内自动同步移除)" % (
+                target_id, found["name"]))
+        finally:
+            store.close()
+        return
     if args.pack_relays:
         with open(args.pack_relays, "r", encoding="utf-8") as f:
             src = json.load(f)

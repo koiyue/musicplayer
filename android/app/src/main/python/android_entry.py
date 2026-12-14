@@ -47,7 +47,7 @@ def _start_mobile_reclaimer(interval=120):
     threading.Thread(target=_loop, daemon=True, name="mh-mobile-reclaim").start()
 
 
-def start(data_dir):
+def start(data_dir, device_id=""):
     """启动本地 HTTP 服务(幂等), 返回端口号."""
     global _port, _httpd
     with _lock:
@@ -58,6 +58,8 @@ def start(data_dir):
         os.environ["MUSICHUB_DATA_DIR"] = data_dir
         # 根路径返回 web-android/ 独立界面
         os.environ["MUSICHUB_CLIENT"] = "android"
+        if device_id:
+            os.environ["MUSICHUB_DEVICE_ID"] = str(device_id).strip()
 
         from sources import server  # noqa: E402  (必须在设置环境变量之后导入)
 

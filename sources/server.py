@@ -458,6 +458,63 @@ def _watch_stop_relay(sid):
 
 _watch_kook_lock = threading.Lock()
 _watch_kook_cookies = {}   # sid -> {"code": code, "roomId": room_id, "cookies": {...}} (仅存内存, 绝不落盘)
+_device_owner_cache = None  # (owner_token, owner_tag) 缓存
+
+
+def _read_device_unique_id():
+    """读取跨卸载重装稳定的本机设备唯一标识(仅用于本地 HMAC 派生, 绝不明文上传).
+
+    - Android: Settings.Secure.ANDROID_ID (通过 MUSICHUB_DEVICE_ID 传入, 同一签名证书卸载重装不变)
+    - Windows: 注册表 MachineGuid (卸载重装或清空 data/ 不变)
+    - Linux/macOS: /etc/machine-id 或 /var/lib/dbus/machine-id
+    """
+    env_id = (os.environ.get("MUSICHUB_DEVICE_ID") or "").strip()
+    if env_id:
+        return "android:" + env_id
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as key:
+                val, _ = winreg.QueryValueEx(key, "MachineGuid")
+                val = str(val or "").strip()
+                if val:
+                    return "win:" + val.lower()
+        except Exception:
+            pass
+    for fp in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            with open(fp, "r", encoding="utf-8") as f:
+                val = f.read().strip()
+            if val:
+                return "machine:" + val.lower()
+        except OSError:
+            continue
+    return ""
+
+
+def _device_kook_owner_identity():
+    """返回 (device_owner_token, device_owner_tag); 无法读取设备标识时返回 ('', '')."""
+    global _device_owner_cache
+    if _device_owner_cache is not None:
+        return _device_owner_cache
+    raw_id = _read_device_unique_id()
+    if not raw_id:
+        _device_owner_cache = ("", "")
+        return _device_owner_cache
+    digest = hmac.new(b"galaxveil-kook-device-owner-v1", raw_id.encode("utf-8"), hashlib.sha256).hexdigest()
+    tok = "dev_" + digest
+    tok_hash = hashlib.sha256(tok.encode("utf-8")).hexdigest()
+    tag = hashlib.sha256(("owner-tag|" + tok_hash).encode("ascii")).hexdigest()[:16]
+    _device_owner_cache = (tok, tag)
+    return _device_owner_cache
+
+
+def _device_kook_owner_token():
+    return _device_kook_owner_identity()[0]
+
+
+def _device_kook_owner_tag():
+    return _device_kook_owner_identity()[1]
 
 
 def _kook_owner_tokens_load():
@@ -481,10 +538,13 @@ def _kook_save_owner_token(room_id, token):
 
 
 def _kook_get_owner_token(room_id):
-    if not room_id:
-        return ""
-    with _watch_kook_lock:
-        return str(_kook_owner_tokens_load().get(str(room_id)) or "")
+    """优先取本地保存的旧房间 ownerToken(兼容历史房间), 否则自动回退本机设备唯一派生 ownerToken."""
+    if room_id:
+        with _watch_kook_lock:
+            saved = str(_kook_owner_tokens_load().get(str(room_id)) or "")
+            if saved:
+                return saved
+    return _device_kook_owner_token()
 
 
 def _kook_del_owner_token(room_id):
@@ -540,8 +600,12 @@ def _kook_del_member_token(room_id):
                 pass
 
 
-def _kook_has_saved_access(room_id):
+def _kook_has_saved_access(room_id, owner_tag=""):
     rid = str(room_id or "")
+    if owner_tag:
+        my_tag = _device_kook_owner_tag()
+        if my_tag and hmac.compare_digest(str(owner_tag), my_tag):
+            return True
     if not rid:
         return False
     with _watch_kook_lock:
@@ -1142,7 +1206,11 @@ def _fetch_node_directory(node):
                 item["memberLimit"] = int(room.get("memberLimit") or 20)
                 item["hasPassword"] = bool(room.get("hasPassword"))
                 item["hasCookie"] = bool(room.get("hasCookie"))
-                item["savedAccess"] = _kook_has_saved_access(room["roomId"])
+                otag = str(room.get("ownerTag") or "")
+                item["savedAccess"] = _kook_has_saved_access(room["roomId"], otag)
+                my_tag = _device_kook_owner_tag()
+                if otag and my_tag and hmac.compare_digest(otag, my_tag):
+                    item["isOwner"] = True
             out_rooms.append(item)
         return True, out_rooms
     except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError):
@@ -4320,6 +4388,9 @@ class Handler(BaseHTTPRequestHandler):
                     "password": body.get("password") or "",
                     "memberLimit": body.get("memberLimit", 0),
                 }
+                dev_owner_tok = _device_kook_owner_token()
+                if dev_owner_tok:
+                    payload["ownerToken"] = dev_owner_tok
                 cookies = _collect_shareable_cookies()
                 cookies, cookie_meta = _select_room_cookies(cookies, {})
                 if cookies:
