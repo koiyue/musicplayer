@@ -87,6 +87,17 @@ function syncNativeStatusBar() {
 }
 syncNativeSafeArea();
 syncNativeStatusBar();
+{
+  const syncTopScrolled = () => {
+    const topEl = document.getElementById("top");
+    if (!topEl) return;
+    const y = window.scrollY || document.documentElement.scrollTop || document.body.scrollTop || 0;
+    topEl.classList.toggle("scrolled", y > 10);
+  };
+  window.addEventListener("scroll", syncTopScrolled, {passive: true});
+  document.body.addEventListener("scroll", syncTopScrolled, {passive: true});
+  syncTopScrolled();
+}
 if (window.MHNative && typeof MutationObserver === "function") {
   const _sbObs = new MutationObserver(() => syncNativeStatusBar());
   _sbObs.observe(document.documentElement, {attributes: true, attributeFilter: ["data-appearance"]});

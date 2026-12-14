@@ -77,7 +77,7 @@
 
 :root[data-appearance^="capsule"] body:not(.skin-active) { background: var(--glass-page), var(--bg); }
 
-[data-appearance^="capsule"] :is(#titlebar, #sidebar, #playlist-panel, #playerbar, #top),
+[data-appearance^="capsule"] :is(#titlebar, #sidebar, #playlist-panel, #playerbar),
 [data-appearance^="capsule"] :is(.sheet, .modal-box, .cfm-box),
 [data-appearance^="capsule"] body.skin-active :is(#titlebar, #sidebar, #playlist-panel, #playerbar) {
   background: var(--glass-surface);
@@ -91,7 +91,7 @@
   box-shadow: none;
 }
 
-[data-appearance^="capsule"] :is(#playerbar, #top, .sheet, .modal-box, .cfm-box) {
+[data-appearance^="capsule"] :is(#playerbar, .sheet, .modal-box, .cfm-box) {
   -webkit-backdrop-filter: blur(24px) saturate(155%);
   backdrop-filter: blur(24px) saturate(155%);
 }
