@@ -1338,7 +1338,7 @@ def _watch_proxy(g, headers):
     try:
         # 本调用始终运行在提供解析的房主进程, 因此 src 使用房主自己的 Cookie。
         if g("kind") == "audio":
-            info = src.get_stream(song)
+            info = _call_get_stream(src, song, quality=g("quality") or None)
         else:
             info = src.get_video(song, qn=g("qn") or 127)
     except Exception as exc:
@@ -1793,11 +1793,35 @@ def _validate_skin(v):
 
 
 _APPEARANCE_STYLES = ("classic", "capsule-light")
+_AUDIO_QUALITIES = ("standard", "higher", "exhigh", "lossless", "hires")
+_audio_quality = "exhigh"
 
 
 def _normalize_appearance(v):
     """已移除黑色胶囊玻璃(capsule), 历史配置自动回退到 classic."""
     return "capsule-light" if v == "capsule-light" else "classic"
+
+
+def _normalize_audio_quality(v):
+    s = str(v or "").strip().lower()
+    return s if s in _AUDIO_QUALITIES else "exhigh"
+
+
+def _set_audio_quality(v):
+    global _audio_quality
+    _audio_quality = _normalize_audio_quality(v)
+    return _audio_quality
+
+
+def _call_get_stream(src, song, quality=None):
+    q = _normalize_audio_quality(quality or _audio_quality)
+    fn = src.get_stream
+    try:
+        if "quality" in inspect.signature(fn).parameters:
+            return fn(song, quality=q)
+    except Exception:
+        pass
+    return fn(song)
 
 
 def _validate_settings(obj):
@@ -1821,6 +1845,8 @@ def _validate_settings(obj):
             return err
     if "appearance" in obj and obj["appearance"] not in _APPEARANCE_STYLES and obj["appearance"] != "capsule":
         return "appearance:invalid_style"
+    if "audioQuality" in obj and str(obj["audioQuality"] or "").strip().lower() not in _AUDIO_QUALITIES:
+        return "audioQuality:invalid_value"
     if "biliAnonymous" in obj and not isinstance(obj["biliAnonymous"], bool):
         return "biliAnonymous:invalid_type"
     if "biliFeedCols" in obj:
@@ -2049,7 +2075,7 @@ def _dl_fetch(t):
     src = SRC.get(t["source"])
     if not src:
         raise RuntimeError("未知音源")
-    info = src.get_stream({"id": t["id"], "extra": t.get("extra") or {}})
+    info = _call_get_stream(src, {"id": t["id"], "extra": t.get("extra") or {}}, quality=t.get("quality") or None)
     if t.get("cancel"):
         raise _Cancelled()
     if "error" in info or not info.get("url"):
@@ -2157,6 +2183,7 @@ def _dl_fetch(t):
         items.append({
             "id": fname, "file": fname, "title": t["title"], "artist": t["artist"],
             "source": t["source"], "size": got, "time": done_at,
+            "quality": info.get("quality") or t.get("quality") or "",
         })
         os.replace(pp, fp)
         try:
@@ -2172,22 +2199,28 @@ def _dl_fetch(t):
             t["error"] = "任务状态保存失败: %s" % e
 
 
-def _dl_enqueue(song):
+def _dl_enqueue(song, quality=None):
     tid = _song_identity(song.get("source"), song.get("id"), song.get("extra"))
+    q = _normalize_audio_quality(quality or _audio_quality) if song.get("source") in ("netease", "qq", "migu") else ""
     with _dl_lock:
         exist = _dl_state.get(tid)
         if exist and exist.get("status") in ("pending", "downloading"):
             _dl_kick()
             return tid
-        if exist and exist.get("status") == "error":
+        if exist and exist.get("status") == "error" and (not q or exist.get("quality") == q):
             # 失败任务再次添加 = 重试(保留 .part 续传)
             task = exist
             task.update(status="pending", error="")
         else:
+            if exist and exist.get("part"):
+                try:
+                    _dl_drop_part(exist)
+                except OSError:
+                    pass
             task = {
                 "task_id": tid, "source": song.get("source"), "id": song.get("id"),
                 "extra": song.get("extra") or {}, "title": song.get("title") or "",
-                "artist": song.get("artist") or "", "status": "pending",
+                "artist": song.get("artist") or "", "quality": q, "status": "pending",
                 "received": 0, "size": 0, "part": "", "queued_at": time.time(),
             }
             _dl_state[tid] = task
@@ -3297,7 +3330,7 @@ class RoomHandler(BaseHTTPRequestHandler):
                 else:
                     info = src.get_video(s, qn=qn)
             else:
-                info = src.get_stream(s)
+                info = _call_get_stream(src, s)
         except Exception as e:
             return self._send(502, {"ok": False, "error": "取流失败: %s" % e})
         if (not isinstance(info, dict) or info.get("error") or
@@ -3704,7 +3737,7 @@ class Handler(BaseHTTPRequestHandler):
                     if g("refresh") == "1" and hasattr(source, "invalidate_stream_cache"):
                         source.invalidate_stream_cache(out.get("id"))
                     if kind == "stream_audio":
-                        info = source.get_stream(out)
+                        info = _call_get_stream(source, out)
                     else:
                         info = source.get_video(out, qn=g("qn") or 127)
                     if not isinstance(info, dict) or info.get("error") or not info.get("url"):
@@ -3812,8 +3845,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, _load_queue())
         if path == "/api/settings":
             st = _load_settings()
+            st = dict(st)
             if "appearance" in st:
-                st = dict(st, appearance=_normalize_appearance(st.get("appearance")))
+                st["appearance"] = _normalize_appearance(st.get("appearance"))
+            st["audioQuality"] = _normalize_audio_quality(st.get("audioQuality"))
             return self._send(200, st)
         if path == "/api/appearance":
             st = _load_settings()
@@ -3822,6 +3857,7 @@ class Handler(BaseHTTPRequestHandler):
                 cols = 2
             return self._send(200, {
                 "appearance": _normalize_appearance(st.get("appearance", "classic")),
+                "audioQuality": _normalize_audio_quality(st.get("audioQuality")),
                 "biliAnonymous": bool(st.get("biliAnonymous", False)),
                 "biliFeedCols": cols,
                 "proxy": _normalize_proxy_out(st.get("proxy")),
@@ -4548,7 +4584,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "设置数据无效: " + err})
             if "appearance" in body:
                 body = dict(body, appearance=_normalize_appearance(body.get("appearance")))
+            if "audioQuality" in body:
+                body = dict(body, audioQuality=_normalize_audio_quality(body.get("audioQuality")))
             _save_settings(body)
+            if "audioQuality" in body:
+                _set_audio_quality(body["audioQuality"])
             if "proxy" in body:
                 try:
                     common.configure_proxy(body["proxy"])
@@ -4563,6 +4603,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "界面样式无效"})
             appearance = _normalize_appearance(raw_appearance)
             patch = {"appearance": appearance}
+            if "audioQuality" in body:
+                aq = str(body.get("audioQuality") or "").strip().lower()
+                if aq not in _AUDIO_QUALITIES:
+                    return self._send(400, {"error": "音乐音质选项无效"})
+                patch["audioQuality"] = aq
             if "biliAnonymous" in body:
                 if not isinstance(body["biliAnonymous"], bool):
                     return self._send(400, {"error": "匿名观看开关值无效"})
@@ -4595,6 +4640,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(400, {"error": "代理配置失败: %s" % e})
             if "githubAccel" in patch:
                 updater.configure_github_accel(patch["githubAccel"])
+            if "audioQuality" in patch:
+                _set_audio_quality(patch["audioQuality"])
             st = _load_settings()
             saved_cols = st.get("biliFeedCols")
             if not isinstance(saved_cols, int) or isinstance(saved_cols, bool) or saved_cols not in (1, 2, 3, 4, 5):
@@ -4602,6 +4649,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {
                 "ok": True,
                 "appearance": _normalize_appearance(st.get("appearance", appearance)),
+                "audioQuality": _normalize_audio_quality(st.get("audioQuality")),
                 "biliAnonymous": bool(st.get("biliAnonymous", False)),
                 "biliFeedCols": saved_cols,
                 "proxy": _normalize_proxy_out(st.get("proxy")),
@@ -4752,7 +4800,8 @@ class Handler(BaseHTTPRequestHandler):
             song = body.get("song") or {}
             if not song.get("source") or not song.get("id"):
                 return self._send(200, {"error": "歌曲信息无效"})
-            tid = _dl_enqueue(song)
+            req_q = body.get("quality") or None
+            tid = _dl_enqueue(song, quality=req_q)
             return self._send(200, {"ok": True, "task_id": tid})
         if path == "/api/dl/clear":
             _dl_clear_finished()
@@ -4778,7 +4827,62 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True})
         if path.startswith("/api/localplaylist/"):
             return self._local_pl_action(path.split("/")[-1], body)
+        if path.startswith("/api/cloudplaylist/"):
+            return self._cloud_pl_action(path.split("/")[-1], body)
         return self._send(404, {"error": "not found"})
+
+    def _cloud_pl_action(self, action, body):
+        """网易云音乐 / QQ 音乐云歌单管理(新建、重命名、删除/取消收藏、添加歌曲、移除歌曲)."""
+        if not isinstance(body, dict):
+            return self._send(400, {"error": "请求参数无效"})
+        source = str(body.get("source") or "").strip().lower()
+        if source not in ("netease", "qq"):
+            return self._send(400, {"error": "仅支持网易云音乐和 QQ 音乐云歌单管理"})
+        src = SRC.get(source)
+        if not src:
+            return self._send(400, {"error": "音源不可用"})
+        try:
+            if action == "create":
+                name = str(body.get("name") or "").strip()
+                out = src.create_playlist(name)
+            elif action == "rename":
+                name = str(body.get("name") or "").strip()
+                if source == "qq":
+                    out = src.rename_playlist(body.get("dirid"), name)
+                else:
+                    out = src.rename_playlist(body.get("id"), name)
+            elif action == "delete":
+                if source == "qq":
+                    out = src.delete_playlist(body.get("dirid"))
+                else:
+                    out = src.delete_playlist(body.get("id"), subscribed=bool(body.get("subscribed")))
+            elif action == "add":
+                s = body.get("song") if isinstance(body.get("song"), dict) else {}
+                s_src = str(s.get("source") or source).strip().lower()
+                if s_src != source:
+                    return self._send(400, {"error": "跨平台歌曲请收藏到本地歌单"})
+                sid = str(s.get("id") or body.get("songId") or "").strip()
+                if source == "qq":
+                    out = src.add_to_playlist(body.get("dirid"), sid)
+                else:
+                    out = src.add_to_playlist(body.get("id"), sid)
+            elif action == "remove":
+                s = body.get("song") if isinstance(body.get("song"), dict) else {}
+                sid = str(s.get("id") or body.get("songId") or "").strip()
+                extra = s.get("extra") if isinstance(s.get("extra"), dict) else {}
+                if source == "qq":
+                    out = src.remove_from_playlist(
+                        body.get("dirid"),
+                        song_id=str(extra.get("songid") or body.get("numSongId") or ""),
+                        song_mid=sid,
+                    )
+                else:
+                    out = src.remove_from_playlist(body.get("id"), sid)
+            else:
+                return self._send(404, {"error": "未知歌单操作"})
+            return self._send(200, out if isinstance(out, dict) else {"error": "操作失败"})
+        except Exception as e:
+            return self._send(200, {"error": "云歌单操作失败: %s" % e})
 
     def _watch_peer(self, path, qs):
         endpoint = path.removeprefix("/api/watch/peer/")
@@ -4896,7 +5000,7 @@ class Handler(BaseHTTPRequestHandler):
                     if kind_str == "video":
                         info = src_mod.get_video(song_local, qn=qn_q or 127)
                     else:
-                        info = src_mod.get_stream(song_local)
+                        info = _call_get_stream(src_mod, song_local)
                 except Exception:
                     return None
                 if not isinstance(info, dict) or info.get("error") or not info.get("url"):
@@ -5308,7 +5412,7 @@ class Handler(BaseHTTPRequestHandler):
                     if g("refresh") == "1" and hasattr(source, "invalidate_stream_cache"):
                         source.invalidate_stream_cache(out.get("id"))
                     if kind == "stream_audio":
-                        info = source.get_stream(out)
+                        info = _call_get_stream(source, out)
                     else:
                         info = source.get_video(out, qn=g("qn") or 127)
                     if not isinstance(info, dict) or info.get("error") or not info.get("url"):
@@ -5787,7 +5891,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"error": "未知音源"})
         try:
             s = {"id": g("id"), "extra": json.loads(g("extra", "{}") or "{}")}
-            return self._send(200, src.get_stream(s))
+            return self._send(200, _call_get_stream(src, s, quality=g("quality") or None))
         except Exception as e:
             return self._send(200, {"error": str(e)})
 
@@ -5952,7 +6056,7 @@ class Handler(BaseHTTPRequestHandler):
                 s = {"id": song_id, "extra": dict(extra_obj)}
                 if kind == "video" and hasattr(src, "get_video"):
                     return src.get_video(s, qn=qn_val)
-                return src.get_stream(s)
+                return _call_get_stream(src, s, quality=g("quality") or None)
 
         try:
             refresh = _new_watch_retry(g("watch_retry"), (
@@ -5976,8 +6080,11 @@ class Handler(BaseHTTPRequestHandler):
         # 既消除 WebView2 内存回收后的重拉/seek 卡死, 又彻底避免长连接背压超时。
         if not multi and source_name in ("bilibili", "douyin", "netease", "qq", "migu"):
             state_box = {"info": info, "headers": headers}
+            audio_q_key = (_normalize_audio_quality(g("quality") or _audio_quality)
+                           if source_name in ("netease", "qq", "migu") and kind == "audio" else "")
             cache_key = ("local", source_name, str(song_id), cid_key, kind,
-                         str(qn_val or (127 if resolved is not None and kind == "video" else "")))
+                         str(qn_val or (127 if resolved is not None and kind == "video" else "")),
+                         audio_q_key)
 
             def _fetch_local_chunk(start, end):
                 cur = state_box["info"]
@@ -6109,6 +6216,7 @@ def serve_auto(preferred=8787):
     _boot_st = _load_settings()
     common.configure_proxy(_boot_st.get("proxy"))
     updater.configure_github_accel(_boot_st.get("githubAccel"))
+    _set_audio_quality(_boot_st.get("audioQuality"))
     try:
         from .version import VERSION as _BOOT_VERSION
         updater.cleanup_installed_updates(DATA_DIR, _BOOT_VERSION)
@@ -6136,6 +6244,7 @@ def serve(port):
     _boot_st = _load_settings()
     common.configure_proxy(_boot_st.get("proxy"))
     updater.configure_github_accel(_boot_st.get("githubAccel"))
+    _set_audio_quality(_boot_st.get("audioQuality"))
     try:
         from .version import VERSION as _BOOT_VERSION
         updater.cleanup_installed_updates(DATA_DIR, _BOOT_VERSION)

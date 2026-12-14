@@ -628,6 +628,7 @@
   </div>
   <div id="karaoke-lyrics"><div class="loading">歌词加载中…</div></div>
   <div id="karaoke-tools">
+    <button id="karaoke-quality" type="button">音质 · 极高</button>
     <button id="karaoke-trans" type="button">翻译</button>
     <button id="karaoke-romaji" type="button">音译</button>
   </div>
@@ -676,6 +677,17 @@
         <option value="capsule-light">白色胶囊玻璃</option>
       </select>
     </div>
+    <div class="mobile-settings-row">
+      <label for="set-audio-quality">音乐音质</label>
+      <select id="set-audio-quality" data-ui-select>
+        <option value="standard">标准音质（128k）</option>
+        <option value="higher">较高音质（192k）</option>
+        <option value="exhigh" selected>极高音质（320k）</option>
+        <option value="lossless">无损音质（FLAC）</option>
+        <option value="hires">Hi-Res 高解析度</option>
+      </select>
+    </div>
+    <p class="mobile-settings-hint">适用于网易云音乐、QQ 音乐、咪咕音乐；若曲目或账号不支持所选音质将自动向下兼容。</p>
     <div class="mobile-settings-row">
       <label for="set-bili-cols">B站视频卡片列数</label>
       <select id="set-bili-cols" data-ui-select>
@@ -760,7 +772,7 @@
 <script src="/web/mpegts.min.js"></script>
 <script src="/web/playback-retry.js?v=1.0.2.26-r2"></script>
 <script src="/web/bili-live.js?v=1.0.2.26-r2"></script>
-<script src="/m/app.js?v=1.0.2.41"></script>
+<script src="/m/app.js?v=1.0.2.43"></script>
 <script src="/web/watch-room.js?v=1.0.2.42"></script>
 </body>
 </html>

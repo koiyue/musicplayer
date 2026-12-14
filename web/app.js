@@ -550,6 +550,77 @@ function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g,
     (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
+const AUDIO_QUALITY_OPTIONS = [
+  { key: "standard", short: "标准", label: "标准音质（128k）" },
+  { key: "higher", short: "较高", label: "较高音质（192k）" },
+  { key: "exhigh", short: "极高", label: "极高音质（320k）" },
+  { key: "lossless", short: "无损", label: "无损音质（FLAC）" },
+  { key: "hires", short: "Hi-Res", label: "Hi-Res 高解析度" },
+];
+function audioQualityMeta(v) {
+  const k = normalizeAudioQuality(v);
+  return AUDIO_QUALITY_OPTIONS.find((x) => x.key === k) || AUDIO_QUALITY_OPTIONS[2];
+}
+function syncAudioQualityButton() {
+  const btn = $("btn-audio-quality");
+  if (!btn) return;
+  const meta = audioQualityMeta(settings.audioQuality);
+  btn.textContent = meta.short;
+  btn.title = "音乐音质：" + meta.label + "（点击切换）";
+}
+function applyAudioQualityChoice(newQuality, reloadCurrent) {
+  const q = normalizeAudioQuality(newQuality);
+  const changed = settings.audioQuality !== q;
+  settings.audioQuality = q;
+  if ($("set-audio-quality")) $("set-audio-quality").value = q;
+  syncAudioQualityButton();
+  window.MusicHubControls?.refreshSelects?.();
+  if (!changed) return;
+  saveSettings();
+  const meta = audioQualityMeta(q);
+  toast("音质已切换为：" + meta.label);
+  if (!reloadCurrent) return;
+  const cur = curSong();
+  if (!cur || !["netease", "qq", "migu"].includes(cur.source)) return;
+  if (window.WatchRoom && WatchRoom.isMember && WatchRoom.isMember()) return;
+  const wasPlaying = !audio.paused;
+  const keepTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+  audio.src = proxyUrl(cur);
+  audio.load();
+  const restore = () => {
+    if (keepTime > 1 && Number.isFinite(audio.duration) && keepTime < audio.duration - 1) {
+      try { audio.currentTime = keepTime; } catch (e) {}
+    }
+    if (wasPlaying) audio.play().catch(() => {});
+  };
+  audio.addEventListener("loadedmetadata", restore, { once: true });
+}
+function openAudioQualityMenu(anchorBtn) {
+  const menu = ensureCtxMount();
+  menu.innerHTML = "";
+  const curQ = normalizeAudioQuality(settings.audioQuality);
+  AUDIO_QUALITY_OPTIONS.forEach((opt) => {
+    const d = document.createElement("div");
+    d.className = "ctx-item";
+    d.textContent = (opt.key === curQ ? "✓ " : "　 ") + opt.label;
+    if (opt.key === curQ) d.style.color = "var(--accent)";
+    d.addEventListener("click", () => {
+      hideCtx();
+      applyAudioQualityChoice(opt.key, true);
+    });
+    menu.appendChild(d);
+  });
+  menu.classList.remove("hidden");
+  const rect = anchorBtn.getBoundingClientRect();
+  const mw = menu.offsetWidth || 190;
+  const mh = menu.offsetHeight || 200;
+  menu.style.left = Math.max(8, Math.min(rect.right - mw, innerWidth - mw - 8)) + "px";
+  menu.style.top = Math.max(8, rect.top - mh - 8) + "px";
+}
+function normalizeAudioQuality(v) {
+  const s = String(v || "").trim().toLowerCase();
+  return ["standard", "higher", "exhigh", "lossless", "hires"].includes(s) ? s : "exhigh";
+}
 function proxyUrl(s) {
   if (window.WatchRoom && WatchRoom.mediaUrl && WatchRoom.active) {
     const watchedUrl = WatchRoom.mediaUrl(s, "audio");
@@ -557,9 +628,12 @@ function proxyUrl(s) {
   }
   if (s.source === "local")
     return withTok("/file?name=" + encodeURIComponent(s.file || s.id || ""));
+  const qParam = ["netease", "qq", "migu"].includes(s.source)
+    ? ("&quality=" + encodeURIComponent(normalizeAudioQuality(settings.audioQuality)))
+    : "";
   return withTok("/proxy?source=" + encodeURIComponent(s.source) +
          "&id=" + encodeURIComponent(s.id) +
-         "&extra=" + encodeURIComponent(JSON.stringify(s.extra || {})));
+         "&extra=" + encodeURIComponent(JSON.stringify(s.extra || {})) + qParam);
 }
 let toastTimer = null;
 function toast(msg, ms) {
@@ -693,6 +767,7 @@ const DEFAULT_SKIN = { enabled: false, type: "", url: "", data: "", fit: "cover"
 let settings = {
   volume: 0.8, pos: null, rate: 1,
   appearance: "classic",
+  audioQuality: "exhigh",
   biliAnonymous: false,
   proxy: Object.assign({}, DEFAULT_PROXY),
   githubAccel: Object.assign({}, DEFAULT_GITHUB_ACCEL),
@@ -947,6 +1022,7 @@ function fontOptions(families, select, current) {
 function collectSettingsForm() {
   return {
     appearance: normalizeAppearance($("set-appearance").value),
+    audioQuality: normalizeAudioQuality($("set-audio-quality") ? $("set-audio-quality").value : settings.audioQuality),
     biliAnonymous: !!$("set-bili-anon").checked,
     proxy: {
       mode: $("set-proxy-mode").value,
@@ -972,6 +1048,7 @@ function renderSettingsForm(override) {
   const ga = Object.assign({}, DEFAULT_GITHUB_ACCEL, settings.githubAccel || {}, o.githubAccel || {});
   const f = Object.assign({}, DEFAULT_FONT, settings.font || {}, o.font || {});
   $("set-appearance").value = settings.appearance;
+  if ($("set-audio-quality")) $("set-audio-quality").value = normalizeAudioQuality(o.audioQuality || settings.audioQuality);
   $("set-bili-anon").checked = !!settings.biliAnonymous;
   $("set-proxy-mode").value = p.mode;
   $("set-proxy-http").value = p.http || "";
@@ -1010,6 +1087,7 @@ function renderSettingsFormDefault() {
   skinUploadSeq++;
   setSkinUploadPending(false);
   $("set-appearance").value = "classic";
+  if ($("set-audio-quality")) $("set-audio-quality").value = "exhigh";
   $("set-bili-anon").checked = false;
   applyDesktopAppearance("classic");
   $("set-proxy-mode").value = DEFAULT_PROXY.mode;
@@ -1123,6 +1201,8 @@ async function saveSettingsForm() {
     settings.githubAccel = draft.githubAccel;
     settings.font = draft.font;
     settings.appearance = draft.appearance;
+    settings.audioQuality = normalizeAudioQuality(draft.audioQuality);
+    syncAudioQualityButton();
     settings.biliAnonymous = !!draft.biliAnonymous;
     settings.skin = normalizeSkin(draft.skin);
     bootSettings = JSON.parse(body);
@@ -2549,8 +2629,24 @@ function bindHome() {
   });
 }
 bindHome();
-async function openPlaylist(source, ref, name) {
-  const view = state.view = { type: "playlist", source: source, ref: ref, name: name };
+async function cloudPl(action, payload) {
+  const r = await fetch("/api/cloudplaylist/" + action, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload || {}),
+  });
+  return r.json();
+}
+
+async function openPlaylist(source, ref, name, plMeta, autoplay) {
+  const canEditCloud = !!(plMeta && plMeta.editable && (source === "netease" || source === "qq"));
+  const cloudPlaylist = canEditCloud ? {
+    source: source,
+    id: plMeta.id != null ? plMeta.id : ref,
+    dirid: plMeta.dirid,
+    name: name,
+    meta: plMeta,
+  } : null;
+  const view = state.view = { type: "playlist", source: source, ref: ref, name: name, plMeta: plMeta || null };
   setCrumb('<a id="crumb-back">‹ 返回</a> ' + esc(name));
   const back = $("crumb-back");
   if (back) back.addEventListener("click", () => openSourceLists(source));
@@ -2559,7 +2655,11 @@ async function openPlaylist(source, ref, name) {
   if (state.view !== view) return;
   if (j.error) { showEmpty('<div class="loading">' + esc(j.error) + "</div>"); return; }
   const songs = j.songs || [];
-  renderSongs(songs, { songs: songs, playlist: true });
+  if (!songs.length) {
+    showEmpty('<div class="loading">该歌单暂无歌曲' + (canEditCloud ? "，可在歌曲上右键/长按“收藏到歌单”添加" : "") + "</div>");
+    return;
+  }
+  renderSongs(songs, { songs: songs, playlist: true, cloudPlaylist: cloudPlaylist });
   const bar = document.createElement("div");
   bar.style.cssText = "padding:8px 12px;";
   bar.innerHTML = '<button class="go-btn" id="add-all" style="height:40px">全部加入播放列表</button>';
@@ -2570,6 +2670,69 @@ async function openPlaylist(source, ref, name) {
     if (n) { renderQueue(); saveQueue(); toast("已加入 " + n + " 首"); }
     else toast("歌曲均已在播放列表中");
   });
+  if (autoplay && songs.length) playNow(songs[0], songs);
+}
+
+function cloudListMenu(source, p) {
+  const menu = ensureCtxMount();
+  menu.innerHTML = "";
+  const items = [
+    { t: "▶ 播放全部", fn: () => openPlaylist(source, p.id, p.name, p, true) },
+  ];
+  if (p.editable && !p.isLike) {
+    items.push({
+      t: "✎ 重命名歌单",
+      fn: () => askName("重命名云歌单", p.name || "", async (nn) => {
+        const res = await cloudPl("rename", { source, id: p.id, dirid: p.dirid, name: nn });
+        if (res.error) { toast(res.error); return; }
+        toast("已重命名为「" + nn + "」");
+        openSourceLists(source);
+      }),
+    });
+    items.push({
+      t: "✕ 删除云歌单",
+      danger: true,
+      fn: async () => {
+        if (!await showConfirm("删除" + (SRC_NAME[source] || "") + "歌单「" + p.name + "」？此操作将同步删除云端歌单。")) return;
+        const res = await cloudPl("delete", { source, id: p.id, dirid: p.dirid, subscribed: false });
+        if (res.error) { toast(res.error); return; }
+        toast("已删除歌单");
+        openSourceLists(source);
+      },
+    });
+  } else if (source === "netease" && p.subscribed) {
+    items.push({
+      t: "✕ 取消收藏歌单",
+      danger: true,
+      fn: async () => {
+        if (!await showConfirm("取消收藏网易云歌单「" + p.name + "」？")) return;
+        const res = await cloudPl("delete", { source, id: p.id, subscribed: true });
+        if (res.error) { toast(res.error); return; }
+        toast("已取消收藏");
+        openSourceLists(source);
+      },
+    });
+  }
+  items.forEach((it) => {
+    const d = document.createElement("div");
+    d.className = "ctx-item" + (it.danger ? " danger" : "");
+    d.textContent = it.t;
+    d.addEventListener("click", () => { hideCtx(); it.fn(); });
+    menu.appendChild(d);
+  });
+  menu.classList.remove("hidden");
+  const r = lastTouchPos;
+  menu.style.left = Math.min(r.x, innerWidth - 190) + "px";
+  menu.style.top = Math.max(10, Math.min(r.y, innerHeight - menu.offsetHeight - 10)) + "px";
+}
+
+async function removeCloudSong(cp, s) {
+  if (!cp || !s) return;
+  if (!await showConfirm("从" + (SRC_NAME[cp.source] || "") + "歌单「" + (cp.name || "") + "」移除《" + s.title + "》？")) return;
+  const res = await cloudPl("remove", { source: cp.source, id: cp.id, dirid: cp.dirid, song: s });
+  if (res.error) { toast(res.error); return; }
+  toast("已从云歌单移除");
+  openPlaylist(cp.source, cp.id, cp.name, cp.meta);
 }
 
 async function openSourceLists(source) {
@@ -2580,8 +2743,39 @@ async function openSourceLists(source) {
   if (state.view !== view) return;
   if (j.error) { showEmpty('<div class="empty-ic src-logo-lg">' + (SRC_LOGO[source] || "📂") + "</div><p>" + esc(j.error) + "</p>"); return; }
   const pls = j.playlists || [];
-  if (!pls.length) { showEmpty('<div class="empty-ic src-logo-lg">' + (SRC_LOGO[source] || "📂") + "</div><p>暂无歌单（请先登录该音源）</p>"); return; }
-  renderPlaylistCards(pls, (p) => openPlaylist(source, p.id, p.name), source);
+  const canManage = source === "netease" || source === "qq";
+  if (!pls.length && !canManage) {
+    showEmpty('<div class="empty-ic src-logo-lg">' + (SRC_LOGO[source] || "📂") + "</div><p>暂无歌单（请先登录该音源）</p>");
+    return;
+  }
+  renderPlaylistCards(
+    pls,
+    (p) => openPlaylist(source, p.id, p.name, p),
+    source,
+    canManage ? (p) => cloudListMenu(source, p) : null
+  );
+  if (canManage) {
+    const bar = document.createElement("div");
+    bar.style.cssText = "padding:8px 12px;display:flex;align-items:center;gap:10px;";
+    bar.innerHTML = '<button class="go-btn" id="new-cloud-pl" style="height:38px">＋ 新建' + esc(SRC_NAME[source] || "") + '歌单</button>' +
+      '<span class="s-artist" style="font-size:12px">右键或长按歌单可重命名 / 删除</span>';
+    $("list").prepend(bar);
+    $("new-cloud-pl").addEventListener("click", () => {
+      askName("新建" + (SRC_NAME[source] || "") + "歌单", "", async (name) => {
+        const res = await cloudPl("create", { source, name });
+        if (res.error) { toast(res.error); return; }
+        toast("已创建云歌单「" + name + "」");
+        openSourceLists(source);
+      });
+    });
+    if (!pls.length) {
+      const hint = document.createElement("div");
+      hint.className = "s-artist";
+      hint.style.cssText = "padding:20px;text-align:center;color:var(--fg-dim)";
+      hint.textContent = "暂无云歌单，可点上方按钮新建";
+      $("list").appendChild(hint);
+    }
+  }
 }
 
 // 网易云 / QQ 音乐推荐页: 使用与搜索结果一致的歌曲列表, 点击即可播放或加入播放列表
@@ -2603,19 +2797,21 @@ async function showMusicRecommend(source) {
   }
 }
 
-function renderPlaylistCards(pls, onOpen, source) {
+function renderPlaylistCards(pls, onOpen, source, onContext) {
   $("empty").classList.add("hidden");
   const list = $("list");
   list.innerHTML = "";
   pls.forEach((p) => {
     const row = document.createElement("div");
     row.className = "song-row";
+    const subTag = p.subscribed ? " · 收藏" : "";
     row.innerHTML =
       (p.cover ? '<img class="s-cover" loading="lazy" src="' + esc(p.cover) + '">'
                : '<div class="s-cover-ph src-logo">' + (SRC_LOGO[source] || "📂") + "</div>") +
       '<div class="s-meta"><div class="s-title">' + esc(p.name) + "</div>" +
-      '<div class="s-artist">' + (p.count || "") + " 首</div></div>";
+      '<div class="s-artist">' + (p.count || 0) + " 首" + subTag + "</div></div>";
     row.addEventListener("click", () => onOpen(p));
+    if (onContext) bindLongPress(row, () => onContext(p));
     list.appendChild(row);
   });
 }
@@ -2939,19 +3135,53 @@ async function openLocalPlaylist(pid, name, autoplay) {
 }
 
 async function collectSong(s) {
-  const j = await api("/api/locallists");
+  const canCloud = s && (s.source === "netease" || s.source === "qq");
+  const [j, cj] = await Promise.all([
+    api("/api/locallists"),
+    canCloud ? api("/api/mylists?source=" + encodeURIComponent(s.source)).catch(() => null) : Promise.resolve(null),
+  ]);
   const pls = j.lists || [];
+  const cloudPls = (cj && !cj.error && Array.isArray(cj.playlists))
+    ? cj.playlists.filter((p) => p && p.editable)
+    : [];
   const menu = ensureCtxMount();
   menu.innerHTML = "";
-  const items = pls.map((p) => ({
-    t: "♪ " + p.name + "（" + (p.count || 0) + "）",
-    fn: async () => {
-      const a = await localPl("add", { id: p.id, song: s });
-      if (a.error) { toast(a.error); return; }
-      toast(a.existed ? "该歌单已收藏" : "已收藏到「" + p.name + "」");
-    },
-  }));
-  items.push({ t: "＋ 新建歌单并收藏", fn: () => {
+  const items = [];
+  if (canCloud && cj && !cj.error) {
+    cloudPls.forEach((p) => {
+      items.push({
+        t: "☁ " + p.name + "（" + (p.count || 0) + "）",
+        fn: async () => {
+          const a = await cloudPl("add", { source: s.source, id: p.id, dirid: p.dirid, song: s });
+          if (a.error) { toast(a.error); return; }
+          toast(a.existed ? "该云歌单已包含此曲" : "已添加到云歌单「" + p.name + "」");
+        },
+      });
+    });
+    items.push({
+      t: "☁ ＋ 新建" + (SRC_NAME[s.source] || "") + "歌单并收藏",
+      fn: () => {
+        askName("新建" + (SRC_NAME[s.source] || "") + "歌单", "", async (name) => {
+          const c = await cloudPl("create", { source: s.source, name });
+          if (c.error) { toast(c.error); return; }
+          const a = await cloudPl("add", { source: s.source, id: c.id, dirid: c.dirid, song: s });
+          if (a.error) { toast("已创建歌单，但添加歌曲失败：" + a.error); return; }
+          toast("已收藏到云歌单「" + name + "」");
+        });
+      },
+    });
+  }
+  pls.forEach((p) => {
+    items.push({
+      t: "♪ " + p.name + "（" + (p.count || 0) + "）",
+      fn: async () => {
+        const a = await localPl("add", { id: p.id, song: s });
+        if (a.error) { toast(a.error); return; }
+        toast(a.existed ? "该歌单已收藏" : "已收藏到「" + p.name + "」");
+      },
+    });
+  });
+  items.push({ t: "＋ 新建本地歌单并收藏", fn: () => {
     askName("新建歌单", "", async (name) => {
       const c = await localPl("create", { name });
       if (c.error) { toast(c.error); return; }
@@ -2968,7 +3198,7 @@ async function collectSong(s) {
   });
   menu.classList.remove("hidden");
   const r = lastTouchPos;
-  menu.style.left = Math.min(r.x, innerWidth - 220) + "px";
+  menu.style.left = Math.min(r.x, innerWidth - 240) + "px";
   menu.style.top = Math.max(10, Math.min(r.y, innerHeight - menu.offsetHeight - 10)) + "px";
 }
 
@@ -2978,12 +3208,46 @@ async function removeCollected(pid, s) {
   openLocalPlaylist(pid, state.view.name);
 }
 
-function downloadSong(s) {
-  postJSON("/api/dl/add", { song: s }).then((j) => {
+function enqueueDownloadWithQuality(s, quality) {
+  const payload = quality ? { song: s, quality } : { song: s };
+  postJSON("/api/dl/add", payload).then((j) => {
     if (j.error) { toast(j.error); return; }
-    toast("已加入下载队列：" + (s.title || ""));
+    const qLabel = quality ? ("（" + audioQualityMeta(quality).short + "）") : "";
+    toast("已加入下载队列" + qLabel + "：" + (s.title || ""));
     startDlPoll();
   });
+}
+
+function downloadSong(s) {
+  if (!s || !["netease", "qq", "migu"].includes(s.source)) {
+    enqueueDownloadWithQuality(s, "");
+    return;
+  }
+  const menu = ensureCtxMount();
+  menu.innerHTML = "";
+  const curQ = normalizeAudioQuality(settings.audioQuality);
+  const head = document.createElement("div");
+  head.className = "ctx-item";
+  head.style.cssText = "opacity:.65;font-size:12px;pointer-events:none;padding-bottom:4px;";
+  head.textContent = "选择下载音质（不支持自动降级）";
+  menu.appendChild(head);
+  AUDIO_QUALITY_OPTIONS.forEach((opt) => {
+    const d = document.createElement("div");
+    d.className = "ctx-item";
+    d.textContent = "⬇ " + opt.label + (opt.key === curQ ? " · 默认" : "");
+    if (opt.key === curQ) d.style.color = "var(--accent)";
+    d.addEventListener("click", () => {
+      hideCtx();
+      enqueueDownloadWithQuality(s, opt.key);
+    });
+    menu.appendChild(d);
+  });
+  menu.classList.remove("hidden");
+  const r = lastTouchPos;
+  const mw = menu.offsetWidth || 230;
+  const mh = menu.offsetHeight || 220;
+  menu.style.left = Math.max(8, Math.min(r.x, innerWidth - mw - 8)) + "px";
+  menu.style.top = Math.max(10, Math.min(r.y, innerHeight - mh - 10)) + "px";
 }
 
 // ---------------- 下载管理 ----------------
@@ -3806,6 +4070,7 @@ function openCtxMenu(s, opts) {
   }
   if (opts.playlist) items.push({ t: "⇓ 从此处全部加入", fn: () => $("add-all") && $("add-all").click() });
   if (opts.local && opts.pid) items.push({ t: "✕ 从本歌单移除", fn: () => removeCollected(opts.pid, s), danger: true });
+  if (opts.cloudPlaylist) items.push({ t: "✕ 从该云歌单移除", fn: () => removeCloudSong(opts.cloudPlaylist, s), danger: true });
   items.forEach((it) => {
     const d = document.createElement("div");
     d.className = "ctx-item" + (it.danger ? " danger" : "");
@@ -3867,6 +4132,10 @@ $("btn-play").addEventListener("click", () => {
 });
 $("btn-prev").addEventListener("click", () => roomIntent("prev", {}, prev));
 $("btn-next").addEventListener("click", () => roomIntent("next", {}, next));
+$("btn-audio-quality")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  openAudioQualityMenu(e.currentTarget);
+});
 $("btn-mode").addEventListener("click", () => {
   const order = ["loop", "single", "order", "shuffle"];
   const nextMode = order[(order.indexOf(state.mode) + 1) % order.length];
@@ -8865,6 +9134,8 @@ async function boot() {
       if (st.font && typeof st.font === "object") settings.font = Object.assign({}, DEFAULT_FONT, st.font);
       if (st.skin && typeof st.skin === "object") settings.skin = normalizeSkin(st.skin);
       settings.appearance = normalizeAppearance(st.appearance);
+      settings.audioQuality = normalizeAudioQuality(st.audioQuality);
+      syncAudioQualityButton();
       settings.biliAnonymous = !!st.biliAnonymous;
       applyFontSettings();
       audio.volume = settings.volume;
@@ -8879,6 +9150,7 @@ async function boot() {
   applySkinSettings(settings.skin);
   syncSearchHistory();
   $("btn-mode").innerHTML = MODES[state.mode].icon;
+  syncAudioQualityButton();
   renderQueue();
   loadVersion();
   refreshLoginState();

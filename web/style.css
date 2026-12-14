@@ -490,6 +490,20 @@ body:not(.show-queue) #playlist-panel { display: none; }
 .pb-artist { font-size: calc(12.5px * var(--font-scale)); color: var(--fg-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 3px; }
 .pb-controls { display: flex; align-items: center; justify-content: center; gap: 6px; }
 .pb-btn { width: 44px; height: 44px; border-radius: 50%; background: none; border: none; color: var(--fg); font-size: calc(18px * var(--font-scale)); cursor: pointer; display: flex; align-items: center; justify-content: center; }
+.pb-btn.pb-quality-btn {
+  width: auto; min-width: 44px; height: 28px; padding: 0 10px;
+  border-radius: 999px; border: 1px solid var(--line);
+  background: rgba(255, 255, 255, .07); color: var(--fg);
+  font-size: 12px; font-weight: 600; letter-spacing: .2px; white-space: nowrap;
+}
+.pb-btn.pb-quality-btn:hover {
+  border-color: var(--accent); color: var(--accent); background: rgba(251, 114, 153, .12);
+}
+:root[data-appearance="capsule-light"] .pb-btn.pb-quality-btn {
+  background: rgba(255, 255, 255, .68);
+  border-color: rgba(55, 69, 106, .18);
+  color: var(--fg);
+}
 .pb-btn svg { width: 20px; height: 20px; display: block; }
 .pb-btn:hover { background: var(--hover); }
 .desktop-lyrics-btn { position: relative; }

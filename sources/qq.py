@@ -14,11 +14,12 @@ import re
 import threading
 import time
 import urllib.parse
+import urllib.request
 import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from . import secure_store, song
-from .common import http_get, UA, data_dir
+from .common import http_get, http_post, UA, data_dir
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = data_dir()
@@ -204,13 +205,255 @@ def list_my_playlists():
             cover = f.get("diss_cover") or ""
             if cover.startswith("http") is False:
                 cover = ""
+            dirid = f.get("dirid")
             out.append({"id": tid,
+                        "dirid": dirid,
                         "name": f.get("diss_name"),
                         "cover": cover,
-                        "count": f.get("song_cnt")})
+                        "count": f.get("song_cnt"),
+                        "editable": dirid is not None,
+                        "subscribed": False,
+                        "isLike": str(dirid) == "201"})
         return {"playlists": out}
     except Exception as e:
         return {"error": "获取歌单失败: %s" % e}
+
+
+def _qq_post_form(url, form_data, ck, referer="https://y.qq.com/n/ryqq/profile/create"):
+    h = dict(QQ_HEADERS)
+    h["User-Agent"] = UA
+    h["Cookie"] = ck
+    h["Referer"] = referer
+    h["Origin"] = "https://y.qq.com"
+    h["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
+    body = urllib.parse.urlencode(form_data).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=h, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            text = resp.read(256 * 1024).decode("utf-8", "replace")
+    except Exception as e:
+        return {"error": "网络请求失败: %s" % e}
+    try:
+        j = json.loads(text)
+        if isinstance(j, dict):
+            return j
+    except Exception:
+        pass
+    # QQ 音乐 splcloud 接口在 formsender=4 下可能返回 <script>...callback({...})</script> 或 JSONP
+    s, e = text.find("{"), text.rfind("}")
+    if s >= 0 and e > s:
+        try:
+            j = json.loads(text[s:e + 1])
+            if isinstance(j, dict):
+                return j
+        except Exception:
+            pass
+    return {"error": "QQ 音乐返回格式异常: " + text.strip()[:120]}
+
+
+def _qq_resolve_songid(song_mid, ck):
+    mid = str(song_mid or "").strip()
+    if not mid:
+        return ""
+    if mid.isdigit():
+        return mid
+    uin = _uin()
+    gk = _gtk_login()
+    data = {
+        "songinfo": {
+            "module": "music.pf_song_detail_svr",
+            "method": "get_song_detail_yqq",
+            "param": {"song_mid": mid},
+        },
+        "comm": {"uin": uin, "format": "json", "ct": 24, "cv": 0},
+    }
+    url = ("https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&g_tk=%d&loginUin=%s"
+           "&hostUin=0&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json"
+           "&needNewCode=0&data=%s" % (gk, uin, urllib.parse.quote(json.dumps(data))))
+    try:
+        j = http_get(url, headers=_headers(ck), timeout=8)
+        ti = ((j.get("songinfo") or {}).get("data") or {}).get("track_info") or {}
+        sid = ti.get("id")
+        return str(sid) if sid else ""
+    except Exception:
+        return ""
+
+
+def create_playlist(name):
+    ck = _cookie_str()
+    if not ck:
+        return {"error": "请先登录 QQ 音乐"}
+    name = str(name or "").strip()[:40]
+    if not name:
+        return {"error": "歌单名称不能为空"}
+    uin = _uin()
+    gk = _gtk_login()
+    url = "https://c.y.qq.com/splcloud/fcgi-bin/create_playlist.fcg?g_tk=%d" % gk
+    j = _qq_post_form(url, {
+        "loginUin": uin,
+        "hostUin": "0",
+        "format": "json",
+        "inCharset": "utf8",
+        "outCharset": "utf-8",
+        "notice": "0",
+        "platform": "yqq",
+        "needNewCode": "0",
+        "g_tk": str(gk),
+        "g_tk_new_20200303": str(gk),
+        "utf8": "1",
+        "formsender": "4",
+        "source": "103",
+        "dirName": name,
+    }, ck)
+    if not isinstance(j, dict):
+        return {"error": "创建歌单失败"}
+    if j.get("code") not in (0, None) or j.get("error"):
+        return {"error": str(j.get("msg") or j.get("error") or ("创建歌单失败(code=%s)" % j.get("code")))}
+    return {"ok": True, "id": j.get("tid") or "", "dirid": j.get("dirid"), "name": name}
+
+
+def rename_playlist(dirid, name):
+    ck = _cookie_str()
+    if not ck:
+        return {"error": "请先登录 QQ 音乐"}
+    did = str(dirid or "").strip()
+    name = str(name or "").strip()[:40]
+    if not did or not name:
+        return {"error": "歌单参数不完整"}
+    uin = _uin()
+    gk = _gtk_login()
+    url = "https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_moddir.fcg?g_tk=%d" % gk
+    j = _qq_post_form(url, {
+        "loginUin": uin,
+        "hostUin": "0",
+        "format": "json",
+        "inCharset": "utf8",
+        "outCharset": "utf-8",
+        "notice": "0",
+        "platform": "yqq",
+        "needNewCode": "0",
+        "g_tk": str(gk),
+        "g_tk_new_20200303": str(gk),
+        "utf8": "1",
+        "formsender": "4",
+        "source": "103",
+        "dirid": did,
+        "dirName": name,
+    }, ck)
+    if not isinstance(j, dict) or j.get("code") not in (0, None) or j.get("error"):
+        return {"error": str((j or {}).get("msg") or (j or {}).get("error") or ("重命名失败(code=%s)" % (j or {}).get("code")))}
+    return {"ok": True, "dirid": did, "name": name}
+
+
+def delete_playlist(dirid):
+    ck = _cookie_str()
+    if not ck:
+        return {"error": "请先登录 QQ 音乐"}
+    did = str(dirid or "").strip()
+    if not did:
+        return {"error": "歌单 ID 无效"}
+    if did == "201":
+        return {"error": "无法删除「我喜欢」默认歌单"}
+    uin = _uin()
+    gk = _gtk_login()
+    url = "https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_deldir.fcg?g_tk=%d" % gk
+    j = _qq_post_form(url, {
+        "loginUin": uin,
+        "hostUin": "0",
+        "format": "json",
+        "inCharset": "utf8",
+        "outCharset": "utf-8",
+        "notice": "0",
+        "platform": "yqq",
+        "needNewCode": "0",
+        "g_tk": str(gk),
+        "g_tk_new_20200303": str(gk),
+        "utf8": "1",
+        "formsender": "4",
+        "source": "103",
+        "dirid": did,
+    }, ck)
+    if not isinstance(j, dict) or j.get("code") not in (0, None) or j.get("error"):
+        return {"error": str((j or {}).get("msg") or (j or {}).get("error") or ("删除歌单失败(code=%s)" % (j or {}).get("code")))}
+    return {"ok": True}
+
+
+def add_to_playlist(dirid, song_mid):
+    ck = _cookie_str()
+    if not ck:
+        return {"error": "请先登录 QQ 音乐"}
+    did = str(dirid or "").strip()
+    mid = str(song_mid or "").strip()
+    if not did or not mid:
+        return {"error": "参数不完整"}
+    uin = _uin()
+    gk = _gtk_login()
+    url = "https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_add2songdir.fcg?g_tk=%d" % gk
+    j = _qq_post_form(url, {
+        "loginUin": uin,
+        "hostUin": "0",
+        "format": "json",
+        "inCharset": "utf8",
+        "outCharset": "utf-8",
+        "notice": "0",
+        "platform": "yqq",
+        "needNewCode": "0",
+        "g_tk": str(gk),
+        "g_tk_new_20200303": str(gk),
+        "typelist": "13",
+        "midlist": mid,
+        "dirid": did,
+        "addtype": "",
+        "formsender": "4",
+        "source": "153",
+        "r2": "0",
+        "r3": "1",
+        "utf8": "1",
+    }, ck)
+    if not isinstance(j, dict) or j.get("error"):
+        return {"error": str((j or {}).get("error") or "添加歌曲失败")}
+    code = j.get("code")
+    if code == 21:
+        return {"ok": True, "existed": True}
+    if code not in (0, None):
+        return {"error": str(j.get("msg") or ("添加歌曲失败(code=%s)" % code))}
+    return {"ok": True, "existed": False}
+
+
+def remove_from_playlist(dirid, song_id="", song_mid=""):
+    ck = _cookie_str()
+    if not ck:
+        return {"error": "请先登录 QQ 音乐"}
+    did = str(dirid or "").strip()
+    sid = str(song_id or "").strip()
+    if not sid or not sid.isdigit():
+        sid = _qq_resolve_songid(song_mid or sid, ck)
+    if not did or not sid:
+        return {"error": "无法定位该歌曲的 QQ 音乐 ID"}
+    uin = _uin()
+    gk = _gtk_login()
+    url = "https://c.y.qq.com/qzone/fcg-bin/fcg_music_delbatchsong.fcg?g_tk=%d" % gk
+    j = _qq_post_form(url, {
+        "loginUin": uin,
+        "hostUin": "0",
+        "format": "json",
+        "inCharset": "utf8",
+        "outCharset": "utf-8",
+        "notice": "0",
+        "platform": "yqq",
+        "needNewCode": "0",
+        "g_tk": str(gk),
+        "g_tk_new_20200303": str(gk),
+        "dirid": did,
+        "ids": sid,
+        "types": "3",
+        "source": "103",
+        "formsender": "4",
+        "utf8": "1",
+    }, ck)
+    if not isinstance(j, dict) or j.get("code") not in (0, None) or j.get("error"):
+        return {"error": str((j or {}).get("msg") or (j or {}).get("error") or ("移除歌曲失败(code=%s)" % (j or {}).get("code")))}
+    return {"ok": True}
 
 
 def _guid():
@@ -260,7 +503,8 @@ def search(keyword, limit=30, page=1):
         out.append(song("qq", t.get("songmid") or t.get("id"), t.get("songname"),
                         singers, t.get("albumname", ""), t.get("interval", 0),
                         _cover(t.get("albummid")),
-                        extra={"vip": vip, "media_mid": t.get("media_mid") or ""}))
+                        extra={"vip": vip, "media_mid": t.get("media_mid") or "",
+                               "songid": t.get("songid") or t.get("id") or ""}))
     total = song_data.get("totalnum") or song_data.get("totalcount") or song_data.get("sum") or None
     total = int(total) if total else None
     has_more = (page * limit < total) if total else (len(out) >= limit)
@@ -622,9 +866,9 @@ def get_playlist(ref, quick=False):
     except Exception as e:
         return {"error": "获取歌单失败: %s" % e}
     cds = j.get("cdlist") or []
-    vec = (cds[0].get("songlist") or []) if cds else []
-    if not vec:
+    if not cds:
         return {"error": "歌单为空或无权限"}
+    vec = cds[0].get("songlist") or []
     out = []
     for t in vec:
         singers = "/".join((s.get("name") or "") for s in t.get("singer") or [])
@@ -633,35 +877,67 @@ def get_playlist(ref, quick=False):
         out.append(song("qq", t.get("songmid") or t.get("id"), t.get("songname"),
                         singers, t.get("albumname", ""), t.get("interval", 0),
                         _cover(t.get("albummid")),
-                        extra={"vip": vip, "media_mid": t.get("media_mid") or ""}))
+                        extra={"vip": vip, "media_mid": t.get("media_mid") or "",
+                               "songid": t.get("songid") or t.get("id") or ""}))
     return {"songs": out}
 
 
-def get_stream(s):
-    """CgiGetVkey: 传 songmid, 返回 midurlinfo[0].purl(相对路径, 拼 sip[0] 得完整地址).
-    登录 Cookie 有效时可解锁 VIP 曲; 未登录/无版权 purl 空."""
-    mid = s["id"]
+_QQ_QUALITY_PLAN = {
+    "standard": (("C400", "m4a", "standard"), ("M500", "mp3", "higher")),
+    "higher": (("M500", "mp3", "higher"), ("C400", "m4a", "standard")),
+    "exhigh": (("M800", "mp3", "exhigh"), ("M500", "mp3", "higher"), ("C400", "m4a", "standard")),
+    "lossless": (("F000", "flac", "lossless"), ("M800", "mp3", "exhigh"), ("M500", "mp3", "higher"), ("C400", "m4a", "standard")),
+    "hires": (("RS01", "flac", "hires"), ("F000", "flac", "lossless"), ("M800", "mp3", "exhigh"), ("M500", "mp3", "higher"), ("C400", "m4a", "standard")),
+}
+
+
+def get_stream(s, quality="exhigh"):
+    """CgiGetVkey: 按目标音质一次请求多档位 filename, 取首个可用 purl 实现自动向下兼容."""
+    mid = str(s["id"])
+    extra = s.get("extra") or {}
+    mmid = str(extra.get("media_mid") or mid)
+    q = str(quality or "exhigh").strip().lower()
+    plan = _QQ_QUALITY_PLAN.get(q) or _QQ_QUALITY_PLAN["exhigh"]
     guid = _guid()
     ck = _cookie_str()
     uin = _uin()
     gk = _gtk_login() if ck else _gtk()
-    data = {"req_0": {"module": "vkey.GetVkeyServer", "method": "CgiGetVkey",
-                      "param": {"guid": guid, "songmid": [mid], "songtype": [0],
-                                "uin": uin, "loginflag": 1, "platform": "20"}},
-            "comm": {"uin": uin, "format": "json", "ct": 24, "cv": 0}}
-    url = ("https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&g_tk=%d&loginUin=%s"
-           "&hostUin=0&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json"
-           "&needNewCode=0&data=%s" % (gk, uin, urllib.parse.quote(json.dumps(data))))
+    h_out = {"Referer": "https://y.qq.com/", "User-Agent": UA}
+
+    def _query_vkey(filenames=None):
+        if filenames:
+            param = {"guid": guid, "songmid": [mid] * len(filenames), "songtype": [0] * len(filenames),
+                     "filename": filenames, "uin": uin, "loginflag": 1, "platform": "20"}
+        else:
+            param = {"guid": guid, "songmid": [mid], "songtype": [0],
+                     "uin": uin, "loginflag": 1, "platform": "20"}
+        data = {"req_0": {"module": "vkey.GetVkeyServer", "method": "CgiGetVkey", "param": param},
+                "comm": {"uin": uin, "format": "json", "ct": 24, "cv": 0}}
+        url = ("https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&g_tk=%d&loginUin=%s"
+               "&hostUin=0&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json"
+               "&needNewCode=0&data=%s" % (gk, uin, urllib.parse.quote(json.dumps(data))))
+        return http_get(url, headers=_headers(ck))
+
     try:
-        j = http_get(url, headers=_headers(ck))
+        fns = ["%s%s.%s" % (pre, mmid, ext) for pre, ext, _ in plan]
+        j = _query_vkey(fns)
         d = (j.get("req_0") or {}).get("data") or {}
         items = d.get("midurlinfo") or []
-        purl = items[0].get("purl") if items else ""
-        if purl:
-            sip = d.get("sip") or []
-            base = sip[0] if sip and sip[0] else "http://dl.stream.qqmusic.qq.com/"
-            h = {"Referer": "https://y.qq.com/", "User-Agent": UA}
-            return {"url": base + purl, "headers": h}
+        sip = d.get("sip") or []
+        base = sip[0] if sip and sip[0] else "http://dl.stream.qqmusic.qq.com/"
+        for idx, it in enumerate(items):
+            purl = (it or {}).get("purl") or ""
+            if purl:
+                got_q = plan[idx][2] if idx < len(plan) else q
+                return {"url": base + purl, "headers": h_out, "quality": got_q}
+        j2 = _query_vkey(None)
+        d2 = (j2.get("req_0") or {}).get("data") or {}
+        items2 = d2.get("midurlinfo") or []
+        purl2 = items2[0].get("purl") if items2 else ""
+        if purl2:
+            sip2 = d2.get("sip") or []
+            base2 = sip2[0] if sip2 and sip2[0] else "http://dl.stream.qqmusic.qq.com/"
+            return {"url": base2 + purl2, "headers": h_out, "quality": "standard"}
         return {"error": "该曲目需要VIP或付费" + ("(Cookie 可能失效)" if ck else "")}
     except Exception as e:
         return {"error": "获取播放地址失败: %s" % e}

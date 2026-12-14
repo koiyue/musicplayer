@@ -64,12 +64,13 @@ def get_playlist(ref):
     return {"songs": [], "error": "咪咕暂不支持歌单浏览"}
 
 
-def get_stream(s):
+def get_stream(s, quality="exhigh"):
     extra = s.get("extra") or {}
     cid = extra.get("contentId") or s.get("id")
     crid = extra.get("copyrightId")
     if not cid or not crid:
         return {"error": "咪咕缺少播放参数"}
+    q = str(quality or "exhigh").strip().lower()
     # 注意: 正确路径无 /v2.0 前缀; 响应为二进制密文
     url = ("https://c.musicapp.migu.cn/strategy/listen-url/h5/v2.4"
            "?contentId=%s&copyrightId=%s&resourceType=2&netType=01"
@@ -83,9 +84,12 @@ def get_stream(s):
     real = _decrypt_token(raw)
     if not real:
         return {"error": "咪咕该曲目无免费音源"}
-    # 尝试升级到 320k(路径替换 + HEAD 探测), 失败保持 128k
+    if q in ("standard", "higher"):
+        return {"url": real, "headers": {"Referer": "https://y.migu.cn/"}, "quality": "standard"}
+    # 极高/无损尝试升级到 320k(路径替换 + HEAD 探测), 失败保持 128k
     hq = _upgrade_quality(real)
-    return {"url": hq or real, "headers": {"Referer": "https://y.migu.cn/"}}
+    return {"url": hq or real, "headers": {"Referer": "https://y.migu.cn/"},
+            "quality": "exhigh" if hq else "standard"}
 
 
 def get_lyrics(s):

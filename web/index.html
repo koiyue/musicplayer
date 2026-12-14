@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>Galaxveil</title>
-<link rel="stylesheet" href="/web/style.css?v=1.0.2.41">
+<link rel="stylesheet" href="/web/style.css?v=1.0.2.43">
 <link rel="stylesheet" href="/web/ui-controls.css?v=1.0.2.41">
 <link rel="stylesheet" href="/web/bili-live.css?v=1.0.2.25">
 </head>
@@ -136,6 +136,7 @@
       <button class="pb-btn" id="btn-next" title="下一首"><svg viewBox="0 0 48 48" fill="currentColor"><rect x="35" y="12" width="4" height="24" rx="1.5"/><path d="M10 13.5v21c0 1.6 1.8 2.5 3.1 1.6L31 25.6c1.2-.8 1.2-2.4 0-3.2L13.1 11.9c-1.3-.9-3.1 0-3.1 1.6z"/></svg></button>
     </div>
     <div class="pb-right">
+      <button class="pb-btn pb-quality-btn" id="btn-audio-quality" title="切换音乐音质" aria-label="切换音乐音质">极高</button>
       <button class="pb-btn" id="btn-mode" title="播放模式"></button>
       <button class="pb-btn desktop-lyrics-btn" id="btn-desktop-lyrics" title="桌面歌词" aria-label="桌面歌词">
         <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="8" width="34" height="25" rx="4"/><path d="M14 40h20M24 33v7M14 17h20M14 24h12"/></svg>
@@ -325,6 +326,21 @@
           <option value="capsule-light">白色胶囊玻璃</option>
         </select>
       </div>
+    </div>
+
+    <div class="set-group">
+      <h4>音乐音质</h4>
+      <div class="set-row">
+        <label for="set-audio-quality">播放音质</label>
+        <select id="set-audio-quality" data-ui-select>
+          <option value="standard">标准音质（128k）</option>
+          <option value="higher">较高音质（192k）</option>
+          <option value="exhigh" selected>极高音质（320k）</option>
+          <option value="lossless">无损音质（FLAC）</option>
+          <option value="hires">Hi-Res 高解析度</option>
+        </select>
+      </div>
+      <p class="set-hint">适用于网易云音乐、QQ 音乐、咪咕音乐；若曲目或账号不支持所选音质将自动向下兼容。</p>
     </div>
 
     <div class="set-group">
@@ -876,7 +892,7 @@
 <script src="/web/mpegts.min.js"></script>
 <script src="/web/playback-retry.js?v=1.0.2.26-r2"></script>
 <script src="/web/bili-live.js?v=1.0.2.26-r2"></script>
-<script src="/web/app.js?v=1.0.2.41"></script>
+<script src="/web/app.js?v=1.0.2.43"></script>
 <script src="/web/watch-room.js?v=1.0.2.42"></script>
 </body>
 </html>

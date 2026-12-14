@@ -121,6 +121,7 @@ const DEFAULT_PROXY = {mode: "system", http: "", https: ""};
 const DEFAULT_GITHUB_ACCEL = {mode: "auto", mirror: ""};
 const DEFAULT_SKIN = {enabled: false, type: "", url: "", data: "", fit: "cover", name: "", size: 0};
 let savedAppearance = "classic";
+let savedAudioQuality = "exhigh";
 let savedBiliAnonymous = false;
 let savedBiliFeedCols = 2;
 let savedProxy = Object.assign({}, DEFAULT_PROXY);
@@ -369,6 +370,67 @@ function syncMobileGithubAccelFields() {
   if (inp) inp.disabled = !isCustom;
 }
 
+const AUDIO_QUALITY_OPTIONS = [
+  { key: "standard", short: "标准", label: "标准音质（128k）" },
+  { key: "higher", short: "较高", label: "较高音质（192k）" },
+  { key: "exhigh", short: "极高", label: "极高音质（320k）" },
+  { key: "lossless", short: "无损", label: "无损音质（FLAC）" },
+  { key: "hires", short: "Hi-Res", label: "Hi-Res 高解析度" },
+];
+function normalizeAudioQuality(v) {
+  const s = String(v || "").trim().toLowerCase();
+  return ["standard", "higher", "exhigh", "lossless", "hires"].includes(s) ? s : "exhigh";
+}
+function audioQualityMeta(v) {
+  const k = normalizeAudioQuality(v);
+  return AUDIO_QUALITY_OPTIONS.find((x) => x.key === k) || AUDIO_QUALITY_OPTIONS[2];
+}
+function syncMobileQualityButton() {
+  const btn = $("karaoke-quality");
+  if (!btn) return;
+  const meta = audioQualityMeta(savedAudioQuality);
+  btn.textContent = "音质 · " + meta.short;
+}
+async function applyMobileAudioQuality(newQuality) {
+  const q = normalizeAudioQuality(newQuality);
+  const changed = savedAudioQuality !== q;
+  savedAudioQuality = q;
+  if ($("set-audio-quality")) $("set-audio-quality").value = q;
+  syncMobileQualityButton();
+  refreshSelects();
+  if (!changed) return;
+  const meta = audioQualityMeta(q);
+  toast("音质已切换为：" + meta.label);
+  try {
+    await api("/api/appearance", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({appearance: savedAppearance, audioQuality: q}),
+    });
+  } catch (e) {}
+  const cur = state.queue && state.index >= 0 ? state.queue[state.index] : null;
+  if (!cur || !["netease", "qq", "migu"].includes(cur.source)) return;
+  if (window.WatchRoom?.isMember?.()) return;
+  const wasPlaying = !audio.paused;
+  const keepTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+  audio.src = proxyUrl(cur);
+  audio.load();
+  const restore = () => {
+    if (keepTime > 1 && Number.isFinite(audio.duration) && keepTime < audio.duration - 1) {
+      try { audio.currentTime = keepTime; } catch (e) {}
+    }
+    if (wasPlaying) audio.play().catch(() => {});
+  };
+  audio.addEventListener("loadedmetadata", restore, { once: true });
+}
+function openMobileQualityMenu() {
+  const curQ = normalizeAudioQuality(savedAudioQuality);
+  const labels = AUDIO_QUALITY_OPTIONS.map((o) => (o.key === curQ ? "✓ " : "") + o.label);
+  const actions = AUDIO_QUALITY_OPTIONS.map((o) => () => applyMobileAudioQuality(o.key));
+  openMenu("选择音乐音质（不支持将自动降级）", labels, actions);
+}
+$("karaoke-quality")?.addEventListener("click", openMobileQualityMenu);
+syncMobileQualityButton();
 function normalizeBiliFeedCols(v) {
   const n = Number(v);
   return (Number.isInteger(n) && n >= 1 && n <= 5) ? n : 2;
@@ -400,6 +462,7 @@ async function readMobileAppearance() {
     const select = $("set-appearance");
     const colsSel = $("set-bili-cols");
     const saved = normalizeAppearance(out.appearance);
+    const aq = normalizeAudioQuality(out.audioQuality);
     const anon = !!out.biliAnonymous;
     const cols = normalizeBiliFeedCols(out.biliFeedCols);
     const proxy = normalizeProxy(out.proxy);
@@ -407,6 +470,7 @@ async function readMobileAppearance() {
     const skin = normalizeSkin(out.skin);
     const hasPreview = !$("settingspage").classList.contains("hidden") && (
       select.value !== savedAppearance ||
+      ($("set-audio-quality") && $("set-audio-quality").value !== savedAudioQuality) ||
       (colsSel && Number(colsSel.value) !== savedBiliFeedCols) ||
       ($("set-proxy-mode") && $("set-proxy-mode").value !== savedProxy.mode) ||
       ($("set-proxy-http") && $("set-proxy-http").value.trim() !== savedProxy.http) ||
@@ -419,6 +483,7 @@ async function readMobileAppearance() {
       skinDraft.fit !== savedSkin.fit
     );
     savedAppearance = saved;
+    savedAudioQuality = aq;
     savedBiliAnonymous = anon;
     savedBiliFeedCols = cols;
     savedProxy = proxy;
@@ -427,6 +492,8 @@ async function readMobileAppearance() {
     if (!hasPreview) {
       skinDraft = normalizeSkin(skin);
       select.value = saved;
+      if ($("set-audio-quality")) $("set-audio-quality").value = aq;
+      syncMobileQualityButton();
       if (colsSel) colsSel.value = String(cols);
       if ($("set-bili-anon")) $("set-bili-anon").checked = anon;
       if ($("set-proxy-mode")) $("set-proxy-mode").value = proxy.mode;
@@ -449,6 +516,7 @@ async function readMobileAppearance() {
 $("settings-open").onclick = () => {
   $("settingspage").classList.remove("hidden");
   $("set-appearance").value = savedAppearance;
+  if ($("set-audio-quality")) $("set-audio-quality").value = savedAudioQuality;
   if ($("set-bili-cols")) $("set-bili-cols").value = String(savedBiliFeedCols);
   if ($("set-bili-anon")) $("set-bili-anon").checked = savedBiliAnonymous;
   if ($("set-proxy-mode")) $("set-proxy-mode").value = savedProxy.mode;
@@ -501,6 +569,7 @@ $("settings-save").onclick = async () => {
   const button = $("settings-save");
   const status = $("settings-status");
   const appearance = normalizeAppearance($("set-appearance").value);
+  const audioQuality = normalizeAudioQuality($("set-audio-quality") ? $("set-audio-quality").value : savedAudioQuality);
   const biliAnonymous = !!($("set-bili-anon") && $("set-bili-anon").checked);
   const biliFeedCols = normalizeBiliFeedCols($("set-bili-cols") ? $("set-bili-cols").value : savedBiliFeedCols);
   const proxyMode = $("set-proxy-mode") ? $("set-proxy-mode").value : savedProxy.mode;
@@ -531,9 +600,11 @@ $("settings-save").onclick = async () => {
   status.textContent = "正在保存…";
   try {
     const out = await api("/api/appearance", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({appearance, biliAnonymous, biliFeedCols, proxy, githubAccel, skin})});
+      body: JSON.stringify({appearance, audioQuality, biliAnonymous, biliFeedCols, proxy, githubAccel, skin})});
     if (!out.ok) throw new Error(out.error || "设置未保存");
     savedAppearance = appearance;
+    savedAudioQuality = normalizeAudioQuality(out.audioQuality || audioQuality);
+    syncMobileQualityButton();
     savedBiliAnonymous = !!out.biliAnonymous;
     savedBiliFeedCols = normalizeBiliFeedCols(out.biliFeedCols);
     savedProxy = normalizeProxy(out.proxy || proxy);
@@ -556,9 +627,12 @@ function proxyUrl(s) {
   const shared = window.WatchRoom?.mediaUrl(s, "audio");
   if (shared) return shared;
   if (s.source === "local") return withTok("/file?name=" + encodeURIComponent(s.file || s.id || ""));
+  const qParam = ["netease", "qq", "migu"].includes(s.source)
+    ? ("&quality=" + encodeURIComponent(normalizeAudioQuality(savedAudioQuality)))
+    : "";
   return withTok("/proxy?source=" + encodeURIComponent(s.source) +
     "&id=" + encodeURIComponent(s.id) +
-    "&extra=" + encodeURIComponent(JSON.stringify(s.extra || {})));
+    "&extra=" + encodeURIComponent(JSON.stringify(s.extra || {})) + qParam);
 }
 // 可代理的图片源(与 server.IMG_HOSTS 白名单一致)
 const IMG_PROXY_HOST = /(^|\.)(music\.126\.net|gtimg\.cn|y\.qq\.com|qpic\.cn|migu\.cn|miguvideo\.com|hdslb\.com|biliimg\.com|bilibili\.com|bytecdn\.cn|byteimg\.com|douyincdn\.com|douyinpic\.com|douyinstatic\.com|ixigua\.com|pstatp\.com|snssdk\.com|iesdouyin\.com|douyucdn\.cn|douyu\.com)$/i;
@@ -2193,6 +2267,11 @@ function openSongMenu(s, play) {
     labels.push("查看 UP 主主页");
     actions.push(() => openUpSpacePage({ bvid: s.id, mid: s.extra?.mid, name: s.artist }));
   }
+  if (state.view && state.view.type === "cloudpl" && state.view.editable) {
+    const cv = state.view;
+    labels.push("从该云歌单移除");
+    actions.push(() => removeFromCloudList(cv, s));
+  }
   openMenu(s.title || "歌曲", labels, actions);
 }
 
@@ -2218,6 +2297,88 @@ async function localPl(action, payload) {
     body: JSON.stringify(payload || {}),
   });
   try { return await r.json(); } catch (e) { return { error: String(e) }; }
+}
+async function cloudPl(action, payload) {
+  const r = await fetch("/api/cloudplaylist/" + action, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-MH-Token": TOKEN },
+    body: JSON.stringify(payload || {}),
+  });
+  try { return await r.json(); } catch (e) { return { error: String(e) }; }
+}
+function newCloudList(src) {
+  askText("新建" + (SRC_NAME[src] || "") + "歌单", "", async (name) => {
+    const r = await cloudPl("create", { source: src, name: name });
+    if (r.error) { toast(r.error); return; }
+    toast("已创建云歌单");
+    loadMylistsOf(src, { type: "mylists", src: src });
+  });
+}
+function openCloudListMenu(src, p) {
+  const labels = ["打开歌单"];
+  const actions = [() => openCloudPlaylist(src, p)];
+  if (p.editable && !p.isLike) {
+    labels.push("重命名歌单", "删除云歌单");
+    actions.push(
+      () => askText("重命名云歌单", p.name || "", async (name) => {
+        const r = await cloudPl("rename", { source: src, id: p.id, dirid: p.dirid, name: name });
+        if (r.error) { toast(r.error); return; }
+        toast("已重命名");
+        loadMylistsOf(src, { type: "mylists", src: src });
+      }),
+      async () => {
+        if (!await showConfirm("删除" + (SRC_NAME[src] || "") + "歌单「" + (p.name || "") + "」？此操作将同步删除云端歌单。")) return;
+        const r = await cloudPl("delete", { source: src, id: p.id, dirid: p.dirid, subscribed: false });
+        if (r.error) { toast(r.error); return; }
+        toast("已删除歌单");
+        loadMylistsOf(src, { type: "mylists", src: src });
+      }
+    );
+  } else if (src === "netease" && p.subscribed) {
+    labels.push("取消收藏歌单");
+    actions.push(async () => {
+      if (!await showConfirm("取消收藏网易云歌单「" + (p.name || "") + "」？")) return;
+      const r = await cloudPl("delete", { source: src, id: p.id, subscribed: true });
+      if (r.error) { toast(r.error); return; }
+      toast("已取消收藏");
+      loadMylistsOf(src, { type: "mylists", src: src });
+    });
+  }
+  openMenu(p.name || "云歌单", labels, actions);
+}
+async function openCloudPlaylist(src, p) {
+  if (!p) return;
+  const view = state.view = {
+    type: "cloudpl", src: src, id: p.id, dirid: p.dirid,
+    name: p.name || "歌单", editable: !!p.editable, playlist: p,
+  };
+  notifyBack();
+  $("view").innerHTML = '<div class="loading">加载中…</div>';
+  const j = await api("/api/playlist?source=" + encodeURIComponent(src) + "&ref=" + encodeURIComponent(p.id));
+  if (state.view !== view) return;
+  if (j.error) {
+    $("view").innerHTML = '<div class="loading">' + esc(j.error) + "</div>";
+    return;
+  }
+  const songs = j.songs || [];
+  if (!songs.length) {
+    $("view").innerHTML = '<div class="loading">该云歌单暂无歌曲，可在歌曲上长按“收藏到歌单”添加</div>';
+    return;
+  }
+  renderList(songs, p.name || "云歌单");
+}
+async function addToCloudList(src, p, s) {
+  const r = await cloudPl("add", { source: src, id: p.id, dirid: p.dirid, song: s });
+  if (r.error) { toast(r.error); return; }
+  toast(r.existed ? "该云歌单已包含此曲" : "已添加到云歌单「" + (p.name || "") + "」");
+}
+async function removeFromCloudList(cv, s) {
+  if (!cv || !s) return;
+  if (!await showConfirm("从云歌单「" + (cv.name || "") + "」移除《" + (s.title || "") + "》？")) return;
+  const r = await cloudPl("remove", { source: cv.src, id: cv.id, dirid: cv.dirid, song: s });
+  if (r.error) { toast(r.error); return; }
+  toast("已从云歌单移除");
+  openCloudPlaylist(cv.src, cv.playlist);
 }
 function newLocalList() {
   askText("新建歌单", "", async (name) => {
@@ -2295,14 +2456,38 @@ function openLocalMenu(p) {
   ]);
 }
 async function openFavMenu(s) {
+  const canCloud = !!(s && (s.source === "netease" || s.source === "qq") && loggedIn(s.source));
   let lists = [];
+  let cloudLists = [];
   try {
-    const j = await api("/api/locallists");
+    const [j, cj] = await Promise.all([
+      api("/api/locallists"),
+      canCloud ? api("/api/mylists?source=" + encodeURIComponent(s.source)).catch(() => null) : Promise.resolve(null),
+    ]);
     lists = j.lists || [];
+    if (cj && !cj.error && Array.isArray(cj.playlists)) {
+      cloudLists = cj.playlists.filter((p) => p && p.editable);
+    }
   } catch (e) {}
-  const labels = lists.map((p) => "收藏到：" + (p.name || "歌单"));
-  const actions = lists.map((p) => () => addToLocalList(p.id, s));
-  labels.push("＋ 新建歌单并收藏");
+  const labels = [];
+  const actions = [];
+  if (canCloud) {
+    cloudLists.forEach((p) => {
+      labels.push("☁ 云歌单：" + (p.name || "歌单"));
+      actions.push(() => addToCloudList(s.source, p, s));
+    });
+    labels.push("☁ ＋ 新建" + (SRC_NAME[s.source] || "") + "歌单并收藏");
+    actions.push(() => askText("新建" + (SRC_NAME[s.source] || "") + "歌单", "", async (name) => {
+      const r = await cloudPl("create", { source: s.source, name: name });
+      if (r.error) { toast(r.error); return; }
+      addToCloudList(s.source, { id: r.id, dirid: r.dirid, name: name }, s);
+    }));
+  }
+  lists.forEach((p) => {
+    labels.push("♪ 本地歌单：" + (p.name || "歌单"));
+    actions.push(() => addToLocalList(p.id, s));
+  });
+  labels.push("＋ 新建本地歌单并收藏");
   actions.push(() => askText("新建歌单", "", async (name) => {
     const r = await localPl("create", { name: name });
     if (r.error) { toast(r.error); return; }
@@ -2346,6 +2531,7 @@ function bindLongPress(root, resolve) {
       if (r.song) openSongMenu(r.song, r.play);
       else if (r.card) openMenu(r.card.title || "操作", ["打开"], [() => openCard(r.card)]);
       else if (r.local) openLocalMenu(r.local);
+      else if (r.cloud) openCloudListMenu(r.cloud.src, r.cloud.pl);
     }, 550);
   }, { passive: true });
   root.addEventListener("touchmove", (e) => {
@@ -2560,6 +2746,14 @@ $("view").addEventListener("click", (e) => {
   if (consumeSuppress()) return;
   if (e.target.closest("[data-refresh]")) { loadHome(true); return; }
   if (e.target.closest("[data-daily]")) { openDaily(); return; }
+  const newCloudBtn = e.target.closest("[data-new-cloud-pl]");
+  if (newCloudBtn) { newCloudList(newCloudBtn.dataset.newCloudPl); return; }
+  const cpl = e.target.closest(".row[data-cloud-pl]");
+  if (cpl) {
+    const p = (state.cloudLists || [])[Number(cpl.dataset.cloudPl)];
+    if (p) openCloudPlaylist(cpl.dataset.cloudSrc, p);
+    return;
+  }
   const lr = e.target.closest(".row[data-li]");
   if (lr) { openLocalList(Number(lr.dataset.li)); return; }
   const card = e.target.closest(".card");
@@ -2783,6 +2977,10 @@ bindLongPress($("view"), (el) => {
   if (el.dataset.li != null) {
     const p = (state.mineLists || [])[Number(el.dataset.li)];
     return p ? { local: p } : null;
+  }
+  if (el.dataset.cloudPl != null) {
+    const p = (state.cloudLists || [])[Number(el.dataset.cloudPl)];
+    return p ? { cloud: { src: el.dataset.cloudSrc, pl: p } } : null;
   }
   const i = Number(el.dataset.i);
   const s = state.viewSongs[i];
@@ -3177,6 +3375,10 @@ window.mhBack = function () {
     renderSources();
     renderTabs();
     loadHome();
+    return true;
+  }
+  if (state.view && state.view.type === "cloudpl") {
+    loadMylistsOf(state.view.src, { type: "mylists", src: state.view.src });
     return true;
   }
   if (state.view && state.view.type === "bangumi_ep") {
@@ -6436,7 +6638,30 @@ async function loadMylistsOf(src, view) {
   $("view").innerHTML = '<div class="loading">加载中…</div>';
   const j = await api("/api/mylists?source=" + encodeURIComponent(src));
   if (state.view !== view) return;
-  const lists = (j.playlists || []).map((p) => ({
+  const rawPls = j.playlists || [];
+  if (src === "netease" || src === "qq") {
+    if (j.error && !rawPls.length) {
+      $("view").innerHTML = '<div class="loading">' + esc(j.error) + "</div>";
+      return;
+    }
+    state.cloudLists = rawPls;
+    const rows = rawPls.map((p, i) => {
+      const cov = coverUrl(p.cover || "");
+      const sub = (p.count || 0) + " 首" + (p.subscribed ? " · 收藏" : "") + " · 长按管理";
+      return '<div class="row" data-cloud-pl="' + i + '" data-cloud-src="' + esc(src) + '">' +
+        '<div class="cov"' + (cov ? ' style="background-image:url(\'' + esc(cov) + '\')"' : "") + ">" +
+        (cov ? "" : "♪") + "</div>" +
+        '<div class="info"><div class="t">' + esc(p.name || p.title || "歌单") + "</div>" +
+        '<div class="s">' + esc(sub) + "</div></div></div>";
+    }).join("");
+    $("view").innerHTML = '<section class="section">' +
+      '<div class="sec-head"><h3>我的歌单 · ' + esc(SRC_NAME[src] || src) + "</h3>" +
+      '<button type="button" class="watch-mini-btn primary" data-new-cloud-pl="' + esc(src) + '">＋ 新建歌单</button></div>' +
+      (rawPls.length ? '<div class="list">' + rows + "</div>" : '<div class="loading">暂无云歌单，点右上角新建</div>') +
+      "</section>";
+    return;
+  }
+  const lists = rawPls.map((p) => ({
     title: p.name || p.title || "歌单",
     cover: p.cover || "",
     ref: p.id,

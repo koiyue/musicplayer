@@ -831,10 +831,119 @@ def list_my_playlists():
              cookie=ck)
     if j.get("code") not in (200, 201) and not j.get("playlist"):
         return {"error": "获取歌单失败: " + str(j.get("msg") or j.get("code"))}
-    out = [{"id": p.get("id"), "name": p.get("name"),
-            "cover": p.get("coverImgUrl"), "count": p.get("trackCount")}
-           for p in j.get("playlist") or []]
+    out = []
+    for p in j.get("playlist") or []:
+        creator_uid = str((p.get("creator") or {}).get("userId") or "")
+        subscribed = bool(p.get("subscribed")) or (bool(creator_uid) and creator_uid != str(uid))
+        special_type = int(p.get("specialType") or 0)
+        out.append({
+            "id": p.get("id"),
+            "name": p.get("name"),
+            "cover": p.get("coverImgUrl"),
+            "count": p.get("trackCount"),
+            "editable": not subscribed,
+            "subscribed": subscribed,
+            "isLike": special_type == 5,
+            "specialType": special_type,
+        })
     return {"playlists": out}
+
+
+def _weapi_authed(path, payload):
+    ck = _cookie_str()
+    if not ck:
+        return {"error": "请先登录网易云音乐"}
+    csrf = _session_value(ck, "__csrf")
+    body = dict(payload or {})
+    if csrf:
+        body["csrf_token"] = csrf
+    full_path = path + ("?csrf_token=" + urllib.parse.quote(csrf) if csrf and "?" not in path else "")
+    j, _ = _weapi_post(full_path, body, ck)
+    return j if isinstance(j, dict) else {"error": "响应格式异常"}
+
+
+def create_playlist(name, privacy=0):
+    name = str(name or "").strip()[:40]
+    if not name:
+        return {"error": "歌单名称不能为空"}
+    j = _weapi_authed("/weapi/playlist/create", {
+        "name": name,
+        "privacy": "10" if privacy else "0",
+        "type": "NORMAL",
+    })
+    if j.get("error"):
+        return j
+    if j.get("code") not in (200, 201):
+        return {"error": str(j.get("message") or j.get("msg") or ("创建歌单失败: %s" % j.get("code")))}
+    pl = j.get("playlist") or {}
+    return {"ok": True, "id": pl.get("id") or j.get("id"), "name": pl.get("name") or name}
+
+
+def rename_playlist(pid, name):
+    pid = str(pid or "").strip()
+    name = str(name or "").strip()[:40]
+    if not pid or not name:
+        return {"error": "歌单 ID 或名称不能为空"}
+    j = _weapi_authed("/weapi/playlist/update/name", {"id": pid, "name": name})
+    if j.get("error"):
+        return j
+    if j.get("code") not in (200, 201):
+        return {"error": str(j.get("message") or j.get("msg") or ("重命名失败: %s" % j.get("code")))}
+    return {"ok": True, "id": pid, "name": name}
+
+
+def delete_playlist(pid, subscribed=False):
+    pid = str(pid or "").strip()
+    if not pid:
+        return {"error": "歌单 ID 无效"}
+    if subscribed:
+        j = _weapi_authed("/weapi/playlist/unsubscribe", {"id": pid})
+    else:
+        j = _weapi_authed("/weapi/playlist/remove", {"ids": "[%s]" % pid})
+    if j.get("error"):
+        return j
+    if j.get("code") not in (200, 201):
+        return {"error": str(j.get("message") or j.get("msg") or ("删除歌单失败: %s" % j.get("code")))}
+    return {"ok": True}
+
+
+def add_to_playlist(pid, song_id):
+    pid = str(pid or "").strip()
+    sid = str(song_id or "").strip()
+    if not pid or not sid:
+        return {"error": "参数不完整"}
+    j = _weapi_authed("/weapi/playlist/manipulate/tracks", {
+        "op": "add",
+        "pid": pid,
+        "trackIds": json.dumps([sid]),
+        "imme": "true",
+    })
+    if j.get("error"):
+        return j
+    code = j.get("code")
+    if code == 502:
+        return {"ok": True, "existed": True}
+    if code not in (200, 201):
+        return {"error": str(j.get("message") or j.get("msg") or ("添加歌曲失败: %s" % code))}
+    return {"ok": True, "existed": False}
+
+
+def remove_from_playlist(pid, song_id):
+    pid = str(pid or "").strip()
+    sid = str(song_id or "").strip()
+    if not pid or not sid:
+        return {"error": "参数不完整"}
+    j = _weapi_authed("/weapi/playlist/manipulate/tracks", {
+        "op": "del",
+        "pid": pid,
+        "trackIds": json.dumps([sid]),
+        "imme": "true",
+    })
+    if j.get("error"):
+        return j
+    if j.get("code") not in (200, 201):
+        return {"error": str(j.get("message") or j.get("msg") or ("移除歌曲失败: %s" % j.get("code")))}
+    return {"ok": True}
 
 
 def get_playlist(ref):
@@ -857,15 +966,58 @@ def get_playlist(ref):
     return {"songs": songs}
 
 
-def get_stream(s):
-    j = _get("https://music.163.com/api/song/enhance/player/url?ids=[%s]&br=320000"
-             % s["id"], cookie=_cookie_str())
+_QUALITY_CHAIN = {
+    "standard": ("standard",),
+    "higher": ("higher", "standard"),
+    "exhigh": ("exhigh", "higher", "standard"),
+    "lossless": ("lossless", "exhigh", "standard"),
+    "hires": ("hires", "lossless", "exhigh", "standard"),
+}
+_QUALITY_BR = {
+    "standard": 128000,
+    "higher": 192000,
+    "exhigh": 320000,
+    "lossless": 999000,
+    "hires": 999000,
+}
+
+
+def get_stream(s, quality="exhigh"):
+    q = str(quality or "exhigh").strip().lower()
+    if q not in _QUALITY_CHAIN:
+        q = "exhigh"
+    ck = _cookie_str()
+    sid = s["id"]
+    # 优先使用 v1 音质等级接口(支持 standard / higher / exhigh / lossless / hires 并自动向下兼容)
+    for lvl in _QUALITY_CHAIN[q]:
+        try:
+            j = _get(
+                "https://music.163.com/api/song/enhance/player/url/v1?ids=[%s]&level=%s&encodeType=flac"
+                % (sid, lvl),
+                cookie=ck,
+            )
+            data = j.get("data") or []
+            item = data[0] if data and isinstance(data[0], dict) else {}
+            url = item.get("url")
+            if url:
+                return {
+                    "url": url,
+                    "headers": {"Referer": "https://music.163.com/", "User-Agent": UA},
+                    "quality": item.get("level") or lvl,
+                    "br": item.get("br") or 0,
+                }
+        except Exception:
+            continue
+    # 兜底经典 br 接口
+    br = _QUALITY_BR.get(q, 320000)
+    j = _get("https://music.163.com/api/song/enhance/player/url?ids=[%s]&br=%d"
+             % (sid, br), cookie=ck)
     data = j.get("data") or []
     url = data[0].get("url") if data else None
     if not url:
         return {"error": "无版权或需要VIP"}
     return {"url": url, "headers": {"Referer": "https://music.163.com/",
-                                    "User-Agent": UA}}
+                                    "User-Agent": UA}, "quality": q}
 
 
 def get_lyrics(s):
