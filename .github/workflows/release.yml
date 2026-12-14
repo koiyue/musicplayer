@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.2.29)"
+        description: "Release tag (e.g. v1.0.2.33)"
         required: true
         type: string
 
@@ -43,7 +43,8 @@ jobs:
             "Galaxveil $TAG" \
             "" \
             "- 内置加密 relays.json 节点配置（支持在「一起看」首页单独点击「更新节点」热更新）" \
-            "- 支持应用内下载更新包与 SHA-256 校验安装（可选择暂不更新）" \
+            "- 支持应用内下载更新包与 SHA-256 校验安装（中国大陆多镜像加速，可选择暂不更新）" \
+            "- 统一安卓固定签名证书，支持无损覆盖安装更新" \
             "- 全流量统一走应用内代理设置（含一起看房间服务器与直播弹幕）")
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" relays.json --clobber
@@ -70,23 +71,51 @@ jobs:
         with:
           gradle-version: "8.7"
 
-      - name: Build Android Debug APK
-        working-directory: android
+      - name: Decode persistent Android signing keystore
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
-          gradle assembleDebug --no-daemon
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "::error::缺少 GitHub Secret: ANDROID_KEYSTORE_BASE64。请先在仓库 Settings -> Secrets and variables -> Actions 中配置固定签名密钥，以防每次构建产生不同签名导致安卓更新安装失败。"
+            exit 1
+          fi
+          KS_PATH="$RUNNER_TEMP/galaxveil-signing.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KS_PATH"
+          echo "keystore_path=$KS_PATH" >> "$GITHUB_OUTPUT"
+          STORE_PASS="${ANDROID_KEYSTORE_PASSWORD:-android}"
+          KEY_ALIAS="${ANDROID_KEY_ALIAS:-androiddebugkey}"
+          keytool -list -v -keystore "$KS_PATH" -storepass "$STORE_PASS" -alias "$KEY_ALIAS" | grep -E "Alias name|Creation date|SHA256:" || true
 
-      - name: Upload APK and SHA256 to Release
+      - name: Build signed Android Release APK
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || 'android' }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'androiddebugkey' }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || 'android' }}
+        run: |
+          gradle assembleRelease --no-daemon
+
+      - name: Upload APK to Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.release-init.outputs.tag }}
         run: |
-          APK=$(ls -1 android/app/build/outputs/apk/debug/*.apk | head -n 1)
+          APK=$(ls -1 android/app/build/outputs/apk/release/*.apk | head -n 1)
           echo "Built APK: $APK"
+          keytool -printcert -jarfile "$APK" | grep -E "Owner:|SHA256:" || true
           NAME=$(basename "$APK")
           cp "$APK" "$NAME"
-          sha256sum "$NAME" relays.json 2>/dev/null || sha256sum "$NAME" > SHA256SUMS-android.txt
-          sha256sum "$NAME" > SHA256SUMS.txt
-          gh release upload "$TAG" "$NAME" SHA256SUMS.txt --clobber
+          sha256sum "$NAME" > android.sha256
+          gh release upload "$TAG" "$NAME" --clobber
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sha256-android
+          path: android.sha256
 
   build-desktop:
     needs: release-init
@@ -111,7 +140,7 @@ jobs:
           $zipName = "Galaxveil-$ver-win.zip"
           Compress-Archive -Path "dist\Galaxveil" -DestinationPath $zipName -Force
           $hash = (Get-FileHash $zipName -Algorithm SHA256).Hash.ToLower()
-          "$hash  $zipName" | Out-File -Encoding ascii "SHA256SUMS-win.txt"
+          "$hash  $zipName" | Out-File -Encoding ascii "win.sha256"
 
       - name: Upload Windows zip to Release
         shell: pwsh
@@ -122,3 +151,84 @@ jobs:
           $ver = "${{ needs.release-init.outputs.version }}"
           $zipName = "Galaxveil-$ver-win.zip"
           gh release upload $env:TAG $zipName --clobber
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sha256-win
+          path: win.sha256
+
+  publish-manifest:
+    needs: [release-init, build-android, build-desktop]
+    if: always() && needs.release-init.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download SHA-256 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: sha_artifacts
+        continue-on-error: true
+
+      - name: Generate unified SHA256SUMS.txt and update.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release-init.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import glob, hashlib, json, os, subprocess
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+
+          hashes = {}
+          if os.path.isfile("sources/relays.json"):
+              h = hashlib.sha256(open("sources/relays.json", "rb").read()).hexdigest().lower()
+              hashes["relays.json"] = h
+          for fp in glob.glob("sha_artifacts/**/*.sha256", recursive=True):
+              with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                  for line in f:
+                      parts = line.strip().split()
+                      if len(parts) >= 2 and len(parts[0]) == 64:
+                          hashes[os.path.basename(parts[-1].lstrip("*"))] = parts[0].lower()
+
+          rel_raw = subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/releases/tags/{tag}"], text=True
+          )
+          rel = json.loads(rel_raw)
+
+          assets_out = []
+          for a in rel.get("assets") or []:
+              name = str(a.get("name") or "")
+              if not name or name in ("update.json", "SHA256SUMS.txt"):
+                  continue
+              dig = str(a.get("digest") or "")
+              if not dig and name in hashes:
+                  dig = "sha256:" + hashes[name]
+              elif dig.lower().startswith("sha256:") and name not in hashes:
+                  hashes[name] = dig.split(":", 1)[1].lower()
+              assets_out.append({
+                  "name": name,
+                  "size": int(a.get("size") or 0),
+                  "browser_download_url": a.get("browser_download_url") or "",
+                  "digest": dig,
+              })
+
+          manifest = {
+              "tag_name": rel.get("tag_name") or tag,
+              "name": rel.get("name") or f"Galaxveil {tag}",
+              "body": rel.get("body") or "",
+              "published_at": rel.get("published_at") or "",
+              "html_url": rel.get("html_url") or f"https://github.com/{repo}/releases/tag/{tag}",
+              "assets": assets_out,
+          }
+          with open("update.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+          with open("SHA256SUMS.txt", "w", encoding="utf-8") as f:
+              for fname in sorted(hashes):
+                  f.write(f"{hashes[fname]}  {fname}\n")
+          print("Generated update.json with assets:", [a["name"] for a in assets_out])
+          PY
+          gh release upload "$TAG" update.json SHA256SUMS.txt --clobber

@@ -23,3 +23,8 @@ __pycache__/
 .zcode/
 .workbuddy-ai/
 _bak_*/
+
+# Android 签名密钥(禁止提交到公开仓库)
+*.jks
+*.keystore
+android/keystore.properties

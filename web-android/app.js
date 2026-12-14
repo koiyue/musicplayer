@@ -55,11 +55,13 @@ function toast(msg, ms) {
 
 const {applyAppearance, normalizeAppearance, refreshSelects, closeSelect} = window.MusicHubControls;
 const DEFAULT_PROXY = {mode: "system", http: "", https: ""};
+const DEFAULT_GITHUB_ACCEL = {mode: "auto", mirror: ""};
 const DEFAULT_SKIN = {enabled: false, type: "", url: "", data: "", fit: "cover", name: "", size: 0};
 let savedAppearance = "classic";
 let savedBiliAnonymous = false;
 let savedBiliFeedCols = 2;
 let savedProxy = Object.assign({}, DEFAULT_PROXY);
+let savedGithubAccel = Object.assign({}, DEFAULT_GITHUB_ACCEL);
 let savedSkin = Object.assign({}, DEFAULT_SKIN);
 let skinDraft = Object.assign({}, DEFAULT_SKIN);
 let skinUploadPending = false;
@@ -287,6 +289,22 @@ function syncMobileProxyFields() {
   if (inpHttp) inpHttp.disabled = !isCustom;
   if (inpHttps) inpHttps.disabled = !isCustom;
 }
+function normalizeGithubAccel(v) {
+  const o = (v && typeof v === "object") ? v : {};
+  const mode = ["auto", "cn", "direct", "custom"].includes(o.mode) ? o.mode : "auto";
+  return {
+    mode,
+    mirror: typeof o.mirror === "string" ? o.mirror.trim() : "",
+  };
+}
+function syncMobileGithubAccelFields() {
+  const modeEl = $("set-gh-accel-mode");
+  const isCustom = !!(modeEl && modeEl.value === "custom");
+  const row = $("row-gh-accel-mirror");
+  const inp = $("set-gh-accel-mirror");
+  if (row) row.classList.toggle("hidden", !isCustom);
+  if (inp) inp.disabled = !isCustom;
+}
 
 function normalizeBiliFeedCols(v) {
   const n = Number(v);
@@ -322,6 +340,7 @@ async function readMobileAppearance() {
     const anon = !!out.biliAnonymous;
     const cols = normalizeBiliFeedCols(out.biliFeedCols);
     const proxy = normalizeProxy(out.proxy);
+    const githubAccel = normalizeGithubAccel(out.githubAccel);
     const skin = normalizeSkin(out.skin);
     const hasPreview = !$("settingspage").classList.contains("hidden") && (
       select.value !== savedAppearance ||
@@ -329,6 +348,8 @@ async function readMobileAppearance() {
       ($("set-proxy-mode") && $("set-proxy-mode").value !== savedProxy.mode) ||
       ($("set-proxy-http") && $("set-proxy-http").value.trim() !== savedProxy.http) ||
       ($("set-proxy-https") && $("set-proxy-https").value.trim() !== savedProxy.https) ||
+      ($("set-gh-accel-mode") && $("set-gh-accel-mode").value !== savedGithubAccel.mode) ||
+      ($("set-gh-accel-mirror") && $("set-gh-accel-mirror").value.trim() !== savedGithubAccel.mirror) ||
       skinUploadPending ||
       skinDraft.url !== savedSkin.url ||
       skinDraft.enabled !== savedSkin.enabled ||
@@ -338,6 +359,7 @@ async function readMobileAppearance() {
     savedBiliAnonymous = anon;
     savedBiliFeedCols = cols;
     savedProxy = proxy;
+    savedGithubAccel = githubAccel;
     savedSkin = skin;
     if (!hasPreview) {
       skinDraft = normalizeSkin(skin);
@@ -347,8 +369,11 @@ async function readMobileAppearance() {
       if ($("set-proxy-mode")) $("set-proxy-mode").value = proxy.mode;
       if ($("set-proxy-http")) $("set-proxy-http").value = proxy.http;
       if ($("set-proxy-https")) $("set-proxy-https").value = proxy.https;
+      if ($("set-gh-accel-mode")) $("set-gh-accel-mode").value = githubAccel.mode;
+      if ($("set-gh-accel-mirror")) $("set-gh-accel-mirror").value = githubAccel.mirror;
       if ($("set-skin-fit")) $("set-skin-fit").value = skinObjectFit(skinDraft.fit);
       syncMobileProxyFields();
+      syncMobileGithubAccelFields();
       renderSkinPreview(skinDraft);
       applyAppearance(saved);
       applyBiliFeedCols(cols);
@@ -366,10 +391,13 @@ $("settings-open").onclick = () => {
   if ($("set-proxy-mode")) $("set-proxy-mode").value = savedProxy.mode;
   if ($("set-proxy-http")) $("set-proxy-http").value = savedProxy.http;
   if ($("set-proxy-https")) $("set-proxy-https").value = savedProxy.https;
+  if ($("set-gh-accel-mode")) $("set-gh-accel-mode").value = savedGithubAccel.mode;
+  if ($("set-gh-accel-mirror")) $("set-gh-accel-mirror").value = savedGithubAccel.mirror;
   skinDraft = normalizeSkin(savedSkin);
   if ($("set-skin-fit")) $("set-skin-fit").value = skinObjectFit(skinDraft.fit);
   if ($("set-skin-file")) $("set-skin-file").value = "";
   syncMobileProxyFields();
+  syncMobileGithubAccelFields();
   renderSkinPreview(skinDraft);
   $("settings-status").textContent = "";
   refreshSelects();
@@ -380,6 +408,10 @@ $("set-appearance").onchange = (event) => applyAppearance(event.target.value);
 $("set-bili-cols")?.addEventListener("change", (event) => applyBiliFeedCols(event.target.value));
 $("set-proxy-mode")?.addEventListener("change", () => {
   syncMobileProxyFields();
+  $("settings-status").textContent = "";
+});
+$("set-gh-accel-mode")?.addEventListener("change", () => {
+  syncMobileGithubAccelFields();
   $("settings-status").textContent = "";
 });
 $("set-skin-fit")?.addEventListener("change", (event) => {
@@ -419,6 +451,16 @@ $("settings-save").onclick = async () => {
     return;
   }
   const proxy = {mode: proxyMode, http: proxyHttp, https: proxyHttps};
+  const ghMode = $("set-gh-accel-mode") ? $("set-gh-accel-mode").value : savedGithubAccel.mode;
+  const ghMirrorRaw = $("set-gh-accel-mirror") ? $("set-gh-accel-mirror").value.trim() : savedGithubAccel.mirror;
+  const ghMirror = ghMirrorRaw ? (ghMirrorRaw.includes("://") ? ghMirrorRaw : ("https://" + ghMirrorRaw)) : "";
+  if ($("set-gh-accel-mirror") && ghMirror && ghMirror !== ghMirrorRaw) $("set-gh-accel-mirror").value = ghMirror;
+  if (ghMode === "custom" && !ghMirror) {
+    status.textContent = "保存失败：自定义 GitHub 加速须填写加速地址";
+    $("set-gh-accel-mirror")?.focus();
+    return;
+  }
+  const githubAccel = {mode: ghMode, mirror: ghMirror};
   const fitVal = $("set-skin-fit") ? skinObjectFit($("set-skin-fit").value) : skinObjectFit(skinDraft.fit);
   const skin = skinForSave(Object.assign({}, normalizeSkin(skinDraft), {fit: fitVal}));
   appearanceRevision++;
@@ -426,12 +468,13 @@ $("settings-save").onclick = async () => {
   status.textContent = "正在保存…";
   try {
     const out = await api("/api/appearance", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({appearance, biliAnonymous, biliFeedCols, proxy, skin})});
+      body: JSON.stringify({appearance, biliAnonymous, biliFeedCols, proxy, githubAccel, skin})});
     if (!out.ok) throw new Error(out.error || "设置未保存");
     savedAppearance = appearance;
     savedBiliAnonymous = !!out.biliAnonymous;
     savedBiliFeedCols = normalizeBiliFeedCols(out.biliFeedCols);
     savedProxy = normalizeProxy(out.proxy || proxy);
+    savedGithubAccel = normalizeGithubAccel(out.githubAccel || githubAccel);
     savedSkin = normalizeSkin(out.skin || skin);
     skinDraft = normalizeSkin(savedSkin);
     applyBiliFeedCols(savedBiliFeedCols);

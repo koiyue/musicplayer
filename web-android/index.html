@@ -731,6 +731,20 @@
       <p class="mobile-settings-hint mobile-skin-name" id="set-skin-file-name">支持 JPG、PNG、GIF、WebP、MP4、WebM，单个文件不超过 200 MB。</p>
     </div>
     <div class="mobile-settings-sep">应用更新</div>
+    <div class="mobile-settings-row">
+      <label for="set-gh-accel-mode">GitHub 加速</label>
+      <select id="set-gh-accel-mode" data-ui-select>
+        <option value="auto">智能加速（中国大陆优先）</option>
+        <option value="cn">仅使用中国大陆加速</option>
+        <option value="direct">官方直连（不加速）</option>
+        <option value="custom">自定义加速地址</option>
+      </select>
+    </div>
+    <div class="mobile-settings-row mobile-proxy-field hidden" id="row-gh-accel-mirror">
+      <label for="set-gh-accel-mirror">加速地址</label>
+      <input type="text" id="set-gh-accel-mirror" placeholder="https://gh-proxy.org/" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url">
+    </div>
+    <p class="mobile-settings-hint">用于中国大陆加速检查版本、更新节点与下载 APK；所有更新包均自动校验 SHA-256。</p>
     <div class="mobile-settings-row mobile-settings-toggle">
       <label>软件版本更新</label>
       <button type="button" class="watch-mini-btn primary" id="watch-app-update">检查更新</button>
@@ -747,7 +761,7 @@
 <script src="/web/mpegts.min.js"></script>
 <script src="/web/playback-retry.js?v=1.0.2.26-r2"></script>
 <script src="/web/bili-live.js?v=1.0.2.26-r2"></script>
-<script src="/m/app.js?v=1.0.2.32"></script>
-<script src="/web/watch-room.js?v=1.0.2.32"></script>
+<script src="/m/app.js?v=1.0.2.33"></script>
+<script src="/web/watch-room.js?v=1.0.2.33"></script>
 </body>
 </html>

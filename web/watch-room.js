@@ -2009,7 +2009,8 @@
         '<span>当前 v' + escHtml(info.currentVersion) + '</span>' +
         '<span>→</span>' +
         '<span class="mh-upd-ver-pill">v' + escHtml(info.latestVersion) + '</span>' +
-        (info.assetSize ? ('<span>' + fmtBytes(info.assetSize) + '</span>') : '');
+        (info.assetSize ? ('<span>' + fmtBytes(info.assetSize) + '</span>') : '') +
+        (info.source ? ('<span>· ' + escHtml(info.source) + '</span>') : '');
       if (info.notes) {
         notesEl.textContent = info.notes;
         notesEl.classList.remove("hidden");
@@ -2034,9 +2035,11 @@
       const pct = Math.max(0, Math.min(100, Number(prog.percent) || 0));
       fillEl.style.width = pct + "%";
       pctEl.textContent = pct + "%";
+      const speedText = prog.speed > 0 ? (" · " + fmtBytes(prog.speed) + "/s") : "";
+      const mirrorText = prog.mirror ? (" · " + prog.mirror) : "";
       labelEl.textContent = st === "verifying"
         ? "正在校验 SHA-256 完整性…"
-        : ("正在下载 " + fmtBytes(prog.downloaded) + (prog.total ? (" / " + fmtBytes(prog.total)) : ""));
+        : ("正在下载 " + fmtBytes(prog.downloaded) + (prog.total ? (" / " + fmtBytes(prog.total)) : "") + speedText + mirrorText);
       statusEl.textContent = "";
       goBtn.classList.remove("hidden");
       goBtn.disabled = true;

@@ -1,5 +1,9 @@
 ﻿# 构建 MusicHub Android APK.
 # 需要: JDK 17 + Android SDK(Platform 34 / Build-Tools 34.0.0) + 可联网.
+param(
+    [ValidateSet("release", "debug")]
+    [string]$Variant = "release"
+)
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = Split-Path -Parent $here
@@ -67,19 +71,21 @@ if (-not $gradle) {
     exit 1
 }
 
+$gradleTask = if ($Variant -eq "debug") { "assembleDebug" } else { "assembleRelease" }
+
 Push-Location $here
 try {
     if ($gradle -like "*gradlew.bat") {
-        & $gradle "assembleDebug"
+        & $gradle $gradleTask
     } else {
-        & $gradle -p $here assembleDebug
+        & $gradle -p $here $gradleTask
     }
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     Pop-Location
 }
 
-$apkDir = Join-Path $here "app\build\outputs\apk\debug"
+$apkDir = Join-Path $here "app\build\outputs\apk\$Variant"
 $apk = Get-ChildItem $apkDir -Filter *.apk -ErrorAction SilentlyContinue |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if ($apk) {
@@ -88,6 +94,11 @@ if ($apk) {
     Copy-Item $apk.FullName (Join-Path $dist $apk.Name) -Force
     Write-Host "构建成功: $($apk.FullName)" -ForegroundColor Green
     Write-Host "已复制到: $(Join-Path $dist $apk.Name)" -ForegroundColor Green
+    $keytool = Join-Path $env:JAVA_HOME "bin\keytool.exe"
+    if (Test-Path $keytool) {
+        $sig = & $keytool -printcert -jarfile $apk.FullName 2>$null | Select-String -Pattern "SHA256:" | Select-Object -First 1
+        if ($sig) { Write-Host "签名证书: $($sig.Line.Trim())" -ForegroundColor Cyan }
+    }
     # 清理旧版产物: dist 下仅保留本次打包的这一个 APK
     $oldApks = @(Get-ChildItem $dist -Filter *.apk -File | Where-Object { $_.Name -ne $apk.Name })
     foreach ($old in $oldApks) {

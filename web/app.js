@@ -684,6 +684,7 @@ function saveQueue() {
 
 // 设置持久化(音量 + 播放进度 + 代理 + 字体 + 程序皮肤), 保存到本地 data/settings.json
 const DEFAULT_PROXY = { mode: "system", http: "", https: "" };
+const DEFAULT_GITHUB_ACCEL = { mode: "auto", mirror: "" };
 const DEFAULT_FONT = {
   ui_family: "Microsoft YaHei", ui_scale: 1,
   lyrics_family: "Microsoft YaHei UI", lyrics_size: 28,
@@ -694,6 +695,7 @@ let settings = {
   appearance: "classic",
   biliAnonymous: false,
   proxy: Object.assign({}, DEFAULT_PROXY),
+  githubAccel: Object.assign({}, DEFAULT_GITHUB_ACCEL),
   font: Object.assign({}, DEFAULT_FONT),
   skin: Object.assign({}, DEFAULT_SKIN),
 };  // pos: {key, time}
@@ -951,6 +953,10 @@ function collectSettingsForm() {
       http: $("set-proxy-http").value.trim(),
       https: $("set-proxy-https").value.trim(),
     },
+    githubAccel: {
+      mode: $("set-gh-accel-mode") ? $("set-gh-accel-mode").value : DEFAULT_GITHUB_ACCEL.mode,
+      mirror: $("set-gh-accel-mirror") ? $("set-gh-accel-mirror").value.trim() : "",
+    },
     font: {
       ui_family: $("set-ui-family").value,
       ui_scale: Number($("set-ui-scale").value),
@@ -963,12 +969,15 @@ function collectSettingsForm() {
 function renderSettingsForm(override) {
   const o = override || {};
   const p = Object.assign({}, DEFAULT_PROXY, settings.proxy || {}, o.proxy || {});
+  const ga = Object.assign({}, DEFAULT_GITHUB_ACCEL, settings.githubAccel || {}, o.githubAccel || {});
   const f = Object.assign({}, DEFAULT_FONT, settings.font || {}, o.font || {});
   $("set-appearance").value = settings.appearance;
   $("set-bili-anon").checked = !!settings.biliAnonymous;
   $("set-proxy-mode").value = p.mode;
   $("set-proxy-http").value = p.http || "";
   $("set-proxy-https").value = p.https || "";
+  if ($("set-gh-accel-mode")) $("set-gh-accel-mode").value = ga.mode || "auto";
+  if ($("set-gh-accel-mirror")) $("set-gh-accel-mirror").value = ga.mirror || "";
   $("set-ui-family").value = f.ui_family;
   $("set-ui-scale").value = String(f.ui_scale);
   $("set-ui-scale-val").textContent = Math.round(f.ui_scale * 100) + "%";
@@ -981,12 +990,21 @@ function renderSettingsForm(override) {
   renderSkinPreview(skinDraft);
   $("set-msg").textContent = "";
   syncProxyInputs();
+  syncGithubAccelInputs();
   refreshSelects();
 }
 function syncProxyInputs() {
   const on = $("set-proxy-mode").value === "custom";
   $("set-proxy-http").disabled = !on;
   $("set-proxy-https").disabled = !on;
+}
+function syncGithubAccelInputs() {
+  const modeEl = $("set-gh-accel-mode");
+  const rowEl = $("row-gh-accel-mirror");
+  const inpEl = $("set-gh-accel-mirror");
+  const on = !!(modeEl && modeEl.value === "custom");
+  if (rowEl) rowEl.classList.toggle("hidden", !on);
+  if (inpEl) inpEl.disabled = !on;
 }
 function renderSettingsFormDefault() {
   skinUploadSeq++;
@@ -997,6 +1015,8 @@ function renderSettingsFormDefault() {
   $("set-proxy-mode").value = DEFAULT_PROXY.mode;
   $("set-proxy-http").value = DEFAULT_PROXY.http;
   $("set-proxy-https").value = DEFAULT_PROXY.https;
+  if ($("set-gh-accel-mode")) $("set-gh-accel-mode").value = DEFAULT_GITHUB_ACCEL.mode;
+  if ($("set-gh-accel-mirror")) $("set-gh-accel-mirror").value = DEFAULT_GITHUB_ACCEL.mirror;
   $("set-ui-family").value = DEFAULT_FONT.ui_family;
   $("set-ui-scale").value = String(DEFAULT_FONT.ui_scale);
   $("set-lyrics-family").value = DEFAULT_FONT.lyrics_family;
@@ -1010,6 +1030,7 @@ function renderSettingsFormDefault() {
   document.documentElement.style.setProperty("--font-scale", "1");
   $("set-msg").textContent = "已恢复默认，点保存后生效";
   syncProxyInputs();
+  syncGithubAccelInputs();
   refreshSelects();
 }
 async function openSettings() {
@@ -1099,6 +1120,7 @@ async function saveSettingsForm() {
     if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
     userTouchedSettings = true;
     settings.proxy = draft.proxy;
+    settings.githubAccel = draft.githubAccel;
     settings.font = draft.font;
     settings.appearance = draft.appearance;
     settings.biliAnonymous = !!draft.biliAnonymous;
@@ -1127,6 +1149,7 @@ function setupSettingsUI() {
     if (e.target.id === "settings-modal") closeSettings();
   });
   $("set-proxy-mode").addEventListener("change", syncProxyInputs);
+  $("set-gh-accel-mode")?.addEventListener("change", syncGithubAccelInputs);
   $("set-appearance").addEventListener("change", (event) => applyDesktopAppearance(event.target.value));
   $("set-ui-family").addEventListener("change", () => {
     $("set-preview").style.fontFamily = cssFontFamily($("set-ui-family").value);
@@ -8838,6 +8861,7 @@ async function boot() {
       if (typeof st.rate === "number" && st.rate >= 0.5 && st.rate <= 2) settings.rate = st.rate;
       if (typeof st.qn === "number" && st.qn >= 16) biliQn = st.qn;
       if (st.proxy && typeof st.proxy === "object") settings.proxy = Object.assign({}, DEFAULT_PROXY, st.proxy);
+      if (st.githubAccel && typeof st.githubAccel === "object") settings.githubAccel = Object.assign({}, DEFAULT_GITHUB_ACCEL, st.githubAccel);
       if (st.font && typeof st.font === "object") settings.font = Object.assign({}, DEFAULT_FONT, st.font);
       if (st.skin && typeof st.skin === "object") settings.skin = normalizeSkin(st.skin);
       settings.appearance = normalizeAppearance(st.appearance);

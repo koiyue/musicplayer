@@ -1612,6 +1612,42 @@ def _proxy_error_text(err):
     return mapping.get(err, "代理配置无效: " + str(err))
 
 
+def _validate_github_accel(v):
+    """GitHub 加速配置: mode ∈ {auto, cn, direct, custom}, 可选自定义加速前缀."""
+    if not isinstance(v, dict):
+        return "githubAccel:shape"
+    mode = v.get("mode")
+    if mode not in updater.GITHUB_ACCEL_MODES:
+        return "githubAccel:mode"
+    s = v.get("mirror", "")
+    if s is None:
+        s = ""
+    if not isinstance(s, str) or len(s) > 300:
+        return "githubAccel:mirror_length"
+    s = s.strip()
+    if s:
+        u = urllib.parse.urlparse(s if "://" in s else ("https://" + s))
+        if u.scheme not in ("http", "https") or not u.hostname or " " in s:
+            return "githubAccel:mirror_url"
+    if mode == "custom" and not s:
+        return "githubAccel:mirror_missing"
+    return None
+
+
+def _normalize_github_accel_out(v):
+    return updater.normalize_github_accel(v)
+
+
+def _github_accel_error_text(err):
+    mapping = {
+        "githubAccel:mirror_missing": "自定义 GitHub 加速须填写加速地址前缀",
+        "githubAccel:mirror_url": "GitHub 加速地址格式无效（例：https://gh-proxy.org/）",
+        "githubAccel:mirror_length": "GitHub 加速地址过长",
+        "githubAccel:mode": "GitHub 加速模式无效",
+    }
+    return mapping.get(err, "GitHub 加速配置无效: " + str(err))
+
+
 def _validate_font(v):
     if not isinstance(v, dict):
         return "font:font_shape"
@@ -1696,6 +1732,10 @@ def _validate_settings(obj):
     合法返回 None, 非法返回 "<字段>:<原因码>"; 未知字段原样保留."""
     if "proxy" in obj:
         err = _validate_proxy(obj["proxy"])
+        if err:
+            return err
+    if "githubAccel" in obj:
+        err = _validate_github_accel(obj["githubAccel"])
         if err:
             return err
     if "font" in obj:
@@ -3709,6 +3749,7 @@ class Handler(BaseHTTPRequestHandler):
                 "biliAnonymous": bool(st.get("biliAnonymous", False)),
                 "biliFeedCols": cols,
                 "proxy": _normalize_proxy_out(st.get("proxy")),
+                "githubAccel": _normalize_github_accel_out(st.get("githubAccel")),
                 "skin": st.get("skin") if isinstance(st.get("skin"), dict) else {
                     "enabled": False, "type": "", "url": "", "data": "", "fit": "cover", "name": "", "size": 0
                 },
@@ -4432,6 +4473,8 @@ class Handler(BaseHTTPRequestHandler):
                     common.configure_proxy(body["proxy"])
                 except Exception as e:
                     return self._send(400, {"error": "代理配置失败: %s" % e})
+            if "githubAccel" in body:
+                updater.configure_github_accel(body["githubAccel"])
             return self._send(200, {"ok": True})
         if path == "/api/appearance":
             appearance = body.get("appearance")
@@ -4452,6 +4495,11 @@ class Handler(BaseHTTPRequestHandler):
                 if err:
                     return self._send(400, {"error": _proxy_error_text(err)})
                 patch["proxy"] = _normalize_proxy_out(body["proxy"])
+            if "githubAccel" in body:
+                err = _validate_github_accel(body["githubAccel"])
+                if err:
+                    return self._send(400, {"error": _github_accel_error_text(err)})
+                patch["githubAccel"] = _normalize_github_accel_out(body["githubAccel"])
             if "skin" in body:
                 err = _validate_skin(body["skin"])
                 if err:
@@ -4463,6 +4511,8 @@ class Handler(BaseHTTPRequestHandler):
                     common.configure_proxy(patch["proxy"])
                 except Exception as e:
                     return self._send(400, {"error": "代理配置失败: %s" % e})
+            if "githubAccel" in patch:
+                updater.configure_github_accel(patch["githubAccel"])
             st = _load_settings()
             saved_cols = st.get("biliFeedCols")
             if not isinstance(saved_cols, int) or isinstance(saved_cols, bool) or saved_cols not in (1, 2, 3, 4, 5):
@@ -4473,6 +4523,7 @@ class Handler(BaseHTTPRequestHandler):
                 "biliAnonymous": bool(st.get("biliAnonymous", False)),
                 "biliFeedCols": saved_cols,
                 "proxy": _normalize_proxy_out(st.get("proxy")),
+                "githubAccel": _normalize_github_accel_out(st.get("githubAccel")),
                 "skin": st.get("skin") if isinstance(st.get("skin"), dict) else {
                     "enabled": False, "type": "", "url": "", "data": "", "fit": "cover", "name": "", "size": 0
                 },
@@ -5973,7 +6024,9 @@ def serve_auto(preferred=8787):
     之间的竞态; Android 入口用它拿到实际端口后再交给 WebView 加载。
     """
     os.makedirs(DATA_DIR, exist_ok=True)
-    common.configure_proxy(_load_settings().get("proxy"))
+    _boot_st = _load_settings()
+    common.configure_proxy(_boot_st.get("proxy"))
+    updater.configure_github_accel(_boot_st.get("githubAccel"))
     _dl_restore()
     try:
         discovery.start()
@@ -5993,7 +6046,9 @@ def serve_auto(preferred=8787):
 
 def serve(port):
     os.makedirs(DATA_DIR, exist_ok=True)
-    common.configure_proxy(_load_settings().get("proxy"))
+    _boot_st = _load_settings()
+    common.configure_proxy(_boot_st.get("proxy"))
+    updater.configure_github_accel(_boot_st.get("githubAccel"))
     _dl_restore()
     # 启动即开始局域网发现监听(供一起看房间列表使用)
     try:

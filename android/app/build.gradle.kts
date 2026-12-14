@@ -1,8 +1,37 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("com.chaquo.python")
 }
+
+// 统一解析签名密钥(优先级: 环境变量/CI Secret -> android/keystore.properties -> 本机 ~/.android/debug.keystore),
+// 确保本地构建与 GitHub Actions 构建产物使用完全一致的签名证书, 避免覆盖安装更新时提示"签名不一致".
+val ksPropsFile = rootProject.file("keystore.properties")
+val ksProps = Properties().apply {
+    if (ksPropsFile.isFile) {
+        ksPropsFile.inputStream().use { load(it) }
+    }
+}
+val envStorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim().orEmpty()
+val propStorePath = ksProps.getProperty("storeFile")?.trim().orEmpty()
+val defaultDebugKs = file("${System.getProperty("user.home")}/.android/debug.keystore")
+val resolvedStoreFile: File? = when {
+    envStorePath.isNotEmpty() -> file(envStorePath)
+    propStorePath.isNotEmpty() -> rootProject.file(propStorePath)
+    defaultDebugKs.isFile -> defaultDebugKs
+    else -> null
+}
+val resolvedStorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotEmpty() }
+    ?: ksProps.getProperty("storePassword")?.takeIf { it.isNotEmpty() }
+    ?: "android"
+val resolvedKeyAlias = System.getenv("ANDROID_KEY_ALIAS")?.takeIf { it.isNotEmpty() }
+    ?: ksProps.getProperty("keyAlias")?.takeIf { it.isNotEmpty() }
+    ?: "androiddebugkey"
+val resolvedKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")?.takeIf { it.isNotEmpty() }
+    ?: ksProps.getProperty("keyPassword")?.takeIf { it.isNotEmpty() }
+    ?: "android"
 
 android {
     namespace = "com.musichub.app"
@@ -13,21 +42,43 @@ android {
         minSdk = 24
         targetSdk = 34
         // versionCode 保持单调递增以便覆盖安装(与展示用的 versionName 分开)
-        versionCode = 113
-        versionName = "1.0.2.32"
+        versionCode = 114
+        versionName = "1.0.2.33"
         // Chaquopy 需要为每个 ABI 打包 libpython; 只保留常见架构以减小体积
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
         }
     }
 
+    signingConfigs {
+        if (resolvedStoreFile != null && resolvedStoreFile.isFile) {
+            create("galaxveil") {
+                storeFile = resolvedStoreFile
+                storePassword = resolvedStorePassword
+                keyAlias = resolvedKeyAlias
+                keyPassword = resolvedKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+            }
+        }
+    }
+
     buildTypes {
+        val unifiedSigning = signingConfigs.findByName("galaxveil")
+        debug {
+            if (unifiedSigning != null) {
+                signingConfig = unifiedSigning
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (unifiedSigning != null) {
+                signingConfig = unifiedSigning
+            }
         }
     }
 
