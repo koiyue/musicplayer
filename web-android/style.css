@@ -1383,12 +1383,22 @@ body.lo-open #toast { z-index: 800; pointer-events: none; }
   border-top: 0; border-left: 1px solid rgba(255,255,255,.18);
   border-radius: 16px 0 0 16px;
 }
+#video-fullscreen-root:fullscreen #mb-cmt-panel,
+#video-fullscreen-root:fullscreen #mb-rel-panel,
+#videopage.video-fs ~ #mb-cmt-mask #mb-cmt-panel,
+#videopage.video-fs ~ #mb-rel-mask #mb-rel-panel {
+  margin: 0; margin-left: auto; max-width: none; border-right: 0;
+}
 @media (orientation: landscape) {
   .mb-panel-mask { align-items: stretch; justify-content: flex-end; }
   .mb-panel {
     width: 33.333vw; min-width: min(260px, 86vw); height: 100%; max-height: 100%;
     border-top: 0; border-left: 1px solid rgba(255,255,255,.18);
     border-radius: 16px 0 0 16px;
+  }
+  #mb-cmt-panel,
+  #mb-rel-panel {
+    margin: 0; margin-left: auto; max-width: none; border-right: 0;
   }
 }
 .mb-panel-head {
