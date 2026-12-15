@@ -32,6 +32,27 @@ _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)$", re.I)
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 
 
+def sniff_media_type(ctype, data=b""):
+    """纠偏缺失或伪装为表单/二进制流的媒体 Content-Type (避免 Chromium 拒播)."""
+    raw = (ctype or "").strip()
+    mime = raw.split(";", 1)[0].strip().lower()
+    if mime.startswith(("audio/", "video/")):
+        return raw
+    if data:
+        head = bytes(data[:16])
+        if head.startswith(b"fLaC"):
+            return "audio/flac"
+        if head.startswith(b"ID3") or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0):
+            return "audio/mpeg"
+        if len(head) >= 12 and head[4:8] == b"ftyp":
+            return "audio/mp4"
+        if head.startswith(b"OggS"):
+            return "audio/ogg"
+        if head.startswith(b"RIFF") and len(head) >= 12 and head[8:12] == b"WAVE":
+            return "audio/wav"
+    return raw
+
+
 def parse_content_range(value):
     """解析 Content-Range: bytes start-end/total -> (start, end, total) 或 None."""
     if not value:
@@ -281,6 +302,8 @@ class MediaDiskCache:
                         end = min(end, entry.total_size - 1)
                 status, headers, data = fetcher(start, end)
                 ctype = (headers.get("Content-Type") or "").strip()
+                if idx == 0 and data:
+                    ctype = sniff_media_type(ctype, data)
                 if status == 206:
                     cr = parse_content_range(headers.get("Content-Range"))
                     if not cr or cr[0] != start or not data:
@@ -292,7 +315,7 @@ class MediaDiskCache:
                     with entry.lock:
                         if entry.total_size is None:
                             entry.total_size = total
-                        if ctype:
+                        if ctype and (not entry.content_type or ctype.lower().startswith(("audio/", "video/"))):
                             entry.content_type = ctype
                         entry.chunks[idx] = n
                         entry.errors.pop(idx, None)
@@ -429,9 +452,23 @@ class MediaDiskCache:
             self._send_error(handler, err)
             return True
 
+        ctype = entry.content_type or ""
+        if not ctype.lower().startswith(("audio/", "video/")):
+            with entry.lock:
+                has_c0 = 0 in entry.chunks
+            if has_c0:
+                try:
+                    with open(entry.chunk_path(0), "rb") as f0:
+                        sniffed = sniff_media_type(ctype, f0.read(16))
+                    if sniffed:
+                        ctype = sniffed
+                        with entry.lock:
+                            entry.content_type = sniffed
+                except OSError:
+                    pass
         length = end - start + 1
         handler.send_response(code)
-        handler.send_header("Content-Type", entry.content_type or "application/octet-stream")
+        handler.send_header("Content-Type", ctype or "application/octet-stream")
         handler.send_header("Accept-Ranges", "bytes")
         handler.send_header("Content-Length", str(length))
         handler.send_header("Cache-Control", cache_control)

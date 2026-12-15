@@ -521,13 +521,37 @@
     if (changed) render();
   }
 
+  function normalizeMediaMode(mode) {
+    const s = String(mode || "all").trim().toLowerCase();
+    return (s === "music" || s === "video") ? s : "all";
+  }
+  function mediaModeLabel(mode) {
+    const m = normalizeMediaMode(mode);
+    return m === "music" ? "仅音乐" : m === "video" ? "仅视频" : "都可以";
+  }
+  function isVideoMedia(song) {
+    if (!song || typeof song !== "object") return false;
+    const src = String(song.source || "").toLowerCase();
+    if (["bilibili", "bilibili_live", "douyin", "douyu", "douyu_live"].includes(src)) return true;
+    const ex = song.extra && typeof song.extra === "object" ? song.extra : {};
+    return !!(ex.is_live || ex.is_video);
+  }
+  function mediaAllowedInRoom(song, mode) {
+    const m = normalizeMediaMode(mode);
+    if (m === "all") return true;
+    const isVid = isVideoMedia(song);
+    return m === "music" ? !isVid : isVid;
+  }
+
   function applyPermissions(room, state) {
     if (!state || Number(state.controlEpoch || 0) < room.controlEpoch) return;
     const allowed = state.allowMemberControl === true;
     const epoch = Number(state.controlEpoch || 0);
-    if (room.allowControl === allowed && room.controlEpoch === epoch) return;
+    const mode = state.mediaMode !== undefined ? normalizeMediaMode(state.mediaMode) : normalizeMediaMode(room.mediaMode);
+    if (room.allowControl === allowed && room.controlEpoch === epoch && room.mediaMode === mode) return;
     room.allowControl = allowed;
     room.controlEpoch = epoch;
+    room.mediaMode = mode;
     if (W.room === room) render();
   }
 
@@ -579,13 +603,15 @@
     }
   }
 
-  async function savePermissions(allowed) {
+  async function savePermissions(allowed, mediaMode = undefined) {
     const room = W.room;
     if (!room || !canManageRoom() || room.permissionPending) return;
     room.permissionPending = true;
     render();
     try {
-      const out = await request("/api/watch/permissions", {session: room.session, allowMemberControl: allowed}, room.base);
+      const payload = {session: room.session, allowMemberControl: allowed};
+      if (room.persistent && mediaMode !== undefined) payload.mediaMode = normalizeMediaMode(mediaMode);
+      const out = await request("/api/watch/permissions", payload, room.base);
       if (W.room === room) applyPermissions(room, out);
     } catch (error) {
       if (W.room === room) toast(error.message);
@@ -823,6 +849,8 @@
     } catch (e) {}
     if (room.role === "host") syncHost(room, performance.now());
     room.timer = setInterval(() => {
+      const v = currentVideo();
+      if (document.hidden && !room.state?.isPlaying && audio.paused && (!v || v.paused)) return;
       const now = performance.now();
       if (room.role === "host") syncHost(room, now);
       else syncMember(room, now);
@@ -1007,9 +1035,26 @@
     $("watch-room-policy").classList.toggle("hidden", !canManageRoom());
     $("watch-room-restrict").checked = !!room && !room.allowControl;
     $("watch-room-restrict").disabled = !!room && !!room.permissionPending;
-    $("watch-room-permission-label").textContent = room?.allowControl
+    const permBase = room?.allowControl
       ? "所有成员可操作播放"
       : (room?.persistent ? "仅创建者可操作播放" : "仅房主可操作播放");
+    $("watch-room-permission-label").textContent = room?.persistent
+      ? (permBase + " · 类型：" + mediaModeLabel(room.mediaMode))
+      : permBase;
+    const mediaModeBox = $("watch-room-media-mode-box");
+    if (mediaModeBox) {
+      const canSetMode = !!(room?.persistent && canManageRoom());
+      mediaModeBox.classList.toggle("hidden", !canSetMode);
+      const modeSel = $("watch-room-active-media-mode");
+      if (canSetMode && modeSel) {
+        const mv = normalizeMediaMode(room.mediaMode);
+        if (modeSel.value !== mv) {
+          modeSel.value = mv;
+          window.MusicHubControls?.syncSelect?.(modeSel);
+        }
+        modeSel.disabled = !!room.permissionPending;
+      }
+    }
     const cookieStatus = $("watch-room-cookie-status");
     if (cookieStatus) {
       cookieStatus.classList.toggle("hidden", !room?.persistent);
@@ -1099,6 +1144,8 @@
     const usesRelay = scope === "server" || isKook;
     const nameField = $("watch-room-name-field");
     if (nameField) nameField.classList.toggle("hidden", !isKook);
+    const modeRow = $("watch-room-media-mode-row");
+    if (modeRow) modeRow.classList.toggle("hidden", !isKook);
     const nodeField = $("watch-room-node-field");
     if (nodeField) {
       nodeField.classList.toggle("hidden", !usesRelay);
@@ -1125,7 +1172,7 @@
     if (view === "list") {
       renderDirectory();
       refreshDirectory();
-      directory.timer = setInterval(refreshDirectory, 5000);
+      directory.timer = setInterval(refreshDirectory, 10000);
     }
   }
   function roomLabel(room) {
@@ -1201,8 +1248,9 @@
         const online = Number(room.onlineCount || 0);
         const total = Number(room.memberCount ?? online);
         const limit = Number(room.memberLimit || 20);
-        badge.textContent = "持久 · " + online + "/" + total + "/" + limit;
-        badge.title = "在线 " + online + " / 成员 " + total + " / 上限 " + limit;
+        const modeTag = room.mediaMode && room.mediaMode !== "all" ? (" · " + mediaModeLabel(room.mediaMode)) : "";
+        badge.textContent = "持久" + modeTag + " · " + online + "/" + total + "/" + limit;
+        badge.title = "在线 " + online + " / 成员 " + total + " / 上限 " + limit + " · 类型：" + mediaModeLabel(room.mediaMode);
       } else {
         badge.textContent = "即时";
       }
@@ -1221,7 +1269,7 @@
     $("watch-room-directory-status").textContent = directory.serverError;
   }
   async function refreshDirectory() {
-    if (W.room || W.view !== "list" || directory.pending || $("watch-room-panel").classList.contains("hidden")) return;
+    if (document.hidden || W.room || W.view !== "list" || directory.pending || $("watch-room-panel").classList.contains("hidden")) return;
     directory.pending = true;
     renderDirectory();
     await Promise.all(["lan", "server"].map(async (source) => {
@@ -1320,6 +1368,7 @@
         }
         if (body.scope === "kook") {
           body.roomName = ($("watch-room-custom-name")?.value || "").trim();
+          body.mediaMode = normalizeMediaMode($("watch-room-media-mode")?.value || "all");
         }
         if (media.lanAddresses) body.lanIps = media.lanAddresses();
       }
@@ -1353,6 +1402,7 @@
         resumeView: resuming && !!selectedRoom.resumeView,
         allowControl: out.state.allowMemberControl === true,
         controlEpoch: Number(out.state.controlEpoch || 0),
+        mediaMode: normalizeMediaMode(out.state?.mediaMode || out.mediaMode || selectedRoom?.mediaMode || "all"),
         state: (member || isPersistent) ? null : out.state,
         qn: 127,
         songKey: "",
@@ -1575,7 +1625,7 @@
     clearInterval(directory.timer);
     if (open && W.view === "list") {
       refreshDirectory();
-      directory.timer = setInterval(refreshDirectory, 5000);
+      directory.timer = setInterval(refreshDirectory, 10000);
     } else if (open && !W.room && W.view === "lobby") {
       refreshRelaysStatus(Date.now() - relayState.lastProbeAt > 15000);
     }
@@ -2214,7 +2264,16 @@
     window.addEventListener("pageshow", wakeHost);
     window.addEventListener("online", wakeHost);
     document.addEventListener("fullscreenchange", fitDesktopPanelToFullscreen);
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) wakeHost(); });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) return;
+      wakeHost();
+      if (W.room) {
+        player.tick();
+        updateStatus(W.room);
+      } else if (W.view === "list" && !$("watch-room-panel").classList.contains("hidden")) {
+        refreshDirectory();
+      }
+    });
     $("btn-watch").addEventListener("click", () => {
       if (W.room) openRoomView("active");
       else setPanel(true);
@@ -2264,6 +2323,11 @@
     };
     $("watch-room-leave").onclick = () => leave();
     $("watch-room-restrict").onchange = (event) => savePermissions(!event.target.checked);
+    $("watch-room-active-media-mode")?.addEventListener("change", (event) => {
+      const room = W.room;
+      if (!room || !room.persistent) return;
+      savePermissions(room.allowControl, event.target.value);
+    });
     $("watch-room-scope")?.addEventListener("change", updateCreateScopeUI);
     $("watch-room-sync-cookie")?.addEventListener("click", async () => {
       const room = W.room;
@@ -2524,6 +2588,10 @@
         toast("一起看暂不支持本地文件");
         return true;
       }
+      if (room.persistent && !mediaAllowedInRoom(song, room.mediaMode)) {
+        toast(room.mediaMode === "music" ? "该持久房间仅允许点播音乐" : "该持久房间仅允许点播视频");
+        return true;
+      }
       const showPlayer = openPlayer || playerPageOpen();
       if (liveSong(song)) {
         const cleanLive = clean(song);
@@ -2562,7 +2630,8 @@
         });
         return true;
       }
-      const queue = (list || [song]).filter(shareableSong);
+      const queue = (list || [song]).filter((it) =>
+        shareableSong(it) && (!room.persistent || mediaAllowedInRoom(it, room.mediaMode)));
       if (isMember()) {
         submitCommand("select", {song: clean(song), queue: sharedQueue(queue, song)}, openPlayer);
         return true;

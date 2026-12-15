@@ -259,13 +259,28 @@ class MainActivity : Activity() {
             runOnUiThread { this@MainActivity.openWebLogin(source) }
         }
 
-        /** 音译: 汉字/假名/谚文转拉丁转写(拼音/罗马音), 并去掉声调符号. */
+        /** 音译: 仅转换日文假名(Hiragana/Katakana)与韩文谚文(Hangul); 绝不把汉字按中文拼音转写. */
         @JavascriptInterface
         fun transliterate(text: String): String {
             if (text.isBlank()) return ""
-            val t = latinTransliterator ?: return ""
+            var hasKana = false
+            var hasHangul = false
+            for (ch in text) {
+                if (ch in '\u3040'..'\u30ff') hasKana = true
+                else if (ch in '\uac00'..'\ud7af' || ch in '\u1100'..'\u11ff' || ch in '\u3130'..'\u318f') hasHangul = true
+            }
+            if (!hasKana && !hasHangul) return ""
             return try {
-                t.transliterate(text)
+                var out = text
+                if (hasKana) {
+                    val kt = kanaTransliterator
+                    if (kt != null) out = kt.transliterate(out)
+                }
+                if (hasHangul) {
+                    val ht = hangulTransliterator
+                    if (ht != null) out = ht.transliterate(out)
+                }
+                out
             } catch (_: Throwable) {
                 ""
             }
@@ -1268,11 +1283,17 @@ class MainActivity : Activity() {
             Intent(ctx, MainActivity::class.java).setAction("com.musichub.app.OPEN"),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
-        // android.icu 的 Any-Latin 覆盖汉字->拼音、假名->罗马音、谚文->罗马字;
-        // Latin-ASCII 去掉拼音声调符号, 便于跟唱
-        private val latinTransliterator: android.icu.text.Transliterator? by lazy {
+        // 仅转换假名/谚文到拉丁罗马音, 不再使用 Any-Latin/Han-Latin(避免中文拼音与日文汉字误按中文读音转写)
+        private val kanaTransliterator: android.icu.text.Transliterator? by lazy {
             try {
-                android.icu.text.Transliterator.getInstance("Any-Latin; Latin-ASCII")
+                android.icu.text.Transliterator.getInstance("Hiragana-Latin; Katakana-Latin; Latin-ASCII")
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        private val hangulTransliterator: android.icu.text.Transliterator? by lazy {
+            try {
+                android.icu.text.Transliterator.getInstance("Hangul-Latin; Latin-ASCII")
             } catch (_: Throwable) {
                 null
             }

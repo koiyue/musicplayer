@@ -164,6 +164,74 @@ def _find_hwnd():
 
 
 _WIN_STATE = {"maximized": False, "restore_rect": None}
+_WINDOW_SIZE_PRESETS = {
+    "compact": (1000, 680),
+    "standard": (1200, 780),
+    "wide": (1366, 840),
+    "large": (1600, 960),
+}
+_WIN_MIN_W, _WIN_MAX_W = 860, 3840
+_WIN_MIN_H, _WIN_MAX_H = 580, 2160
+
+
+def _window_dpi_scale(hwnd=None):
+    scale = 1.0
+    if hwnd:
+        try:
+            dpi = _user32.GetDpiForWindow(hwnd)
+            if dpi:
+                scale = dpi / 96.0
+        except Exception:
+            pass
+    return scale
+
+
+def _normalize_window_size(cfg):
+    raw = cfg if isinstance(cfg, dict) else {}
+    preset = str(raw.get("preset") or "default").strip().lower()
+    if preset not in ("default", "compact", "standard", "wide", "large", "custom"):
+        preset = "default"
+    try:
+        w = int(raw.get("width") or 1280)
+    except (TypeError, ValueError):
+        w = 1280
+    try:
+        h = int(raw.get("height") or 820)
+    except (TypeError, ValueError):
+        h = 820
+    w = max(_WIN_MIN_W, min(_WIN_MAX_W, w))
+    h = max(_WIN_MIN_H, min(_WIN_MAX_H, h))
+    return {"preset": preset, "width": w, "height": h}
+
+
+def _saved_window_size():
+    try:
+        st = server._load_settings()
+        return _normalize_window_size(st.get("windowSize") if isinstance(st, dict) else None)
+    except Exception:
+        return _normalize_window_size(None)
+
+
+def _calc_window_rect(hwnd=None, window_size=None):
+    """计算居中窗口尺寸(物理像素, 按当前显示器工作区与 DPI 适配)."""
+    wx, wy, ww, wh = _window_work_area(hwnd) if hwnd else _work_area()
+    scale = _window_dpi_scale(hwnd)
+    min_w = min(int(_WIN_MIN_W * scale), max(400, ww - 40))
+    min_h = min(int(_WIN_MIN_H * scale), max(320, wh - 40))
+    cfg = _normalize_window_size(window_size if window_size is not None else _saved_window_size())
+    preset = cfg["preset"]
+    if preset == "default":
+        target_w = min(int(1280 * scale), int(ww * 0.82))
+        target_h = min(int(820 * scale), int(wh * 0.84))
+    else:
+        lw, lh = _WINDOW_SIZE_PRESETS.get(preset) or (cfg["width"], cfg["height"])
+        target_w = min(int(round(lw * scale)), ww)
+        target_h = min(int(round(lh * scale)), wh)
+    w = min(ww, max(min_w, target_w))
+    h = min(wh, max(min_h, target_h))
+    x = wx + max(0, (ww - w) // 2)
+    y = wy + max(0, (wh - h) // 2)
+    return x, y, w, h
 
 
 class _MONITORINFO(ctypes.Structure):
@@ -202,24 +270,7 @@ def _window_work_area(hwnd):
 
 def _default_window_rect(hwnd=None):
     """计算居中窗口化默认尺寸(物理像素, 按当前 DPI 适配, 不铺满全屏)."""
-    wx, wy, ww, wh = _window_work_area(hwnd) if hwnd else _work_area()
-    scale = 1.0
-    if hwnd:
-        try:
-            dpi = _user32.GetDpiForWindow(hwnd)
-            if dpi:
-                scale = dpi / 96.0
-        except Exception:
-            pass
-    min_w = min(int(860 * scale), max(400, ww - 40))
-    min_h = min(int(580 * scale), max(320, wh - 40))
-    target_w = min(int(1280 * scale), int(ww * 0.82))
-    target_h = min(int(820 * scale), int(wh * 0.84))
-    w = max(min_w, target_w)
-    h = max(min_h, target_h)
-    x = wx + max(0, (ww - w) // 2)
-    y = wy + max(0, (wh - h) // 2)
-    return x, y, w, h
+    return _calc_window_rect(hwnd, _saved_window_size())
 
 
 def _apply_window_corner(hwnd, rounded=True):
@@ -230,6 +281,36 @@ def _apply_window_corner(hwnd, rounded=True):
         dwmapi.DwmSetWindowAttribute(wt.HWND(hwnd), 33, ctypes.byref(pref), ctypes.sizeof(pref))
     except Exception:
         pass
+
+
+def _enable_taskbar_minimize(hwnd):
+    """为无边框(FormBorderStyle.None)主窗口补齐 WS_MINIMIZEBOX | WS_SYSMENU.
+
+    Windows 任务栏在前台点击应用图标时, 仅对具备 WS_MINIMIZEBOX 的窗口发送 SC_MINIMIZE;
+    不附加 WS_CAPTION/WS_BORDER, 保持纯无边框外观与圆角不变.
+    """
+    if not hwnd or sys.platform != "win32":
+        return
+    try:
+        GWL_STYLE = -16
+        WS_MINIMIZEBOX = 0x00020000
+        WS_THICKFRAME = 0x00040000
+        WS_SYSMENU = 0x00080000
+        SWP_FLAGS = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020
+        get_long = getattr(_user32, "GetWindowLongPtrW", None) or _user32.GetWindowLongW
+        set_long = getattr(_user32, "SetWindowLongPtrW", None) or _user32.SetWindowLongW
+        get_long.argtypes = (wt.HWND, ctypes.c_int)
+        get_long.restype = ctypes.c_ssize_t
+        set_long.argtypes = (wt.HWND, ctypes.c_int, ctypes.c_ssize_t)
+        set_long.restype = ctypes.c_ssize_t
+        style = int(get_long(hwnd, GWL_STYLE))
+        # 同时移除 WS_THICKFRAME 防止原生边框拖拽无级缩放
+        want = (style | WS_MINIMIZEBOX | WS_SYSMENU) & ~WS_THICKFRAME
+        if want != style:
+            set_long(hwnd, GWL_STYLE, want)
+            _user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FLAGS)
+    except Exception as e:
+        _log("启用任务栏点击最小化样式失败: %s" % e)
 
 
 def _find_main_form():
@@ -494,6 +575,7 @@ def _tray_restore_watch():
             continue
         if not _user32.IsIconic(h) and _user32.IsWindowVisible(h):
             _taskbar_tab(h, True)
+            _enable_taskbar_minimize(h)
             break
     _tray["restore_watch"] = False
 
@@ -516,6 +598,7 @@ def _tray_show():
     _user32.ShowWindow(h, SW_RESTORE)
     _user32.ShowWindow(h, SW_SHOW)
     _taskbar_tab(h, True)  # 恢复任务栏按钮
+    _enable_taskbar_minimize(h)
     _user32.SetForegroundWindow(h)
     _user32.BringWindowToTop(h)
 
@@ -1964,28 +2047,8 @@ class Api:
         return {"maximized": False}
 
     def start_resize(self, hit):
-        """触发无边框窗口边缘/四角原生缩放(HTLEFT=10..HTBOTTOMRIGHT=17)."""
-        h = _find_hwnd()
-        if not h or _WIN_STATE.get("maximized"):
-            return
-        try:
-            hit_code = int(hit)
-        except (TypeError, ValueError):
-            return
-        if hit_code not in (10, 11, 12, 13, 14, 15, 16, 17):
-            return
-        pt = wt.POINT()
-        _user32.GetCursorPos(ctypes.byref(pt))
-        lparam = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
-
-        def _do():
-            try:
-                _user32.ReleaseCapture()
-                _user32.SendMessageW(h, 0x00A1, hit_code, lparam)  # WM_NCLBUTTONDOWN
-            except Exception:
-                pass
-
-        _ui_begin_invoke(_do)
+        """已禁止主窗口无级调节尺寸."""
+        return
 
     def toggle_maximize(self):
         """切换窗口最大化(铺满当前显示器工作区, 避开任务栏)与还原."""
@@ -2010,6 +2073,50 @@ class Api:
             _apply_window_corner(h, True)
             _WIN_STATE["maximized"] = False
         return {"maximized": bool(_WIN_STATE["maximized"])}
+
+    def apply_window_size(self, cfg=None):
+        """按设置应用主窗口尺寸(支持预设与自定义宽高)并居中显示."""
+        h = _find_hwnd()
+        if not h:
+            return {"ok": False}
+        x, y, w, hh = _calc_window_rect(h, cfg)
+        scale = _window_dpi_scale(h)
+        _, _, ww, wh = _window_work_area(h)
+        _user32.SetWindowPos(h, 0, x, y, w, hh, 0x0004)  # NOZORDER
+        _apply_window_corner(h, True)
+        _WIN_STATE["maximized"] = False
+        _WIN_STATE["restore_rect"] = (x, y, w, hh)
+        return {
+            "ok": True,
+            "maximized": False,
+            "width": int(round(w / scale)),
+            "height": int(round(hh / scale)),
+            "work_width": int(round(ww / scale)),
+            "work_height": int(round(wh / scale)),
+        }
+
+    def window_size_info(self):
+        """返回当前主窗口逻辑尺寸与屏幕可用工作区范围."""
+        h = _find_hwnd()
+        scale = _window_dpi_scale(h)
+        _, _, ww, wh = _window_work_area(h) if h else _work_area()
+        cur_w = cur_h = 0
+        if h:
+            r = wt.RECT()
+            if _user32.GetWindowRect(h, ctypes.byref(r)):
+                cur_w = r.right - r.left
+                cur_h = r.bottom - r.top
+        if cur_w <= 0 or cur_h <= 0:
+            _, _, cur_w, cur_h = _calc_window_rect(h)
+        return {
+            "ok": True,
+            "width": int(round(cur_w / scale)),
+            "height": int(round(cur_h / scale)),
+            "work_width": int(round(ww / scale)),
+            "work_height": int(round(wh / scale)),
+            "scale": round(scale, 2),
+            "maximized": bool(_WIN_STATE.get("maximized")),
+        }
 
     def reclaim_memory(self, force=False, gentle=False):
         """前端主动请求回收; force=True 时执行与 60 秒定时相同的完整清理(gentle=True 避免清掉正在播放的媒体管线)."""
@@ -3748,7 +3855,7 @@ def main():
             y=iy,
             min_size=(860, 580),
             frameless=True,
-            resizable=True,
+            resizable=False,
             easy_drag=False,
             hidden=False,
             background_color="#12121a",
@@ -3777,6 +3884,7 @@ def main():
                         _WIN_STATE["restore_rect"] = (x, y, w, hh)
                         _user32.SetWindowPos(h, 0, x, y, w, hh, 0x0004)  # NOZORDER
                         _apply_window_corner(h, True)
+                        _ui_begin_invoke(lambda _h=h: _enable_taskbar_minimize(_h))
                         positioned = True
                     if not smtc.status().get("started"):
                         ok = smtc.init_window(h, window)

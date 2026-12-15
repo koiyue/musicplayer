@@ -506,6 +506,13 @@
       <label class="watch-field">房间密码
         <input id="watch-room-create-password" type="password" maxlength="64" placeholder="选填" autocomplete="new-password">
       </label>
+      <label class="watch-field hidden" id="watch-room-media-mode-row">房间类型
+        <select id="watch-room-media-mode" data-ui-select>
+          <option value="all" selected>都可以（音乐 + 视频）</option>
+          <option value="music">仅音乐</option>
+          <option value="video">仅视频</option>
+        </select>
+      </label>
       <label class="watch-field">房间人数上限
         <input id="watch-room-member-limit" type="number" min="0" max="20" step="1" value="0" required aria-describedby="watch-room-limit-hint">
         <small id="watch-room-limit-hint">0 为自适应，最多 20 人（含房主）</small>
@@ -533,6 +540,14 @@
         <input id="watch-room-name-input" maxlength="32" required placeholder="输入服务器名称">
         <button type="submit">修改名称</button>
       </form>
+      <div id="watch-room-media-mode-box" class="watch-row hidden">
+        <label for="watch-room-active-media-mode">房间类型</label>
+        <select id="watch-room-active-media-mode" aria-label="房间类型" data-ui-select>
+          <option value="all">都可以（音乐 + 视频）</option>
+          <option value="music">仅音乐</option>
+          <option value="video">仅视频</option>
+        </select>
+      </div>
       <div id="watch-room-node-switch" class="watch-row hidden">
         <label for="watch-room-active-node">中继节点</label>
         <select id="watch-room-active-node" aria-label="中继节点" data-ui-select></select>
@@ -761,6 +776,8 @@
       <button type="button" class="watch-mini-btn primary" id="watch-app-update">检查更新</button>
     </div>
     <div id="watch-update-banner" class="watch-update-banner hidden" style="margin-top:8px;"></div>
+  </div>
+  <div class="mobile-settings-foot">
     <div id="settings-status" role="status"></div>
     <div class="login-actions"><button id="settings-save" type="button" class="primary">保存</button></div>
   </div>

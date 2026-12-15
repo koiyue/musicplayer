@@ -781,6 +781,9 @@ async function loadHome(nocache) {
   if (src === "bilibili") {
     return loadRecommend({ mode: "feed" }, "个性推荐", !!nocache);
   }
+  if (src === "douyin") {
+    return loadDouyinFeedView(!!nocache);
+  }
   if (src === "douyu") {
     return loadDouyuLiveView();
   }
@@ -790,8 +793,8 @@ async function loadHome(nocache) {
   try {
     const homeReq = api("/api/home?source=" + encodeURIComponent(src) + "&limit=30" +
       (nocache ? "&nocache=1" : ""));
-    // 网易云/QQ 默认展示每日推荐(歌单外的歌曲列表)
-    const dailyReq = (src === "netease" || src === "qq") ? fetchDaily(src) : Promise.resolve([]);
+    // 网易云/QQ/咪咕 默认展示每日推荐(歌单外的歌曲列表)
+    const dailyReq = (src === "netease" || src === "qq" || src === "migu") ? fetchDaily(src) : Promise.resolve([]);
     const [j, daily] = await Promise.all([homeReq, dailyReq]);
     if (state.view !== view) return;
     if (Array.isArray(j.songs) && j.songs.length) {
@@ -1081,7 +1084,7 @@ async function loadMoreHistory() {
     if (list) {
       const baseIdx = state.viewSongs.length;
       state.viewSongs.push(...fresh);
-      list.insertAdjacentHTML("beforeend", fresh.map((s, idx) => rowHtml(s, baseIdx + idx)).join(""));
+      list.insertAdjacentHTML("beforeend", fresh.map((s, idx) => biliHistRowHtml(s, baseIdx + idx)).join(""));
       markRows();
     }
   }
@@ -1370,12 +1373,163 @@ async function loadDouyuLiveView() {
   }
 }
 
+const mobDouyinCache = { songs: [], nextIndex: 1, ended: false, at: 0 };
+let mobDouyinFeedCtx = null;
+
+function douyinCardHtml(s, i) {
+  const cov = coverUrl(s.cover);
+  const dur = s.duration ? fmt(s.duration) : "";
+  const author = (s.artist || "").trim() || "抖音作者";
+  return '<div class="row dy-card" data-i="' + i + '">' +
+    '<div class="dy-cover"' + (cov ? ' style="background-image:url(\'' + esc(cov) + '\')"' : "") + ">" +
+    (cov ? "" : '<span class="dy-cov-ph">♪</span>') +
+    (dur ? '<span class="dy-dur">' + esc(dur) + "</span>" : "") +
+    "</div>" +
+    '<div class="dy-meta">' +
+    '<div class="dy-title">' + esc(s.title || "抖音视频") + "</div>" +
+    '<div class="dy-sub"><span>@' + esc(author) + "</span>" +
+    '<button class="bc-more" type="button" data-card-more="' + i + '" aria-label="更多操作">' + BC_IC_MORE + "</button>" +
+    "</div></div></div>";
+}
+
+function renderDouyinFeedDom(songs, canLoadMore) {
+  state.viewSongs = songs.slice();
+  const bodyHtml = songs.length
+    ? '<div class="list douyin-cards">' + songs.map(douyinCardHtml).join("") + "</div>" +
+      (canLoadMore ? '<div class="loading list-foot" id="list-foot">上滑加载更多</div>' : "")
+    : '<div class="loading">暂无抖音推荐，可点击刷新或在上方粘贴抖音分享链接直达</div>';
+  $("view").innerHTML =
+    '<section class="section section-douyin-cards">' +
+    '<div class="sec-head"><h3>抖音 · 推荐</h3>' +
+    '<button class="sec-refresh" id="mob-dy-refresh" type="button">↻ 刷新</button></div>' +
+    '<form class="dy-resolve-bar" id="mob-dy-resolve-form">' +
+    '<input id="mob-dy-resolve-input" type="text" placeholder="粘贴抖音视频链接或分享口令直达播放…" autocomplete="off">' +
+    '<button type="submit" class="watch-mini-btn primary">直达</button></form>' +
+    bodyHtml + "</section>";
+  const rf = $("mob-dy-refresh");
+  if (rf) rf.onclick = () => loadDouyinFeedView(true);
+  const form = $("mob-dy-resolve-form");
+  if (form) {
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const inp = $("mob-dy-resolve-input");
+      const text = (inp && inp.value || "").trim();
+      if (!text) { toast("请先粘贴抖音分享链接或口令"); return; }
+      toast("正在解析抖音链接…", 1500);
+      try {
+        const j = await api("/api/douyin/resolve?text=" + encodeURIComponent(text));
+        const song = j.song || ((j.songs || [])[0]);
+        if (!song) { toast(j.error || "未能解析该抖音链接"); return; }
+        if (inp) inp.value = "";
+        mobDouyinFeedCtx = null;
+        playFrom([song], 0);
+      } catch (err) {
+        toast("解析失败：" + err);
+      }
+    };
+  }
+  markRows();
+}
+
+async function loadDouyinFeedView(nocache) {
+  const view = state.view = { type: "douyinfeed", src: "douyin", nextIndex: 1, loading: false, ended: false };
+  notifyBack();
+  if (!nocache && mobDouyinCache.songs.length && (Date.now() - mobDouyinCache.at) < BILI_FEED_CACHE_TTL) {
+    view.nextIndex = mobDouyinCache.nextIndex;
+    view.ended = mobDouyinCache.ended;
+    renderDouyinFeedDom(mobDouyinCache.songs, !view.ended);
+    return;
+  }
+  $("view").innerHTML = '<div class="loading">抖音推荐加载中…</div>';
+  try {
+    const j = await api("/api/douyin/feed?limit=20&index=1");
+    if (state.view !== view) return;
+    const songs = uniqueSongs(j.songs || []);
+    view.nextIndex = j.next_index || 2;
+    view.ended = !songs.length;
+    mobDouyinCache.songs = songs.slice();
+    mobDouyinCache.nextIndex = view.nextIndex;
+    mobDouyinCache.ended = view.ended;
+    mobDouyinCache.at = Date.now();
+    renderDouyinFeedDom(songs, !view.ended);
+  } catch (e) {
+    if (state.view !== view) return;
+    renderDouyinFeedDom([], false);
+    toast("抖音推荐加载失败：" + e);
+  }
+}
+
+async function loadMoreDouyinFeed() {
+  const v = state.view;
+  if (!v || v.type !== "douyinfeed" || v.src !== "douyin" || v.loading || v.ended) return;
+  v.loading = true;
+  setListFoot("正在加载更多抖音视频…");
+  let j;
+  try { j = await api("/api/douyin/feed?limit=20&index=" + (v.nextIndex || 2)); } catch (e) {
+    v.loading = false;
+    setListFoot("加载失败，点击重试");
+    return;
+  }
+  if (state.view !== v) return;
+  v.loading = false;
+  const seen = new Set(state.viewSongs.map(songKey));
+  const fresh = (j.songs || []).filter((s) => !seen.has(songKey(s)));
+  v.nextIndex = j.next_index || ((v.nextIndex || 2) + 1);
+  if (fresh.length) {
+    const list = document.querySelector("#view .douyin-cards");
+    if (list) {
+      const baseIdx = state.viewSongs.length;
+      state.viewSongs.push(...fresh);
+      list.insertAdjacentHTML("beforeend", fresh.map((s, idx) => douyinCardHtml(s, baseIdx + idx)).join(""));
+      trimMobileBiliView(list, BILI_LIST_MAX);
+      markRows();
+    }
+    mobDouyinCache.songs = state.viewSongs.slice();
+    mobDouyinCache.nextIndex = v.nextIndex;
+    mobDouyinCache.at = Date.now();
+  }
+  if (!fresh.length) {
+    v.ended = true;
+    mobDouyinCache.ended = true;
+    setListFoot("没有更多视频了");
+  } else {
+    setListFoot("上滑加载更多");
+  }
+}
+
+async function extendMobileDouyinForPlayback() {
+  const ctx = mobDouyinFeedCtx;
+  if (!ctx || ctx.loading || ctx.ended) return;
+  ctx.loading = true;
+  try {
+    const j = await api("/api/douyin/feed?limit=20&index=" + (ctx.nextIndex || 2));
+    if (mobDouyinFeedCtx !== ctx) return;
+    const raw = j.songs || [];
+    ctx.nextIndex = j.next_index || ((ctx.nextIndex || 2) + 1);
+    const seen = new Set(state.queue.map(songKey));
+    const fresh = raw.filter((s) => !seen.has(songKey(s)));
+    if (fresh.length) {
+      for (const s of fresh) state.queue.push(s);
+      trimMobileBiliQueue(BILI_LIST_MAX);
+      mobDouyinCache.songs = uniqueSongs(mobDouyinCache.songs.concat(fresh)).slice(-BILI_LIST_MAX);
+      mobDouyinCache.nextIndex = ctx.nextIndex;
+      mobDouyinCache.at = Date.now();
+      markRows();
+    }
+    if (!raw.length) ctx.ended = true;
+  } catch (e) {}
+  finally {
+    ctx.loading = false;
+  }
+}
+
 function loadMoreCurrentView() {
   const v = state.view;
   if (!v || v.loading || v.ended) return;
   if (v.type === "live" && (v.src === "bilibili" || v.src === "douyu") && window.BiliLive) {
     return window.BiliLive.loadMoreDirectory();
   }
+  if (v.src === "douyin" && v.type === "douyinfeed") return loadMoreDouyinFeed();
   if (v.src !== "bilibili") return;
   if (v.type === "recommend") return loadMoreRecommend();
   if (v.type === "history") return loadMoreHistory();
@@ -1582,8 +1736,15 @@ async function doSearch(kw, srcOverride) {
   $("sinput").value = kw;
   $("sresults").innerHTML = '<div class="loading">搜索中…</div>';
   try {
-    const j = await api("/api/search?source=" + encodeURIComponent(src) +
-      "&keyword=" + encodeURIComponent(kw) + "&limit=40");
+    let j;
+    if (src === "douyin" && /(?:https?:\/\/|douyin\.com|iesdouyin\.com)/i.test(kw)) {
+      const r = await api("/api/douyin/resolve?text=" + encodeURIComponent(kw));
+      const one = r.song || ((r.songs || [])[0]);
+      j = one ? { songs: [one] } : { songs: [], error: r.error || "未能解析该抖音链接" };
+    } else {
+      j = await api("/api/search?source=" + encodeURIComponent(src) +
+        "&keyword=" + encodeURIComponent(kw) + "&limit=40");
+    }
     if (revision !== searchRevision) return;
     const songs = uniqueSongs(j.songs || []);
     const seasons = src === "bilibili" ? (j.seasons || []) : [];
@@ -1838,14 +1999,17 @@ function playView(i) {
   const ctx = (v && v.type === "recommend" && v.src === "bilibili" &&
     ["feed", "hot", "short"].includes(v.mode || "feed"))
     ? { mode: v.mode || "feed", pn: v.pn || 1, loading: false, ended: !!v.ended }
-    : null;
+    : (v && v.type === "douyinfeed" && v.src === "douyin")
+      ? { douyin: true, nextIndex: v.nextIndex || 2, loading: false, ended: !!v.ended }
+      : null;
   playFrom(state.viewSongs, i, ctx);
 }
 function playFrom(list, index, biliCtx) {
   if (!list[index]) return;
   if (window.WatchRoom?.beforePlay(list[index], list, true)) return;
   clearUpSpaceState();
-  mobBiliFeedCtx = (biliCtx && ["feed", "hot", "short"].includes(biliCtx.mode)) ? biliCtx : null;
+  mobBiliFeedCtx = (biliCtx && !biliCtx.douyin && ["feed", "hot", "short"].includes(biliCtx.mode)) ? biliCtx : null;
+  mobDouyinFeedCtx = (biliCtx && biliCtx.douyin) ? biliCtx : null;
   state.queue = list.slice();
   loadTrack(index, true);
 }
@@ -1873,6 +2037,7 @@ function loadTrack(i, playing, showPlayer = true) {
   if (s && s.source === "bilibili") {
     if (upSpaceState && i >= state.queue.length - 2) extendUpSpaceQueue();
     else if (mobBiliFeedCtx && i >= state.queue.length - 2) extendMobileBiliForPlayback();
+    else if (mobDouyinFeedCtx && s.source === "douyin" && i >= state.queue.length - 2) extendMobileDouyinForPlayback();
   }
   resumePending = null;
   lastPosition = 0;
@@ -2271,6 +2436,10 @@ function openSongMenu(s, play) {
     const cv = state.view;
     labels.push("从该云歌单移除");
     actions.push(() => removeFromCloudList(cv, s));
+  }
+  if (state.view && state.view.type === "history" && state.view.src === "bilibili") {
+    labels.push("删除该条历史记录");
+    actions.push(() => deleteMobileBiliHistory(s));
   }
   openMenu(s.title || "歌曲", labels, actions);
 }
@@ -2760,6 +2929,13 @@ $("view").addEventListener("click", (e) => {
   if (card) {
     const sec = state.homeCards[Number(card.dataset.si)];
     if (sec) openCard(sec[1][Number(card.dataset.ci)]);
+    return;
+  }
+  const bhDel = e.target.closest("[data-bili-hist-del]");
+  if (bhDel) {
+    const idx = Number(bhDel.dataset.biliHistDel);
+    const s = state.viewSongs[idx];
+    if (s) deleteMobileBiliHistory(s);
     return;
   }
   const cardMore = e.target.closest("[data-card-more]");
@@ -3438,10 +3614,12 @@ const danmakuLayer = $("video-danmaku");
 const danmakuForm = $("video-danmaku-form");
 const danmakuInput = $("video-danmaku-input");
 const danmakuToggle = $("video-danmaku-toggle");
-const videoDanmaku = {song: null, request: null, items: [], index: 0, time: -1, mode: "full"};
+const videoDanmaku = {song: null, request: null, items: [], index: 0, time: -1, mode: "full", scrollLanes: [], fixedLanes: {}};
 
 function resetVideoDanmaku() {
   videoDanmaku.time = -1;
+  videoDanmaku.scrollLanes = [];
+  videoDanmaku.fixedLanes = {};
   danmakuLayer.replaceChildren();
 }
 function applyVideoDanmakuMode() {
@@ -3502,41 +3680,88 @@ async function loadVideoDanmaku(song) {
     }
   } catch (error) {}
 }
-function showVideoDanmaku(item) {
-  if (videoDanmaku.mode === "off" || videoInBackground || danmakuLayer.childElementCount >= 24) return;
-  const width = danmakuLayer.clientWidth;
+let _mobileDmMeasureCtx = null;
+let _mobileDmMeasureFont = "";
+function measureMobileDmWidth(text, fontPx) {
+  const s = String(text || "");
+  if (!s) return 0;
+  try {
+    if (!_mobileDmMeasureCtx) {
+      const cv = document.createElement("canvas");
+      _mobileDmMeasureCtx = cv.getContext("2d");
+    }
+    if (_mobileDmMeasureCtx) {
+      const f = "600 " + fontPx + "px sans-serif";
+      if (_mobileDmMeasureFont !== f) {
+        _mobileDmMeasureCtx.font = f;
+        _mobileDmMeasureFont = f;
+      }
+      return Math.ceil(_mobileDmMeasureCtx.measureText(s).width) + 6;
+    }
+  } catch (e) {}
+  return Math.ceil(s.length * fontPx * 0.9) + 6;
+}
+function showVideoDanmaku(item, ctx) {
+  const curCount = ctx ? ctx.count : danmakuLayer.childElementCount;
+  if (videoDanmaku.mode === "off" || videoInBackground || curCount >= 24) return false;
+  const width = ctx ? ctx.width : danmakuLayer.clientWidth;
+  const height = ctx ? ctx.height : danmakuLayer.clientHeight;
   const laneHeight = 22;
-  const available = Math.floor(danmakuLayer.clientHeight / laneHeight);
+  const available = Math.floor(height / laneHeight);
   const lanes = Math.min(12, videoDanmaku.mode === "half" ? Math.floor(available / 2) : available);
-  if (!width || !lanes) return;
+  if (!width || !lanes) return false;
+  const nowMs = ctx ? ctx.nowMs : performance.now();
+  const scrollLanes = videoDanmaku.scrollLanes;
+  if (scrollLanes.length < lanes) {
+    while (scrollLanes.length < lanes) scrollLanes.push(0);
+  }
+  const fixedLanes = videoDanmaku.fixedLanes;
   const scrolling = item.mode !== 4 && item.mode !== 5;
-  const occupied = new Set([...danmakuLayer.children].filter((element) => {
-    if (!scrolling || !element.classList.contains("scrolling")) return true;
-    const elapsed = element.getAnimations()[0]?.currentTime ?? 0;
-    return elapsed < Number(element.dataset.release);
-  }).map((element) => Number(element.dataset.lane)));
-  let lane = item.mode === 4 ? lanes - 1 : 0;
-  while (lane >= 0 && lane < lanes && occupied.has(lane)) lane += item.mode === 4 ? -1 : 1;
-  if (lane < 0 || lane >= lanes) return;
+  const fs = Math.min(18, Math.max(13, (item.size || 25) * .7));
+  let lane = -1;
+  if (!scrolling) {
+    const key = item.mode === 4 ? "bottom" : "top";
+    const fmap = fixedLanes[key] || (fixedLanes[key] = {});
+    if (item.mode === 4) {
+      for (let i = lanes - 1; i >= 0; i--) {
+        if ((fmap[i] || 0) <= nowMs) { lane = i; break; }
+      }
+    } else {
+      for (let i = 0; i < lanes; i++) {
+        if ((fmap[i] || 0) <= nowMs) { lane = i; break; }
+      }
+    }
+    if (lane < 0) return false;
+    const until = nowMs + 4000;
+    fmap[lane] = until;
+    scrollLanes[lane] = Math.max(scrollLanes[lane] || 0, until);
+  } else {
+    for (let i = 0; i < lanes; i++) {
+      if ((scrollLanes[i] || 0) <= nowMs) { lane = i; break; }
+    }
+    if (lane < 0) return false;
+  }
   const element = document.createElement("div");
   element.className = "video-danmaku-item";
   element.textContent = item.text;
   element.dataset.lane = lane;
   element.style.top = lane * laneHeight + "px";
   element.style.color = "#" + ((Number(item.color ?? 16777215) >>> 0) & 0xffffff).toString(16).padStart(6, "0");
-  element.style.fontSize = Math.min(18, Math.max(13, (item.size || 25) * .7)) + "px";
+  element.style.fontSize = fs + "px";
   element.onanimationend = () => element.remove();
   if (!scrolling) {
     element.style.insetInline = "0";
     element.style.textAlign = "center";
-  } else element.classList.add("scrolling");
-  danmakuLayer.appendChild(element);
-  if (scrolling) {
-    const distance = width + element.offsetWidth;
-    element.dataset.release = (element.offsetWidth + 14) * 9;
+  } else {
+    const tw = measureMobileDmWidth(item.text, fs);
+    const distance = width + tw;
+    scrollLanes[lane] = nowMs + (tw + 14) * 9;
+    element.classList.add("scrolling");
     element.style.setProperty("--danmaku-travel", -distance + "px");
     element.style.animationDuration = distance * 9 + "ms";
   }
+  (ctx ? ctx.frag : danmakuLayer).appendChild(element);
+  return true;
 }
 function tickVideoDanmaku() {
   const {items, time, mode} = videoDanmaku;
@@ -3554,11 +3779,21 @@ function tickVideoDanmaku() {
     videoDanmaku.index = first;
   }
   videoDanmaku.time = now;
+  const width = danmakuLayer.clientWidth;
+  const height = danmakuLayer.clientHeight;
+  if (!width || !height) return;
+  const ctx = {
+    width, height,
+    nowMs: performance.now(),
+    frag: document.createDocumentFragment(),
+    count: danmakuLayer.childElementCount,
+  };
   let displayed = 0;
   while (videoDanmaku.index < items.length && items[videoDanmaku.index].time <= now) {
     const item = items[videoDanmaku.index++];
-    if (displayed++ < 8) showVideoDanmaku(item);
+    if (displayed++ < 8 && showVideoDanmaku(item, ctx)) ctx.count++;
   }
+  if (ctx.frag.childNodes.length) danmakuLayer.appendChild(ctx.frag);
 }
 function cycleVideoDanmakuMode() {
   const next = {full: "half", half: "off", off: "full"};
@@ -4386,10 +4621,11 @@ async function ensureBangumiSeasonLoaded(song) {
 function syncVideoDetailInfo(s) {
   if (!s) return;
   const isBili = s.source === "bilibili";
+  const isDouyin = s.source === "douyin";
   const isBg = isBangumiSong(s);
   $("vd-up-row")?.classList.toggle("hidden", isBg);
   $("vd-bangumi-row")?.classList.toggle("hidden", !isBg);
-  $("video-layout-btn")?.classList.toggle("hidden", isBg);
+  $("video-layout-btn")?.classList.toggle("hidden", isBg || isDouyin);
   if (isBg) {
     const sid = String(s.extra?.season_id || "").trim();
     const cached = sid ? bangumiSeasonCache.get(sid) : null;
@@ -4872,6 +5108,9 @@ function openVideo(song) {
       switchDetailTab("intro", true);
     }
     setVideoLayoutMode("detail", true);
+  } else if (s.source === "douyin") {
+    vdActiveTab = "intro";
+    setVideoLayoutMode("vertical", true);
   } else if (freshOpen) {
     vdActiveTab = "intro";
     switchDetailTab("intro", true);
@@ -5268,6 +5507,10 @@ function mbCurrentBiliSong() {
   const s = state.queue[state.index];
   return (s && s.source === "bilibili") ? s : null;
 }
+function mbCurrentCommentSong() {
+  const s = state.queue[state.index];
+  return (s && (s.source === "bilibili" || s.source === "douyin")) ? s : null;
+}
 function mbPaintStats(st) {
   const liked = !!(st && st.liked);
   const coined = !!(st && st.coined);
@@ -5335,15 +5578,28 @@ function mbCmtTarget() {
 }
 async function syncMobileBiliForSong(s) {
   const isBili = !!(s && s.source === "bilibili");
+  const isDouyin = !!(s && s.source === "douyin");
   $("mb-actions").classList.toggle("hidden", !isBili);
   for (const el of document.querySelectorAll(".vrail-bili")) {
-    el.classList.toggle("hidden", !isBili);
+    if (el.id === "mb-cmt") el.classList.toggle("hidden", !(isBili || isDouyin));
+    else el.classList.toggle("hidden", !isBili);
   }
   if (!isBili) {
-    mb.song = null;
+    mb.song = isDouyin ? s : null;
     mb.stat = null;
+    mb.cmtFor = null;
+    mb.relFor = null;
     paintVideoUpFollow(false, false, false);
-    closeMobileBiliPanel();
+    if (!isDouyin) {
+      closeMobileBiliPanel();
+    } else {
+      closeMobileRelPanel();
+      closeMobileCoinPanel();
+      const dyCnt = Number(s.extra && s.extra.comment_count || 0);
+      if ($("mb-cmt-n")) $("mb-cmt-n").textContent = dyCnt ? mbFmtCount(dyCnt) : "评论";
+      if ($("mb-cmt-total")) $("mb-cmt-total").textContent = dyCnt ? mbFmtCount(dyCnt) : "";
+      if (!$("mb-cmt-mask").classList.contains("hidden")) mbLoadComments(false);
+    }
     if ($("vd-rel-list")) $("vd-rel-list").innerHTML = "";
     return;
   }
@@ -5380,11 +5636,14 @@ async function syncMobileBiliForSong(s) {
   }
 }
 function openMobileCmtPanel() {
-  const s = mbCurrentBiliSong();
+  const s = mbCurrentCommentSong();
   if (!s) return;
+  const isDouyin = s.source === "douyin";
   closeMobileRelPanel();
   closeMobileCoinPanel();
   closeVideoSettings();
+  $("mb-sort")?.classList.toggle("hidden", isDouyin);
+  $("mb-cmt-input")?.classList.toggle("hidden", isDouyin);
   $("mb-cmt-mask").classList.remove("hidden");
   if (!mb.cmtFor || songKey(mb.cmtFor) !== songKey(s) || !$("mb-cmt-list").querySelector(".mb-cmt-item")) {
     mbLoadComments(false);
@@ -5592,11 +5851,12 @@ function mbRenderCmtEl(c) {
   return el;
 }
 async function mbLoadComments(more) {
-  const s = mbCurrentBiliSong();
+  const s = mbCurrentCommentSong();
   if (!s || (more && (mb.loading || mb.end))) return;
+  const isDouyin = s.source === "douyin";
   const reqId = ++mb.cmtReqId, sort = mb.sort, page = more ? mb.page + 1 : 1;
   const nextCur = more ? Number(mb.nextCursor || 0) : 0;
-  const current = () => reqId === mb.cmtReqId && mbCurrentBiliSong() === s && mb.sort === sort;
+  const current = () => reqId === mb.cmtReqId && mbCurrentCommentSong() === s && (isDouyin || mb.sort === sort);
   mb.loading = true;
   const list = mbCmtTarget().list;
   if (!list) { mb.loading = false; return; }
@@ -5608,17 +5868,56 @@ async function mbLoadComments(more) {
     mb.end = false;
   }
   try {
-    const curParam = "&sort=" + sort + "&page=" + page + "&next=" + nextCur;
-    const url = window.WatchRoom?.isMember()
-      ? WatchRoom.metadata("comments", s) + curParam
-      : "/api/bili/comments?id=" + encodeURIComponent(s.id) +
-        "&extra=" + encodeURIComponent(JSON.stringify(s.extra || {})) +
-        curParam;
+    let url;
+    if (isDouyin) {
+      const curParam = "&cursor=" + nextCur + "&count=20";
+      url = window.WatchRoom?.isMember()
+        ? WatchRoom.metadata("comments", s) + curParam
+        : "/api/douyin/comments?id=" + encodeURIComponent(s.id) + curParam;
+    } else {
+      const curParam = "&sort=" + sort + "&page=" + page + "&next=" + nextCur;
+      url = window.WatchRoom?.isMember()
+        ? WatchRoom.metadata("comments", s) + curParam
+        : "/api/bili/comments?id=" + encodeURIComponent(s.id) +
+          "&extra=" + encodeURIComponent(JSON.stringify(s.extra || {})) +
+          curParam;
+    }
     const j = await api(url);
     if (!current()) return;
     if (j.error) throw new Error(j.error);
     mb.cmtFor = s;
     mb.page = page;
+    if (isDouyin) {
+      mb.nextCursor = Number(j.cursor || 0);
+      if (j.total != null && $("mb-cmt-total")) $("mb-cmt-total").textContent = mbFmtCount(j.total);
+      const items = j.comments || [];
+      if (!more) { list.innerHTML = ""; mb.items = []; mb.seenRpids = new Set(); }
+      const seen = mb.seenRpids || (mb.seenRpids = new Set());
+      let added = 0;
+      for (const c of items) {
+        const cid = String(c.id || c.cid || (c.user + "|" + c.text));
+        if (seen.has(cid)) continue;
+        seen.add(cid);
+        added++;
+        const el = document.createElement("div");
+        el.className = "mb-cmt-item";
+        const av = c.avatar ? coverUrl(c.avatar) : "";
+        const timeStr = c.time ? mbCmtTime(c.time) : "";
+        const likeStr = c.likes ? mbFmtCount(c.likes) : "";
+        el.innerHTML =
+          (av ? '<img class="mb-cmt-av" src="' + esc(av) + '" alt="" onerror="this.style.visibility=\'hidden\'">' : '<div class="mb-cmt-av"></div>') +
+          '<div class="mb-cmt-body">' +
+          '<div class="mb-cmt-u">' + esc(c.user || "抖音用户") + "</div>" +
+          '<div class="mb-cmt-t">' + esc(c.text || "") + "</div>" +
+          '<div class="mb-cmt-ops"><span>' + esc(timeStr) + "</span>" +
+          (likeStr ? '<span>♥ ' + esc(likeStr) + "</span>" : "") +
+          "</div></div>";
+        list.appendChild(el);
+      }
+      if (!seen.size && !more) list.innerHTML = '<div class="mb-empty">' + esc(j.error || "暂无评论") + "</div>";
+      mb.end = !j.has_more || (more && added === 0);
+      return;
+    }
     mb.nextCursor = Number(j.next || 0);
     if (j.my_mid) mb.myMid = String(j.my_mid);
     const items = j.comments || [];
@@ -5636,7 +5935,7 @@ async function mbLoadComments(more) {
     if (!mb.items.length && !more) list.innerHTML = '<div class="mb-empty">暂无评论</div>';
     mb.end = !!(j.is_end || j.cursor) || (more && added === 0) || (more && !mb.nextCursor);
   } catch (e) {
-    if (current() && !more) list.innerHTML = '<div class="mb-empty">评论加载失败</div>';
+    if (current() && !more) list.innerHTML = '<div class="mb-empty">' + esc(e.message || "评论加载失败") + "</div>";
   } finally {
     if (reqId === mb.cmtReqId) mb.loading = false;
   }
@@ -6446,6 +6745,8 @@ async function loadKaraoke(s) {
   karaoke.lines = [];
   karaoke.active = -1;
   karaoke.romajiFor = "";
+  karaoke.isForeign = false;
+  karaoke.hasOfficialRoma = false;
   karaoke.userScroll = 0;
   $("karaoke-song").textContent = s.title || "未在播放";
   $("karaoke-artist").textContent =
@@ -6472,6 +6773,8 @@ async function loadKaraoke(s) {
     try {
       j = await api("/api/lyrics?source=" + encodeURIComponent(s.source) +
         "&id=" + encodeURIComponent(s.id) +
+        "&title=" + encodeURIComponent(s.title || "") +
+        "&artist=" + encodeURIComponent(s.artist || "") +
         "&extra=" + encodeURIComponent(JSON.stringify(s.extra || {})));
     } catch (e) {
       j = { error: "歌词加载失败" };
@@ -6489,24 +6792,41 @@ async function loadKaraoke(s) {
     setKaraokeTools();
     return;
   }
-  // 翻译按时间戳对齐到主歌词行
+  // 翻译与官方音译按时间戳对齐到主歌词行(官方 romalrc 能准确还原日文汉字读音)
   const tr = {};
   parseLRC(j.tlyric || "").forEach((x) => { tr[Math.round(x.t * 10)] = x.text; });
+  const romaLines = parseLRC(j.romalrc || "");
+  const isForeign = lines.some((l) => /[\u3040-\u30ff\uac00-\ud7af\u1100-\u11ff]/.test(l.text || ""));
+  const matchNear = (arr, t) => {
+    if (!arr.length) return "";
+    let best = null, bestDiff = 0.65;
+    for (let k = 0; k < arr.length; k++) {
+      const d = Math.abs(arr[k].t - t);
+      if (d < bestDiff) { bestDiff = d; best = arr[k].text; }
+    }
+    return best || "";
+  };
+  karaoke.isForeign = isForeign;
+  karaoke.hasOfficialRoma = isForeign && romaLines.length > 0;
   karaoke.lines = lines.map((l) => ({
-    t: l.t, text: l.text, tr: tr[Math.round(l.t * 10)] || "", ro: "",
+    t: l.t,
+    text: l.text,
+    tr: tr[Math.round(l.t * 10)] || "",
+    ro: isForeign && romaLines.length ? matchNear(romaLines, l.t) : "",
   }));
   box.innerHTML = karaoke.lines.map((l, i) =>
     '<div class="kl-line" data-i="' + i + '"><span class="kt">' + esc(l.text) + "</span>" +
-    '<span class="kro"></span><span class="ktr">' + esc(l.tr) + "</span></div>").join("");
+    '<span class="kro">' + esc(l.ro) + '</span><span class="ktr">' + esc(l.tr) + "</span></div>").join("");
   syncKaraoke(true);
   const bridge = romajiBridge();
-  if (karaoke.showRomaji && bridge) ensureRomaji(bridge);
+  if (karaoke.showRomaji && isForeign && bridge) ensureRomaji(bridge);
   setKaraokeTools();
 }
 
 function setKaraokeTools() {
   const hasTr = karaoke.lines.some((l) => !!l.tr);
-  const hasRo = karaoke.lines.length > 0 && !!romajiBridge();
+  const hasRo = karaoke.lines.length > 0 && !!karaoke.isForeign &&
+    (karaoke.hasOfficialRoma || !!romajiBridge());
   const box = $("karaoke-lyrics");
   box.classList.toggle("show-trans", karaoke.showTrans && hasTr);
   box.classList.toggle("show-romaji", karaoke.showRomaji && hasRo);
@@ -6514,17 +6834,20 @@ function setKaraokeTools() {
   $("karaoke-romaji").classList.toggle("on", karaoke.showRomaji && hasRo);
 }
 
-// 音译: 用原生 ICU 把汉字/假名/谚文转成拼音/罗马音, 每首只生成一次
+// 音译: 优先使用服务端官方 romalrc(日文汉字读音准确); 缺失行回退到原生假名/谚文转写, 不支持中文歌曲音译
 function ensureRomaji(bridge) {
   const song = karaoke.song;
-  if (!song) return;
+  if (!song || !karaoke.isForeign) return;
   const key = songKey(song);
   if (karaoke.romajiFor === key) return;
   const els = document.querySelectorAll("#karaoke-lyrics .kro");
   karaoke.lines.forEach((l, i) => {
-    if (l.ro) return;
+    if (l.ro) {
+      if (els[i]) els[i].textContent = l.ro;
+      return;
+    }
     let ro = "";
-    if (/[^\x00-\x7f]/.test(l.text)) {
+    if (bridge && /[\u3040-\u30ff\uac00-\ud7af\u1100-\u11ff]/.test(l.text)) {
       try { ro = String(bridge.transliterate(l.text) || "").trim(); } catch (e) { ro = ""; }
     }
     l.ro = ro;
@@ -6578,9 +6901,16 @@ $("karaoke-trans").addEventListener("click", () => {
 });
 $("karaoke-romaji").addEventListener("click", () => {
   if (!karaoke.lines.length) return;
+  if (!karaoke.isForeign) {
+    toast("仅支持日韩等外语歌曲音译");
+    return;
+  }
   const bridge = romajiBridge();
-  if (!bridge) { toast("当前环境不支持音译"); return; }
-  if (!karaoke.showRomaji) ensureRomaji(bridge);
+  if (!karaoke.hasOfficialRoma && !bridge) {
+    toast("这首歌暂无音译");
+    return;
+  }
+  if (!karaoke.showRomaji && bridge) ensureRomaji(bridge);
   karaoke.showRomaji = !karaoke.showRomaji;
   setKaraokeTools();
 });
@@ -6720,6 +7050,101 @@ async function openLocalList(i) {
   renderList(songs, p.name || "我的歌单");
 }
 
+let mobBiliHistPaused = false;
+
+async function deleteMobileBiliHistory(s) {
+  if (!s) return;
+  const ex = s.extra || {};
+  try {
+    const r = await fetch("/api/bili/history/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-MH-Token": TOKEN },
+      body: JSON.stringify({
+        kid: ex.hist_kid || "",
+        aid: ex.aid || 0,
+        bvid: s.id || "",
+        business: ex.hist_business || "archive",
+      }),
+    });
+    const j = await r.json();
+    if (!j || !j.ok) { toast((j && j.error) || "删除失败"); return; }
+    const k = songKey(s);
+    const idx = state.viewSongs.findIndex((x) => songKey(x) === k);
+    if (idx >= 0) {
+      state.viewSongs.splice(idx, 1);
+      const listEl = document.querySelector("#view .list");
+      if (listEl && listEl.children[idx]) listEl.children[idx].remove();
+      if (listEl) {
+        Array.from(listEl.children).forEach((el, i) => {
+          el.dataset.i = String(i);
+          const idxEl = el.querySelector(".idx");
+          if (idxEl) idxEl.textContent = String(i + 1);
+          const db = el.querySelector("[data-bili-hist-del]");
+          if (db) db.dataset.biliHistDel = String(i);
+        });
+      }
+    }
+    toast("已删除该条历史记录");
+    if (!state.viewSongs.length) loadHistoryView();
+  } catch (e) {
+    toast("删除失败");
+  }
+}
+
+async function clearMobileBiliHistory() {
+  const ok = window.MusicHubControls?.confirm
+    ? await window.MusicHubControls.confirm("确定要清空全部哔哩哔哩观看历史吗？该操作不可恢复。", {
+      title: "清空历史记录", okText: "确认清空", cancelText: "取消", danger: true,
+    })
+    : window.confirm("确定要清空全部哔哩哔哩观看历史吗？");
+  if (!ok) return;
+  try {
+    const r = await fetch("/api/bili/history/clear", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-MH-Token": TOKEN },
+      body: "{}",
+    });
+    const j = await r.json();
+    if (!j || !j.ok) { toast((j && j.error) || "清空失败"); return; }
+    toast("已清空哔哩哔哩观看历史");
+    loadHistoryView();
+  } catch (e) {
+    toast("清空失败");
+  }
+}
+
+async function toggleMobileBiliHistPause(btn) {
+  const next = !mobBiliHistPaused;
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch("/api/bili/history/shadow", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-MH-Token": TOKEN },
+      body: JSON.stringify({ paused: next }),
+    });
+    const j = await r.json();
+    if (!j || !j.ok) { toast((j && j.error) || "操作失败"); return; }
+    mobBiliHistPaused = !!j.paused;
+    if (btn) btn.textContent = mobBiliHistPaused ? "恢复记录" : "暂停记录";
+    toast(mobBiliHistPaused ? "已暂停记录 B 站观看历史" : "已恢复记录 B 站观看历史");
+  } catch (e) {
+    toast("操作失败");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function biliHistRowHtml(s, i) {
+  const cov = coverUrl(s.cover);
+  return '<div class="row" data-i="' + i + '">' +
+    '<div class="idx">' + (i + 1) + "</div>" +
+    '<div class="cov"' + (cov ? ' style="background-image:url(\'' + esc(cov) + '\')"' : "") + ">" +
+    (cov ? "" : "♪") + "</div>" +
+    '<div class="info"><div class="t">' + esc(s.title || "未命名") + vipTag(s) + "</div>" +
+    '<div class="s">' + esc((s.artist || "未知") + (s.duration ? " · " + fmt(s.duration) : "")) + "</div></div>" +
+    '<button class="bili-hist-del" type="button" data-bili-hist-del="' + i + '" aria-label="删除历史">✕</button></div>';
+}
+
 async function loadHistoryView() {
   const src = state.source;
   const view = state.view = {
@@ -6735,18 +7160,44 @@ async function loadHistoryView() {
   const path = src === "bilibili" ? "/api/bili/history" : "/api/douyin/history";
   const j = await api(path + "?limit=30");
   if (state.view !== view) return;
-  const songs = j.songs || [];
+  const songs = uniqueSongs(j.songs || []);
   if (src === "bilibili") {
     if (j.cursor) view.cursor = j.cursor;
     view.ended = !j.has_more;
+    state.viewSongs = songs;
+    const foot = !view.ended && songs.length ? '<div class="loading list-foot" id="list-foot">上滑加载更多</div>' : "";
+    $("view").innerHTML = '<section class="section">' +
+      '<div class="sec-head"><h3>哔哩哔哩 · 历史</h3>' +
+      '<div class="bili-hist-ops">' +
+      '<button type="button" class="sec-refresh" id="mob-bh-pause">暂停记录</button>' +
+      '<button type="button" class="sec-refresh danger" id="mob-bh-clear">清空</button>' +
+      '<button type="button" class="sec-refresh" id="mob-bh-refresh">↻</button>' +
+      "</div></div>" +
+      (songs.length ? '<div class="list">' + songs.map(biliHistRowHtml).join("") + "</div>" + foot
+        : '<div class="loading">' + esc(j.error || "暂无播放历史") + "</div>") +
+      "</section>";
+    const pb = $("mob-bh-pause");
+    if (pb) pb.onclick = () => toggleMobileBiliHistPause(pb);
+    const cb = $("mob-bh-clear");
+    if (cb) cb.onclick = clearMobileBiliHistory;
+    const rb = $("mob-bh-refresh");
+    if (rb) rb.onclick = loadHistoryView;
+    markRows();
+    api("/api/bili/history/shadow").then((st) => {
+      if (state.view !== view || !st || !st.ok) return;
+      mobBiliHistPaused = !!st.paused;
+      const b = $("mob-bh-pause");
+      if (b) b.textContent = mobBiliHistPaused ? "恢复记录" : "暂停记录";
+    }).catch(() => {});
+    return;
   }
   if (!songs.length) {
     $("view").innerHTML = '<div class="loading">' + esc(j.error || "暂无播放历史") + "</div>";
     return;
   }
   renderList(songs, (SRC_NAME[src] || src) + " · 播放历史", {
-    noCount: src === "bilibili",
-    canLoadMore: src === "bilibili" && !view.ended,
+    noCount: false,
+    canLoadMore: false,
   });
 }
 

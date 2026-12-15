@@ -722,10 +722,10 @@ class DesktopLyrics:
             # 全部呈现经由 UpdateLayeredWindow 原子提交, 从根本上消除闪烁。
             if not self._create_gdi():
                 return
-            # 10 FPS 心跳(100ms): 逐像素合成整窗位图较重, 10 FPS 已足够卡拉OK平滑
-            user32.SetTimer(hwnd, self._timer_id, 100, None)
             self._ready.set()
             if self._enabled:
+                # 10 FPS 心跳(100ms): 仅在桌面歌词启用时运行, 隐藏状态不空转重绘
+                user32.SetTimer(hwnd, self._timer_id, 100, None)
                 user32.ShowWindow(hwnd, _SW_SHOWNOACTIVATE)
             else:
                 user32.ShowWindow(hwnd, _SW_HIDE)

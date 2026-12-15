@@ -978,6 +978,31 @@
     dmPumpTimer = null;
   }
 
+  let dmMeasureCtx = null;
+  let dmMeasureFont = "";
+  function measureLiveDmWidth(text, isSelf) {
+    const s = String(text || "");
+    const rootScale = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--font-scale")) || 1;
+    const px = window.innerWidth <= 820 ? 15 : Math.max(12, Math.round(19 * rootScale));
+    let w = 0;
+    try {
+      if (!dmMeasureCtx) {
+        const cv = document.createElement("canvas");
+        dmMeasureCtx = cv.getContext("2d");
+      }
+      if (dmMeasureCtx) {
+        const f = "600 " + px + "px sans-serif";
+        if (dmMeasureFont !== f) {
+          dmMeasureCtx.font = f;
+          dmMeasureFont = f;
+        }
+        w = dmMeasureCtx.measureText(s).width;
+      }
+    } catch (e) {}
+    if (!w) w = s.length * px * 0.9;
+    return Math.ceil(w) + (isSelf ? 24 : 8);
+  }
+
   function tryEmitScreenDanmaku(item) {
     if (dmMode === "off") return true;
     const layer = q("blive-dm-layer");
@@ -993,15 +1018,9 @@
       : Math.max(rowH * 3, H - 60);
     const rows = Math.max(2, Math.floor(usableH / rowH));
 
-    // 先离线测量真实文本宽度, 再做严格物理防追尾/防重叠轨道选择
-    const span = document.createElement("span");
-    span.className = "blive-dm-item" + (item.self ? " self" : "");
-    span.textContent = item.type === "sc" ? ("[SC ¥" + (item.price || 0) + "] " + item.text) : item.text;
-    span.style.color = item.self ? "#ffffff" : (item.color || "#ffffff");
-    span.style.visibility = "hidden";
-    span.style.top = "-999px";
-    layer.appendChild(span);
-    const w = Math.ceil(span.offsetWidth || 100);
+    // 使用离屏 Canvas 估算宽度并提前挑选轨道, 彻底避免发射弹幕时触发强制同步回流
+    const txt = item.type === "sc" ? ("[SC ¥" + (item.price || 0) + "] " + item.text) : item.text;
+    const w = measureLiveDmWidth(txt, !!item.self);
 
     // 同一屏幕宽度下采用恒定匀速 speed (px/s), 从根源杜绝快慢弹幕半路追尾
     const speed = Math.max(105, Math.min(185, (W + 180) / 7.5));
@@ -1025,7 +1044,6 @@
 
     if (picked < 0) {
       // 所有轨道均被占用: 拒绝硬塞重叠, 交回队列等待空轨
-      span.remove();
       return false;
     }
 
@@ -1038,13 +1056,15 @@
       endAt: now + dur * 1000,
     };
 
+    const span = document.createElement("span");
+    span.className = "blive-dm-item moving" + (item.self ? " self" : "");
+    span.textContent = txt;
+    span.style.color = item.self ? "#ffffff" : (item.color || "#ffffff");
     span.style.top = (8 + picked * rowH) + "px";
-    span.style.visibility = "";
-    span.style.transition = "transform " + dur.toFixed(2) + "s linear";
-    // 强制触发一次初始布局确保从右侧外顺滑进入
-    void span.offsetWidth;
-    span.style.transform = "translate3d(-" + dist + "px, 0, 0)";
-    setTimeout(() => { span.remove(); }, Math.round(dur * 1000) + 180);
+    span.style.setProperty("--blive-dm-dist", dist + "px");
+    span.style.animationDuration = dur.toFixed(2) + "s";
+    span.onanimationend = () => span.remove();
+    layer.appendChild(span);
     return true;
   }
 

@@ -108,17 +108,22 @@ def use_cookie(ck, on_update=None):
             _cookie_override.on_update = prev_cb
 
 
+def local_cookie_snapshot():
+    """读取本机磁盘上的 QQ Cookie 快照(纯读, 不受 use_cookie 覆盖影响, 不触发自动续期)."""
+    ck = secure_store.load_json(COOKIE_FILE)
+    if not isinstance(ck, dict) or not (ck.get("uin") or any(ck.get(k) for k in _UIN_ALIASES)):
+        return {}
+    ck = _with_uin(ck)
+    return {k: str(v) for k, v in ck.items() if k in _SHARE_CK_KEYS and v}
+
+
 def export_cookie():
     if not hasattr(_cookie_override, "value"):
         try:
             maybe_auto_refresh(force=False)
         except Exception:
             pass
-    ck = secure_store.load_json(COOKIE_FILE)
-    if not isinstance(ck, dict) or not (ck.get("uin") or any(ck.get(k) for k in _UIN_ALIASES)):
-        return {}
-    ck = _with_uin(ck)
-    return {k: str(v) for k, v in ck.items() if k in _SHARE_CK_KEYS and v}
+    return local_cookie_snapshot()
 
 
 def _load_cookie():
@@ -277,7 +282,10 @@ def _save_cookie(ck):
     return True
 
 
-def _key_create_time(ck):
+def cookie_created_ts(ck):
+    """提取 Cookie 字典内记录的签发/刷新时间戳(不回退文件 mtime, 用于跨端新旧对比)."""
+    if not isinstance(ck, dict):
+        return 0
     for k in ("musickeyCreateTime", "psrf_musickey_createtime", "_last_refresh_at", "_saved_at"):
         v = ck.get(k)
         if v:
@@ -287,10 +295,19 @@ def _key_create_time(ck):
                     return ts
             except (TypeError, ValueError):
                 pass
-    try:
-        return int(os.path.getmtime(COOKIE_FILE))
-    except OSError:
-        return 0
+    return 0
+
+
+def _key_create_time(ck):
+    ts = cookie_created_ts(ck)
+    if ts > 0:
+        return ts
+    if not hasattr(_cookie_override, "value"):
+        try:
+            return int(os.path.getmtime(COOKIE_FILE))
+        except OSError:
+            return 0
+    return 0
 
 
 def _needs_proactive_refresh(ck):
@@ -597,6 +614,47 @@ def refresh_cookie(force=False):
             except Exception:
                 pass
     return res
+
+
+def sync_if_newer(incoming_qq):
+    """当一起看房间内同账号 QQ Cookie 拥有更新的签发时间戳时, 同步回写本机 qq_cookie.json.
+
+    严格校验 uin 一致且 incoming 时间戳严格更大, 避免串号或旧凭证反向覆盖, 也不回呼钩子防止循环推送.
+    """
+    if not isinstance(incoming_qq, dict) or not any(incoming_qq.get(k) for k in _KEY_KEYS):
+        return False
+    inc_uin = _uin_of(incoming_qq).lstrip("0")
+    inc_ts = cookie_created_ts(incoming_qq)
+    if not inc_uin or inc_ts <= 0:
+        return False
+    with _REFRESH_LOCK:
+        local_ck = secure_store.load_json(COOKIE_FILE)
+        if not isinstance(local_ck, dict) or not local_ck:
+            return False
+        loc_uin = _uin_of(local_ck).lstrip("0")
+        if not loc_uin or loc_uin != inc_uin:
+            return False
+        loc_ts = cookie_created_ts(local_ck)
+        if inc_ts <= loc_ts:
+            return False
+        merged = dict(local_ck)
+        for k in _SHARE_CK_KEYS:
+            v = incoming_qq.get(k)
+            if v:
+                merged[k] = str(v)
+        k_val = str(merged.get("qqmusic_key") or merged.get("qm_keyst") or "")
+        if k_val:
+            merged["qqmusic_key"] = k_val
+            merged["qm_keyst"] = k_val
+        now_ts = int(time.time())
+        merged["_last_refresh_at"] = now_ts
+        merged["_saved_at"] = now_ts
+        secure_store.save_json(COOKIE_FILE, merged)
+        new_fp = _cookie_fp(merged)
+        with _CHECK_LOCK:
+            _CHECK_CACHE.update({"fp": new_fp, "ts": time.monotonic(), "expired": False})
+            _REFRESH_FAIL.update({"fp": "", "ts": 0.0})
+    return True
 
 
 def maybe_auto_refresh(force=False):
@@ -981,7 +1039,7 @@ def search(keyword, limit=30, page=1):
         out.append(song("qq", t.get("songmid") or t.get("id"), t.get("songname"),
                         singers, t.get("albumname", ""), t.get("interval", 0),
                         _cover(t.get("albummid")),
-                        extra={"vip": vip, "media_mid": t.get("media_mid") or "",
+                        extra={"vip": vip, "media_mid": t.get("strMediaMid") or t.get("media_mid") or "",
                                "songid": t.get("songid") or t.get("id") or ""}))
     total = song_data.get("totalnum") or song_data.get("totalcount") or song_data.get("sum") or None
     total = int(total) if total else None
@@ -1367,10 +1425,21 @@ def get_playlist(ref, quick=False):
         out.append(song("qq", t.get("songmid") or t.get("id"), t.get("songname"),
                         singers, t.get("albumname", ""), t.get("interval", 0),
                         _cover(t.get("albummid")),
-                        extra={"vip": vip, "media_mid": t.get("media_mid") or "",
+                        extra={"vip": vip, "media_mid": t.get("strMediaMid") or t.get("media_mid") or "",
                                "songid": t.get("songid") or t.get("id") or ""}))
     return {"songs": out}
 
+
+_SONG_FILE_CACHE = {}
+_SONG_FILE_LOCK = threading.Lock()
+_SONG_FILE_TTL = 3600
+_QQ_SIZE_KEYS = {
+    "RS01": ("size_hires",),
+    "F000": ("size_flac",),
+    "M800": ("size_320mp3",),
+    "M500": ("size_128mp3",),
+    "C400": ("size_96aac", "size_48aac", "size_192aac"),
+}
 
 _QQ_QUALITY_PLAN = {
     "standard": (("C400", "m4a", "standard"), ("M500", "mp3", "higher")),
@@ -1381,8 +1450,84 @@ _QQ_QUALITY_PLAN = {
 }
 
 
+def _song_file_info(mid, ck_s="", uin_s="0", gk_i=None):
+    """查询 track_info.file 的真实 media_mid 与各档位文件大小 (带内存缓存).
+
+    QQ 歌单/搜索接口常缺失 strMediaMid 或与 media_mid 不一致, 且 CgiGetVkey 对
+    size_flac=0 的曲目仍可能签出返回 404 的链接, 故在此做精确档位解析与过滤.
+    """
+    key = str(mid or "").strip()
+    if not key:
+        return {}
+    now = time.monotonic()
+    with _SONG_FILE_LOCK:
+        hit = _SONG_FILE_CACHE.get(key)
+        if hit and now - hit[0] < _SONG_FILE_TTL:
+            return hit[1]
+    if gk_i is None:
+        gk_i = _gtk_login() if ck_s else _gtk()
+    data = {
+        "songinfo": {
+            "module": "music.pf_song_detail_svr",
+            "method": "get_song_detail_yqq",
+            "param": {"song_mid": key},
+        },
+        "comm": {"uin": uin_s or "0", "format": "json", "ct": 24, "cv": 0},
+    }
+    url = ("https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&g_tk=%d&loginUin=%s"
+           "&hostUin=0&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json"
+           "&needNewCode=0&data=%s" % (gk_i, uin_s or "0", urllib.parse.quote(json.dumps(data))))
+    info = {}
+    try:
+        j = http_get(url, headers=_headers(ck_s) if ck_s else QQ_HEADERS, timeout=6, attempts=1)
+        track = ((j.get("songinfo") or {}).get("data") or {}).get("track_info") or {}
+        f = track.get("file") or {}
+        if isinstance(f, dict) and f:
+            sizes = {}
+            for k in ("size_hires", "size_flac", "size_320mp3", "size_128mp3", "size_96aac", "size_48aac", "size_192aac"):
+                if k in f and f[k] is not None:
+                    try:
+                        sizes[k] = int(f[k])
+                    except (TypeError, ValueError):
+                        pass
+            info = {
+                "media_mid": str(f.get("media_mid") or track.get("mid") or "").strip(),
+                "sizes": sizes,
+            }
+    except Exception:
+        info = {}
+    if info:
+        with _SONG_FILE_LOCK:
+            if len(_SONG_FILE_CACHE) >= 1024:
+                oldest = sorted(_SONG_FILE_CACHE.items(), key=lambda kv: kv[1][0])[:256]
+                for old_k, _ in oldest:
+                    _SONG_FILE_CACHE.pop(old_k, None)
+            _SONG_FILE_CACHE[key] = (now, info)
+    return info
+
+
+def _filter_plan_by_sizes(plan, sizes):
+    if not sizes:
+        return plan
+    kept = []
+    for item in plan:
+        pre = item[0]
+        keys = _QQ_SIZE_KEYS.get(pre) or ()
+        if not keys:
+            kept.append(item)
+            continue
+        has_known = any(k in sizes for k in keys)
+        if not has_known:
+            if pre == "C400":
+                kept.append(item)
+            continue
+        if any(sizes.get(k, 0) > 0 for k in keys):
+            kept.append(item)
+    return tuple(kept) if kept else plan
+
+
 def get_stream(s, quality="exhigh"):
-    """CgiGetVkey: 按目标音质一次请求多档位 filename, 取首个可用 purl 实现自动向下兼容."""
+    """CgiGetVkey: 先解析真实 media_mid 与有效档位, 再按目标音质一次请求多档位 filename."""
     mid = str(s["id"])
     extra = s.get("extra") or {}
     mmid = str(extra.get("media_mid") or mid)
@@ -1410,25 +1555,36 @@ def get_stream(s, quality="exhigh"):
         ck_s = _cookie_str()
         uin_s = _uin()
         gk_i = _gtk_login() if ck_s else _gtk()
-        fns = ["%s%s.%s" % (pre, mmid, ext) for pre, ext, _ in plan]
+        finfo = _song_file_info(mid, ck_s, uin_s, gk_i)
+        real_mmid = str(finfo.get("media_mid") or mmid or mid)
+        active_plan = _filter_plan_by_sizes(plan, finfo.get("sizes") or {})
+        fns = ["%s%s.%s" % (pre, real_mmid, ext) for pre, ext, _ in active_plan]
         j = _query_vkey(fns, ck_s, uin_s, gk_i)
         d = (j.get("req_0") or {}).get("data") or {}
         items = d.get("midurlinfo") or []
-        sip = d.get("sip") or []
-        base = sip[0] if sip and sip[0] else "http://dl.stream.qqmusic.qq.com/"
+        sip = [b for b in (d.get("sip") or []) if b]
+        base = sip[0] if sip else "http://dl.stream.qqmusic.qq.com/"
         for idx, it in enumerate(items):
             purl = (it or {}).get("purl") or ""
             if purl:
-                got_q = plan[idx][2] if idx < len(plan) else q
-                return {"url": base + purl, "headers": h_out, "quality": got_q}, ck_s, d
+                got_q = active_plan[idx][2] if idx < len(active_plan) else q
+                res_obj = {"url": base + purl, "headers": h_out, "quality": got_q}
+                backups = [b + purl for b in sip[1:] if b != base]
+                if backups:
+                    res_obj["backup_urls"] = backups
+                return res_obj, ck_s, d
         j2 = _query_vkey(None, ck_s, uin_s, gk_i)
         d2 = (j2.get("req_0") or {}).get("data") or {}
         items2 = d2.get("midurlinfo") or []
         purl2 = items2[0].get("purl") if items2 else ""
         if purl2:
-            sip2 = d2.get("sip") or []
-            base2 = sip2[0] if sip2 and sip2[0] else "http://dl.stream.qqmusic.qq.com/"
-            return {"url": base2 + purl2, "headers": h_out, "quality": "standard"}, ck_s, d2
+            sip2 = [b for b in (d2.get("sip") or []) if b]
+            base2 = sip2[0] if sip2 else "http://dl.stream.qqmusic.qq.com/"
+            res_obj2 = {"url": base2 + purl2, "headers": h_out, "quality": "standard"}
+            backups2 = [b + purl2 for b in sip2[1:] if b != base2]
+            if backups2:
+                res_obj2["backup_urls"] = backups2
+            return res_obj2, ck_s, d2
         return None, ck_s, d
 
     try:
@@ -1459,7 +1615,9 @@ def hq_purl(songmid, quality="M800"):
     ck = _cookie_str()
     uin = _uin()
     gk = _gtk_login() if ck else _gtk()
-    name = "%s%s.%s" % (quality, mid, "flac" if quality.startswith("F") else "mp3")
+    finfo = _song_file_info(mid, ck, uin, gk)
+    mmid = str(finfo.get("media_mid") or mid)
+    name = "%s%s.%s" % (quality, mmid, "flac" if quality.startswith("F") else "mp3")
     data = {"req_0": {"module": "vkey.GetVkeyServer", "method": "CgiGetVkey",
                       "param": {"guid": guid, "songmid": [mid], "songtype": [0],
                                 "filename": [name], "uin": uin,

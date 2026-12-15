@@ -330,6 +330,30 @@
       </div>
     </div>
 
+    <div class="set-group" id="set-group-window">
+      <h4>窗口设置</h4>
+      <div class="set-row">
+        <label for="set-win-preset">窗口尺寸</label>
+        <select id="set-win-preset" data-ui-select>
+          <option value="default">默认自适应</option>
+          <option value="compact">紧凑（1000 × 680）</option>
+          <option value="standard">标准（1200 × 780）</option>
+          <option value="wide">宽屏（1366 × 840）</option>
+          <option value="large">大屏（1600 × 960）</option>
+          <option value="custom">自定义尺寸</option>
+        </select>
+      </div>
+      <div class="set-row" id="row-win-custom">
+        <label>自定义宽高</label>
+        <div class="set-win-dims">
+          <input type="number" id="set-win-width" min="860" max="3840" step="10" placeholder="宽 (860-3840)">
+          <span class="set-win-sep">×</span>
+          <input type="number" id="set-win-height" min="580" max="2160" step="10" placeholder="高 (580-2160)">
+        </div>
+      </div>
+      <p class="set-hint" id="set-win-hint">主窗口已禁止拖拽缩放，可在此选择预设或输入自定义宽高（范围 860–3840 × 580–2160，超出屏幕时自动适配）。</p>
+    </div>
+
     <div class="set-group">
       <h4>音乐音质</h4>
       <div class="set-row">
@@ -736,6 +760,13 @@
       <label class="watch-field">房间密码
         <input id="watch-room-create-password" type="password" maxlength="64" placeholder="选填" autocomplete="new-password">
       </label>
+      <label class="watch-field hidden" id="watch-room-media-mode-row">房间类型
+        <select id="watch-room-media-mode" data-ui-select>
+          <option value="all" selected>都可以（音乐 + 视频）</option>
+          <option value="music">仅音乐</option>
+          <option value="video">仅视频</option>
+        </select>
+      </label>
       <label class="watch-field">房间人数上限
         <input id="watch-room-member-limit" type="number" min="0" max="20" step="1" value="0" required aria-describedby="watch-room-limit-hint">
         <small id="watch-room-limit-hint">0 为自适应，最多 20 人（含房主）</small>
@@ -763,6 +794,14 @@
         <input id="watch-room-name-input" maxlength="32" required placeholder="输入服务器名称">
         <button class="go-btn ghost" type="submit">修改名称</button>
       </form>
+      <div id="watch-room-media-mode-box" class="set-row hidden">
+        <label for="watch-room-active-media-mode">房间类型</label>
+        <select id="watch-room-active-media-mode" aria-label="房间类型" data-ui-select>
+          <option value="all">都可以（音乐 + 视频）</option>
+          <option value="music">仅音乐</option>
+          <option value="video">仅视频</option>
+        </select>
+      </div>
       <div id="watch-room-node-switch" class="set-row hidden">
         <label for="watch-room-active-node">中继节点</label>
         <select id="watch-room-active-node" aria-label="中继节点" data-ui-select></select>

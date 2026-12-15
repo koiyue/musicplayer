@@ -359,10 +359,15 @@ def history(limit=30, max_id=0, view_at=0, business=""):
             cover = it["covers"][0]
         if cover.startswith("//"):
             cover = "https:" + cover
+        biz = str(h.get("business") or "archive")
+        oid = h.get("oid") or it.get("aid")
         extra = {
-            "aid": h.get("oid") or it.get("aid"),
+            "aid": oid,
             "cid": h.get("cid"),
             "page": h.get("page") or 1,
+            "hist_business": biz,
+            "hist_kid": ("%s_%s" % (biz, oid)) if oid else "",
+            "view_at": int(it.get("view_at") or 0),
         }
         if h.get("epid"):
             extra["ep_id"] = h.get("epid")
@@ -379,6 +384,98 @@ def history(limit=30, max_id=0, view_at=0, business=""):
     empty_msg = "没有更多观看历史" if (max_v > 0 or view_v > 0) else "暂无观看历史"
     return {"songs": out, "cursor": next_cursor, "has_more": has_more,
             "error": "" if out else empty_msg}
+
+
+def history_shadow_status():
+    """查询哔哩哔哩观看历史是否处于暂停状态(需登录)."""
+    ck = _load_cookie()
+    if not ck.get("SESSDATA"):
+        return {"ok": False, "paused": False, "error": "请先登录哔哩哔哩"}
+    _ensure_buvid()
+    try:
+        j = http_get(API + "/x/v2/history/shadow", headers=_headers(), timeout=8)
+    except Exception as e:
+        return {"ok": False, "paused": False, "error": str(e)}
+    if j.get("code") != 0:
+        return {"ok": False, "paused": False, "error": j.get("message") or ("查询失败(code=%s)" % j.get("code"))}
+    return {"ok": True, "paused": bool(j.get("data"))}
+
+
+def set_history_shadow(paused):
+    """暂停或恢复哔哩哔哩观看历史记录(需登录: SESSDATA + bili_jct)."""
+    ck = _load_cookie()
+    if not ck.get("SESSDATA") or not ck.get("bili_jct"):
+        return {"ok": False, "error": "请先登录哔哩哔哩"}
+    _ensure_buvid()
+    want = bool(paused)
+    h = _headers()
+    h["Origin"] = "https://www.bilibili.com"
+    h["Referer"] = "https://www.bilibili.com/account/history"
+    try:
+        j = http_post(API + "/x/v2/history/shadow/set", data={
+            "switch": "true" if want else "false",
+            "csrf": ck["bili_jct"],
+        }, headers=h)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    if j.get("code") != 0:
+        return {"ok": False, "error": j.get("message") or ("设置失败(code=%s)" % j.get("code"))}
+    return {"ok": True, "paused": want}
+
+
+def delete_history(kid="", aid=0, bvid="", business="archive"):
+    """删除单条哔哩哔哩观看历史(需登录: SESSDATA + bili_jct)."""
+    ck = _load_cookie()
+    if not ck.get("SESSDATA") or not ck.get("bili_jct"):
+        return {"ok": False, "error": "请先登录哔哩哔哩"}
+    _ensure_buvid()
+    k = str(kid or "").strip()
+    if not k:
+        oid = str(aid or "").strip()
+        if not oid and bvid:
+            try:
+                vj = http_get(API + "/x/web-interface/view?bvid=" + urllib.parse.quote(str(bvid)),
+                              headers=_headers(), timeout=6)
+                oid = str(((vj.get("data") or {}).get("aid")) or "")
+            except Exception:
+                oid = ""
+        if oid:
+            k = "%s_%s" % (str(business or "archive").strip() or "archive", oid)
+    if not k:
+        return {"ok": False, "error": "无法识别该历史记录项"}
+    h = _headers()
+    h["Origin"] = "https://www.bilibili.com"
+    h["Referer"] = "https://www.bilibili.com/account/history"
+    try:
+        j = http_post(API + "/x/v2/history/delete", data={
+            "kid": k,
+            "csrf": ck["bili_jct"],
+        }, headers=h)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    if j.get("code") != 0:
+        return {"ok": False, "error": j.get("message") or ("删除失败(code=%s)" % j.get("code"))}
+    return {"ok": True, "kid": k}
+
+
+def clear_history():
+    """清空全部哔哩哔哩观看历史(需登录: SESSDATA + bili_jct)."""
+    ck = _load_cookie()
+    if not ck.get("SESSDATA") or not ck.get("bili_jct"):
+        return {"ok": False, "error": "请先登录哔哩哔哩"}
+    _ensure_buvid()
+    h = _headers()
+    h["Origin"] = "https://www.bilibili.com"
+    h["Referer"] = "https://www.bilibili.com/account/history"
+    try:
+        j = http_post(API + "/x/v2/history/clear", data={
+            "csrf": ck["bili_jct"],
+        }, headers=h)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    if j.get("code") != 0:
+        return {"ok": False, "error": j.get("message") or ("清空失败(code=%s)" % j.get("code"))}
+    return {"ok": True}
 
 
 def new_qr():

@@ -39,7 +39,32 @@ _MANIFEST_FORMAT = "galaxveil-relays-v1"
 _MANIFEST_ENC_KEY = hashlib.sha256(_RELAY_SEED + b":relays.json:enc:v1").digest()
 _MANIFEST_MAC_KEY = hashlib.sha256(_RELAY_SEED + b":relays.json:mac:v1").digest()
 
-SHARED_SOURCES = ("netease", "qq", "migu", "bilibili", "bilibili_live", "douyin")
+SHARED_SOURCES = ("netease", "qq", "migu", "bilibili", "bilibili_live", "douyin", "douyu", "douyu_live")
+VIDEO_SOURCES = frozenset(("bilibili", "bilibili_live", "douyin", "douyu", "douyu_live"))
+ALLOWED_MEDIA_MODES = ("all", "music", "video")
+
+
+def normalize_media_mode(value):
+    s = str(value or "all").strip().lower()
+    return s if s in ALLOWED_MEDIA_MODES else "all"
+
+
+def is_video_song(song):
+    if not isinstance(song, dict):
+        return False
+    src = str(song.get("source") or "").strip().lower()
+    if src in VIDEO_SOURCES:
+        return True
+    extra = song.get("extra") if isinstance(song.get("extra"), dict) else {}
+    return bool(extra.get("is_live") or extra.get("is_video"))
+
+
+def song_allowed_in_mode(song, mode):
+    m = normalize_media_mode(mode)
+    if m == "all":
+        return True
+    is_vid = is_video_song(song)
+    return (not is_vid) if m == "music" else is_vid
 SECRET_KEYS = (
     "headers", "cookie", "authorization", "sourceurl", "source_url",
     "audio_url", "video_url", "stream_url", "signed_url", "play_url", "playurl",
@@ -467,20 +492,26 @@ def _qq_can_refresh(ck):
     )
 
 
-def _qq_needs_refresh(ck):
-    if not _qq_can_refresh(ck):
-        return False
-    created = 0
-    for k in ("musickeyCreateTime", "psrf_musickey_createtime"):
+def _qq_created_ts(ck):
+    if not isinstance(ck, dict):
+        return 0
+    for k in ("musickeyCreateTime", "psrf_musickey_createtime", "_last_refresh_at", "_saved_at"):
         v = ck.get(k)
         if v:
             try:
                 ts = int(v)
                 if ts > 1_000_000_000:
-                    created = ts
-                    break
+                    return ts
             except (TypeError, ValueError):
                 pass
+    return 0
+
+
+def _qq_needs_refresh(ck):
+    """持久房服务端错峰续期窗口: 75% 有效期(至少提前 4 小时)或未知有效期满 16 小时, 晚于客户端(60%/12h), 尽量由在线端优先续期并同步, 离线时由服务端兜底."""
+    if not _qq_can_refresh(ck):
+        return False
+    created = _qq_created_ts(ck)
     if created <= 0:
         return True
     age = time.time() - created
@@ -489,9 +520,9 @@ def _qq_needs_refresh(ck):
     except (TypeError, ValueError):
         exp_in = 0
     if exp_in > 0:
-        threshold = max(3600, min(exp_in - 6 * 3600, int(exp_in * 0.6)))
+        threshold = max(3600, min(exp_in - 4 * 3600, int(exp_in * 0.75)))
         return age >= threshold
-    return age >= 12 * 3600
+    return age >= 16 * 3600
 
 
 def _qq_refresh_cookie_dict(ck, timeout=10):
@@ -692,6 +723,7 @@ def new_state():
         "hostOnline": True, "hostStatus": "online", "hostBuffering": False,
         "seekRevision": 0, "updatedAt": int(time.time() * 1000),
         "allowMemberControl": True, "controlEpoch": 0,
+        "mediaMode": "all",
     }
 
 
@@ -1092,6 +1124,9 @@ class PersistentRoom:
                 self.room_id, self.owner_token_hash, secrets.token_urlsafe(12), self.name[:20], is_owner=True
             )
 
+    def media_mode(self):
+        return normalize_media_mode((self.state or {}).get("mediaMode"))
+
     def directory_entry(self):
         with self.cond:
             song = self.state.get("song") or {}
@@ -1108,6 +1143,7 @@ class PersistentRoom:
                 "title": str(song.get("title") or "")[:100],
                 "persistent": True,
                 "roomType": "kook",
+                "mediaMode": self.media_mode(),
                 "onlineCount": online_cnt,
                 "memberCount": member_cnt,
                 "memberLimit": self.member_limit or MAX_MEMBERS,
@@ -1366,18 +1402,26 @@ class PersistentRoom:
         with self.cond:
             rec = self._session_locked(sid)
             if not rec or not rec["owner"]:
-                return {"ok": False, "error": "仅房间创建者可修改操作权限"}
-            allowed = body.get("allowMemberControl")
+                return {"ok": False, "error": "仅房间创建者可修改房间设置"}
+            cur_allowed = bool(self.state.get("allowMemberControl", True))
+            cur_mode = self.media_mode()
+            allowed = body.get("allowMemberControl", cur_allowed)
             if not isinstance(allowed, bool):
                 return {"ok": False, "error": "操作权限无效"}
-            if allowed != self.state.get("allowMemberControl", True):
+            raw_mode = body.get("mediaMode", cur_mode)
+            if raw_mode is not None and str(raw_mode).strip().lower() not in ALLOWED_MEDIA_MODES:
+                return {"ok": False, "error": "房间类型无效"}
+            new_mode = normalize_media_mode(raw_mode)
+            if allowed != cur_allowed or new_mode != cur_mode:
                 self.state["controlEpoch"] = int(self.state.get("controlEpoch") or 0) + 1
                 self.state["allowMemberControl"] = allowed
+                self.state["mediaMode"] = new_mode
                 self._persist_state_locked()
                 self._event_locked("watch-permissions", {})
             return {
                 "ok": True,
                 "allowMemberControl": allowed,
+                "mediaMode": new_mode,
                 "controlEpoch": self.state.get("controlEpoch", 0),
             }
 
@@ -1444,8 +1488,14 @@ class PersistentRoom:
                 if (not validate_song(song) or not isinstance(queue_in, list) or
                         len(queue_in) > MAX_SONGS or any(not validate_song(it) for it in queue_in)):
                     return {"ok": False, "error": "媒体信息无效"}
+                mode = self.media_mode()
                 clean_song = public_song(song)
-                clean_queue = [public_song(it) for it in queue_in] or [clean_song]
+                if not song_allowed_in_mode(clean_song, mode):
+                    return {"ok": False, "error": "该持久房间仅允许点播音乐" if mode == "music" else "该持久房间仅允许点播视频"}
+                clean_queue = [
+                    public_song(it) for it in queue_in
+                    if song_allowed_in_mode(it, mode)
+                ] or [clean_song]
                 idx = -1
                 for i, item in enumerate(clean_queue):
                     if (item.get("source") == clean_song.get("source") and
@@ -1602,12 +1652,38 @@ class PersistentRoom:
                 return {"ok": False, "error": "加密 Cookie 信封无效"}
             try:
                 incoming = sanitize_cookies(open_wire("upload|%s|%s" % (self.room_id, nonce), envelope))
-                if body.get("merge") and self.cookie_enc:
-                    merged = self.store.decrypt_cookies(self.room_id, self.cookie_enc) or {}
-                    merged.update(incoming)
+                existing = self.store.decrypt_cookies(self.room_id, self.cookie_enc) if self.cookie_enc else {}
+                if not isinstance(existing, dict):
+                    existing = {}
+                if body.get("merge") and existing:
+                    merged = dict(existing)
+                    for plat, inc_val in incoming.items():
+                        if plat == "qq" and isinstance(existing.get("qq"), dict) and isinstance(inc_val, dict):
+                            old_qq = existing["qq"]
+                            old_uin = _qq_uin(old_qq).lstrip("0")
+                            new_uin = _qq_uin(inc_val).lstrip("0")
+                            if old_uin and new_uin and old_uin == new_uin:
+                                old_ts = _qq_created_ts(old_qq)
+                                new_ts = _qq_created_ts(inc_val)
+                                if old_ts > 0 and new_ts <= old_ts:
+                                    continue
+                        merged[plat] = inc_val
                     cookies = sanitize_cookies(merged)
+                    if cookies == sanitize_cookies(existing):
+                        return {"ok": True, "hasCookie": bool(self.cookie_enc), "platforms": list(cookies), "unchanged": True}
                 else:
                     cookies = incoming
+                    if existing and isinstance(existing.get("qq"), dict) and isinstance(cookies.get("qq"), dict):
+                        old_qq = existing["qq"]
+                        inc_qq = cookies["qq"]
+                        old_uin = _qq_uin(old_qq).lstrip("0")
+                        new_uin = _qq_uin(inc_qq).lstrip("0")
+                        if old_uin and new_uin and old_uin == new_uin and _qq_can_refresh(old_qq):
+                            old_ts = _qq_created_ts(old_qq)
+                            new_ts = _qq_created_ts(inc_qq)
+                            if old_ts > 0 and new_ts > 0 and new_ts < old_ts:
+                                cookies = dict(cookies)
+                                cookies["qq"] = old_qq
                 cookie_enc = self.store.encrypt_cookies(self.room_id, cookies)
             except ValueError as e:
                 return {"ok": False, "error": "Cookie 校验失败: %s" % e}
@@ -1634,6 +1710,7 @@ class PersistentRoom:
             if not force and not _qq_needs_refresh(qq_ck):
                 return False
             old_uin = _qq_uin(qq_ck)
+            old_ts = _qq_created_ts(qq_ck)
             updated_qq = _qq_refresh_cookie_dict(qq_ck, timeout=10)
             if not updated_qq:
                 self._qq_refresh_fail_at = time.monotonic()
@@ -1643,9 +1720,14 @@ class PersistentRoom:
                     return False
                 latest = self.store.decrypt_cookies(self.room_id, self.cookie_enc) if self.cookie_enc else {}
                 cur_qq = latest.get("qq") if isinstance(latest, dict) else None
-                # 防止网络请求期间房主已手动更换成另一账号
-                if isinstance(cur_qq, dict) and old_uin and _qq_uin(cur_qq) != old_uin:
-                    return False
+                # 防止网络请求期间房主已手动更换成另一账号, 或客户端已同步写入更新的凭证
+                if isinstance(cur_qq, dict):
+                    if old_uin and _qq_uin(cur_qq) != old_uin:
+                        return False
+                    cur_ts = _qq_created_ts(cur_qq)
+                    new_ts = _qq_created_ts(updated_qq)
+                    if cur_ts > old_ts and cur_ts >= new_ts:
+                        return False
                 latest = dict(latest) if isinstance(latest, dict) else {}
                 latest["qq"] = updated_qq
                 cookie_enc = self.store.encrypt_cookies(self.room_id, sanitize_cookies(latest))
@@ -1977,6 +2059,7 @@ class RelayServer(ThreadingHTTPServer):
             owner_token = secrets.token_urlsafe(24)
         owner_hash = _token_hash(owner_token)
         init_state = new_state()
+        init_state["mediaMode"] = normalize_media_mode(body.get("mediaMode"))
 
         now = time.monotonic()
         with self.lock:
@@ -2011,6 +2094,7 @@ class RelayServer(ThreadingHTTPServer):
         joined = kroom.join({"nickname": body.get("nickname") or name}, force_owner=True)
         joined["ownerToken"] = owner_token
         joined["platforms"] = list(cookies)
+        joined["mediaMode"] = kroom.media_mode()
         return 200, joined
 
     def import_kook_room(self, body, peer):
@@ -2041,6 +2125,7 @@ class RelayServer(ThreadingHTTPServer):
             raw_state["hostOnline"] = True
             raw_state["hostStatus"] = "online"
             raw_state["hostBuffering"] = False
+            raw_state["mediaMode"] = normalize_media_mode(raw_state.get("mediaMode") or body.get("mediaMode"))
 
         cookie_enc = ""
         cookies = {}

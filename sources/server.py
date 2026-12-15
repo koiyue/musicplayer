@@ -369,6 +369,21 @@ def _set_stream_timeout(sock_owner, seconds=180):
         pass
 
 
+def _normalize_media_content_type(ctype, url="", data=b""):
+    """纠偏音频/视频流响应头(先魔数嗅探, 再按 URL 扩展名兜底)."""
+    sniffed = media_cache.sniff_media_type(ctype, data)
+    mime = (sniffed or "").split(";", 1)[0].strip().lower()
+    if mime.startswith(("audio/", "video/")):
+        return sniffed
+    if not mime or mime in ("application/x-www-form-urlencoded", "application/octet-stream", "binary/octet-stream"):
+        ext = os.path.splitext(urllib.parse.urlsplit(url or "").path)[1].lower()
+        if ext in AUDIO_TYPES:
+            return AUDIO_TYPES[ext]
+        if ext in (".mp4", ".m4v", ".webm"):
+            return SKIN_TYPES[ext]
+    return sniffed
+
+
 def _http_fetch_range(urls, headers, start, end, timeout=20):
     """按候选 URL 顺序拉取固定字节区间 [start, end]; 无代理时走 Keep-Alive 连接池."""
     ordered = _order_cdn_urls(urls)
@@ -380,6 +395,9 @@ def _http_fetch_range(urls, headers, start, end, timeout=20):
             try:
                 code, hdrs, data = _UPSTREAM_POOL.get_range(url, headers, start, end, timeout=timeout)
                 if code in (200, 206):
+                    nt = _normalize_media_content_type(hdrs.get("Content-Type"), url, data)
+                    if nt:
+                        hdrs["Content-Type"] = nt
                     if len(ordered) > 1:
                         _mark_slow_cdn(url, time.monotonic() - t0, len(data))
                     return code, hdrs, data
@@ -411,6 +429,9 @@ def _http_fetch_range(urls, headers, start, end, timeout=20):
                     "Content-Length": resp.headers.get("Content-Length") or "",
                 }
                 data = resp.read()
+                nt = _normalize_media_content_type(hdrs.get("Content-Type"), url, data)
+                if nt:
+                    hdrs["Content-Type"] = nt
                 if len(ordered) > 1:
                     _mark_slow_cdn(url, time.monotonic() - t0, len(data))
                 return code, hdrs, data
@@ -856,6 +877,12 @@ def _watch_cache_host_cookies(payload):
     except Exception as e:
         _watch_log("账号信封解开失败 session=%s err=%s" % (session, e))
         return False
+    if isinstance(cookies, dict) and isinstance(cookies.get("qq"), dict):
+        try:
+            if qq.sync_if_newer(cookies["qq"]):
+                _watch_log("已将房间较新的同账号 QQ Cookie 同步至本机 session=%s" % session)
+        except Exception:
+            pass
     with _watch_kook_lock:
         _watch_kook_cookies[session] = {
             "code": "",
@@ -891,7 +918,7 @@ def _kook_push_cookies_bg(sid, code, room_id, relay_url, merged_cookies):
 
 
 def _on_watch_qq_cookie_refreshed(sid, updated_qq):
-    """一起看房间内 QQ Cookie 续期成功: 立刻更新内存缓存并异步回写持久房."""
+    """一起看房间内 QQ Cookie 续期成功: 更新内存缓存、回写持久房, 若与本机同账号且更新则同步本机."""
     if not sid or not isinstance(updated_qq, dict) or not updated_qq:
         return
     push_args = None
@@ -899,6 +926,13 @@ def _on_watch_qq_cookie_refreshed(sid, updated_qq):
         rec = _watch_kook_cookies.get(str(sid))
         if isinstance(rec, dict):
             cookies = dict(rec.get("cookies") or {})
+            cur_qq = cookies.get("qq")
+            cur_uin = str(qq._uin_of(cur_qq) or "").lstrip("0") if isinstance(cur_qq, dict) else ""
+            new_uin = str(qq._uin_of(updated_qq) or "").lstrip("0")
+            cur_ts = qq.cookie_created_ts(cur_qq) if isinstance(cur_qq, dict) else 0
+            new_ts = qq.cookie_created_ts(updated_qq)
+            if cur_uin and new_uin and cur_uin == new_uin and cur_ts > new_ts > 0:
+                return
             cookies["qq"] = dict(updated_qq)
             rec["cookies"] = cookies
             code = str(rec.get("code") or "")
@@ -906,6 +940,11 @@ def _on_watch_qq_cookie_refreshed(sid, updated_qq):
             rurl = str(rec.get("relayUrl") or "")
             if code and rid:
                 push_args = (str(sid), code, rid, rurl, dict(cookies))
+    try:
+        if qq.sync_if_newer(updated_qq):
+            _watch_log("一起看续期后的同账号 QQ Cookie 已同步回本机 session=%s" % sid)
+    except Exception:
+        pass
     _watch_log("一起看 QQ Cookie 自动续期成功 session=%s" % sid)
     if push_args:
         _kook_push_cookies_bg(*push_args)
@@ -927,6 +966,10 @@ def _on_local_qq_cookie_refreshed(updated_qq):
             cur_qq = cookies.get("qq")
             cur_uin = str(qq._uin_of(cur_qq) or "").lstrip("0") if isinstance(cur_qq, dict) else ""
             if cur_uin and cur_uin == my_uin:
+                cur_ts = qq.cookie_created_ts(cur_qq) if isinstance(cur_qq, dict) else 0
+                new_ts = qq.cookie_created_ts(updated_qq)
+                if cur_ts > 0 and new_ts <= cur_ts:
+                    continue
                 cookies["qq"] = dict(updated_qq)
                 rec["cookies"] = cookies
                 code = str(rec.get("code") or "")
@@ -1147,6 +1190,26 @@ def _kook_fetch_and_cache_cookies(code, sid, media_key, room_id="", relay_url=No
             cookies = watch_relay.open_wire(ctx, env)
         except Exception:
             cookies = {}
+    push_cookies = None
+    if isinstance(cookies, dict) and isinstance(cookies.get("qq"), dict):
+        qq_ck = cookies["qq"]
+        try:
+            if qq.sync_if_newer(qq_ck):
+                _watch_log("已将持久房较新的同账号 QQ Cookie 同步至本机 sid=%s" % sid)
+        except Exception:
+            pass
+        try:
+            local_qq = qq.local_cookie_snapshot()
+        except Exception:
+            local_qq = {}
+        if local_qq:
+            room_uin = str(qq._uin_of(qq_ck) or "").lstrip("0")
+            loc_uin = str(qq._uin_of(local_qq) or "").lstrip("0")
+            if room_uin and loc_uin and room_uin == loc_uin:
+                if qq.cookie_created_ts(local_qq) > qq.cookie_created_ts(qq_ck):
+                    cookies = dict(cookies)
+                    cookies["qq"] = dict(local_qq)
+                    push_cookies = dict(cookies)
     with _watch_kook_lock:
         _watch_kook_cookies[str(sid)] = {
             "code": str(code),
@@ -1156,15 +1219,29 @@ def _kook_fetch_and_cache_cookies(code, sid, media_key, room_id="", relay_url=No
         }
     _watch_log("持久房间账号缓存 sid=%s platforms=%s"
                % (sid, ",".join(sorted(cookies)) if isinstance(cookies, dict) else "-"))
+    if push_cookies:
+        _kook_push_cookies_bg(str(sid), str(code), str(room_id or ""), str(relay_url or ""), push_cookies)
     if isinstance(cookies, dict) and isinstance(cookies.get("qq"), dict):
         qq_ck = cookies["qq"]
         if qq.can_refresh(qq_ck) and qq._needs_proactive_refresh(qq_ck):
-            def _bg_refresh(_sid=str(sid)):
+            server_may_refresh = watch_relay._qq_needs_refresh(qq_ck)
+            orig_ts = qq.cookie_created_ts(qq_ck)
+
+            def _bg_refresh(_sid=str(sid), _wait=server_may_refresh, _orig_ts=orig_ts):
                 try:
+                    if _wait:
+                        time.sleep(6.0)
+                        with _watch_kook_lock:
+                            cur_rec = _watch_kook_cookies.get(_sid)
+                            cur_qq = (cur_rec.get("cookies") or {}).get("qq") if isinstance(cur_rec, dict) else None
+                        if isinstance(cur_qq, dict):
+                            if qq.cookie_created_ts(cur_qq) > _orig_ts or not qq._needs_proactive_refresh(cur_qq):
+                                return
                     with _use_kook_cookies(_sid):
                         qq.maybe_auto_refresh(force=False)
                 except Exception:
                     pass
+
             threading.Thread(target=_bg_refresh, name="watch-qq-proactive", daemon=True).start()
     return bool(cookies)
 
@@ -1302,6 +1379,7 @@ def _fetch_node_directory(node):
                 item["onlineCount"] = int(room.get("onlineCount") or 0)
                 item["memberCount"] = int(room.get("memberCount") or item["onlineCount"] or 0)
                 item["memberLimit"] = int(room.get("memberLimit") or 20)
+                item["mediaMode"] = str(room.get("mediaMode") or "all")
                 item["hasPassword"] = bool(room.get("hasPassword"))
                 item["hasCookie"] = bool(room.get("hasCookie"))
                 otag = str(room.get("ownerTag") or "")
@@ -1911,6 +1989,45 @@ def _set_audio_quality(v):
     return _audio_quality
 
 
+_ROMALRC_CACHE = {}
+_ROMALRC_LOCK = threading.Lock()
+
+
+def _lookup_netease_romalrc(title, artist=""):
+    """为非网易云音源的日韩歌曲匹配网易云官方 romalrc(带 LRU 缓存, 失败静默返回空)."""
+    key = (str(title or "").strip().lower(), str(artist or "").strip().lower())
+    if not key[0]:
+        return ""
+    with _ROMALRC_LOCK:
+        if key in _ROMALRC_CACHE:
+            return _ROMALRC_CACHE[key]
+    rl = ""
+    try:
+        kw = (str(title).strip() + (" " + str(artist).strip() if artist else "")).strip()
+        sr = netease.search(kw, limit=5, page=1)
+        songs = (sr or {}).get("songs") or []
+        t_low = key[0]
+        cand = None
+        for it in songs:
+            it_t = str(it.get("title") or "").strip().lower()
+            if it_t == t_low or t_low in it_t or it_t in t_low:
+                cand = it
+                break
+        if not cand and songs:
+            cand = songs[0]
+        if cand and cand.get("id"):
+            ly_res = netease.get_lyrics(cand)
+            if isinstance(ly_res, dict) and ly_res.get("romalrc"):
+                rl = str(ly_res.get("romalrc") or "")
+    except Exception:
+        rl = ""
+    with _ROMALRC_LOCK:
+        if len(_ROMALRC_CACHE) >= 128:
+            _ROMALRC_CACHE.pop(next(iter(_ROMALRC_CACHE)))
+        _ROMALRC_CACHE[key] = rl
+    return rl
+
+
 def _call_get_stream(src, song, quality=None):
     q = _normalize_audio_quality(quality or _audio_quality)
     fn = src.get_stream
@@ -1920,6 +2037,29 @@ def _call_get_stream(src, song, quality=None):
     except Exception:
         pass
     return fn(song)
+
+
+_WINDOW_SIZE_PRESETS = ("default", "compact", "standard", "wide", "large", "custom")
+_WINDOW_MIN_W, _WINDOW_MAX_W = 860, 3840
+_WINDOW_MIN_H, _WINDOW_MAX_H = 580, 2160
+
+
+def _validate_window_size(ws):
+    if not isinstance(ws, dict):
+        return "windowSize:invalid_type"
+    if "preset" in ws:
+        preset = ws["preset"]
+        if not isinstance(preset, str) or preset not in _WINDOW_SIZE_PRESETS:
+            return "windowSize:invalid_preset"
+    if "width" in ws:
+        w = ws["width"]
+        if isinstance(w, bool) or not isinstance(w, int) or not (_WINDOW_MIN_W <= w <= _WINDOW_MAX_W):
+            return "windowSize:invalid_width"
+    if "height" in ws:
+        h = ws["height"]
+        if isinstance(h, bool) or not isinstance(h, int) or not (_WINDOW_MIN_H <= h <= _WINDOW_MAX_H):
+            return "windowSize:invalid_height"
+    return None
 
 
 def _validate_settings(obj):
@@ -1943,6 +2083,10 @@ def _validate_settings(obj):
             return err
     if "appearance" in obj and obj["appearance"] not in _APPEARANCE_STYLES and obj["appearance"] != "capsule":
         return "appearance:invalid_style"
+    if "windowSize" in obj:
+        err = _validate_window_size(obj["windowSize"])
+        if err:
+            return err
     if "audioQuality" in obj and str(obj["audioQuality"] or "").strip().lower() not in _AUDIO_QUALITIES:
         return "audioQuality:invalid_value"
     if "biliAnonymous" in obj and not isinstance(obj["biliAnonymous"], bool):
@@ -4065,6 +4209,11 @@ class Handler(BaseHTTPRequestHandler):
                     business=g("business") or ""))
             except Exception as e:
                 return self._send(200, {"songs": [], "has_more": False, "cursor": {}, "error": str(e)})
+        if path == "/api/bili/history/shadow":
+            try:
+                return self._send(200, bilibili.history_shadow_status())
+            except Exception as e:
+                return self._send(200, {"ok": False, "paused": False, "error": str(e)})
         if path == "/api/bili/qr":
             try:
                 png, link = bilibili.new_qr()
@@ -4530,6 +4679,7 @@ class Handler(BaseHTTPRequestHandler):
                     "roomCode": body.get("roomCode") or "",
                     "password": body.get("password") or "",
                     "memberLimit": body.get("memberLimit", 0),
+                    "mediaMode": body.get("mediaMode") or "all",
                 }
                 dev_owner_tok = _device_kook_owner_token()
                 if dev_owner_tok:
@@ -4896,6 +5046,25 @@ class Handler(BaseHTTPRequestHandler):
                     s, progress=body.get("progress", 0),
                     finished=bool(body.get("finished")),
                     started=bool(body.get("started"))))
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": str(e)})
+        if path == "/api/bili/history/delete":
+            try:
+                return self._send(200, bilibili.delete_history(
+                    kid=body.get("kid") or "",
+                    aid=body.get("aid") or 0,
+                    bvid=body.get("bvid") or body.get("id") or "",
+                    business=body.get("business") or "archive"))
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": str(e)})
+        if path == "/api/bili/history/clear":
+            try:
+                return self._send(200, bilibili.clear_history())
+            except Exception as e:
+                return self._send(200, {"ok": False, "error": str(e)})
+        if path == "/api/bili/history/shadow":
+            try:
+                return self._send(200, bilibili.set_history_shadow(bool(body.get("paused"))))
             except Exception as e:
                 return self._send(200, {"ok": False, "error": str(e)})
         if path == "/api/dl/add":
@@ -6003,15 +6172,31 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"error": str(e)})
 
     def _lyrics_api(self, g):
-        """返回当前歌曲歌词: {"lyric": LRC文本} 或 {"error": str}."""
-        src = SRC.get(g("source"))
+        """返回当前歌曲歌词: {"lyric": LRC文本, "tlyric"?: ..., "romalrc"?: ...} 或 {"error": str}."""
+        src_name = g("source")
+        src = SRC.get(src_name)
         if not src:
             return self._send(200, {"error": "未知音源"})
         if not hasattr(src, "get_lyrics"):
             return self._send(200, {"error": "该音源暂不支持歌词"})
         try:
             s = {"id": g("id"), "extra": json.loads(g("extra", "{}") or "{}")}
-            return self._send(200, src.get_lyrics(s))
+            res = src.get_lyrics(s)
+            if isinstance(res, dict) and res.get("lyric"):
+                ly = str(res.get("lyric") or "")
+                has_foreign = bool(re.search(r"[\u3040-\u30ff\uac00-\ud7af\u1100-\u11ff]", ly))
+                if not has_foreign:
+                    # 不支持中文歌曲音译: 即使平台附带拼音 romalrc 也剔除
+                    res.pop("romalrc", None)
+                elif not res.get("romalrc") and src_name != "netease":
+                    # QQ/咪咕等音源的日韩歌曲尝试匹配网易云官方 romalrc(准确转换日文汉字读音)
+                    title = (g("title") or "").strip()
+                    artist = (g("artist") or "").strip()
+                    if title:
+                        rl = _lookup_netease_romalrc(title, artist)
+                        if rl:
+                            res["romalrc"] = rl
+            return self._send(200, res)
         except Exception as e:
             return self._send(200, {"error": str(e)})
 
@@ -6198,8 +6383,8 @@ class Handler(BaseHTTPRequestHandler):
                 cur_headers = state_box["headers"]
                 urls = [cur["url"]] + [u for u in (cur.get("backup_urls") or []) if u and u != cur["url"]]
                 code, hdrs, data = _http_fetch_range(urls, cur_headers, start, end, timeout=20)
-                if code in (403, 410):
-                    # 签名链接过期: 失效缓存重新取流再试一次
+                if code in (403, 404, 410):
+                    # 签名链接过期或失效: 清缓存重新取流再试一次
                     try:
                         fresh = _resolve_fresh(True)
                     except Exception:
@@ -6222,11 +6407,13 @@ class Handler(BaseHTTPRequestHandler):
             headers["Range"] = rng
         urls_try = [info["url"]] + [u for u in (info.get("backup_urls") or []) if u and u != info["url"]]
         resp = None
+        u_used = info["url"]
         last_exc = None
         for u_cand in urls_try:
             try:
                 req = urllib.request.Request(u_cand, headers=headers)
                 resp = urllib.request.urlopen(req, timeout=20)
+                u_used = u_cand
                 break
             except Exception as e:
                 last_exc = e
@@ -6238,12 +6425,15 @@ class Handler(BaseHTTPRequestHandler):
         if not multi:
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Cache-Control", "private, max-age=3600")
-            for h in ("Content-Type", "Content-Length", "Content-Range"):
+            ctype = _normalize_media_content_type(resp.headers.get("Content-Type"), u_used)
+            if ctype:
+                self.send_header("Content-Type", ctype)
+            for h in ("Content-Length", "Content-Range"):
                 v = resp.headers.get(h)
                 if v:
                     self.send_header(h, v)
         else:
-            ctype = resp.headers.get("Content-Type")
+            ctype = _normalize_media_content_type(resp.headers.get("Content-Type"), u_used)
             if ctype:
                 self.send_header("Content-Type", ctype)
             self.send_header("Accept-Ranges", "none")

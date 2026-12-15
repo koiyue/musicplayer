@@ -222,6 +222,7 @@ function roomTick() {
     $("t-dur").textContent = fmt(d);
     $("seek-fill").style.width = (d ? (t / d * 100) : 0) + "%";
   }
+  setPlayIcon((c.status === "playing") || (!!c.playing && !c.buffered) || !audio.paused);
   syncLyric();
   syncLoSeek();
   desktopPush(false);
@@ -764,16 +765,34 @@ const DEFAULT_FONT = {
   lyrics_family: "Microsoft YaHei UI", lyrics_size: 28,
 };
 const DEFAULT_SKIN = { enabled: false, type: "", url: "", data: "", fit: "cover", name: "", size: 0 };
+const WINDOW_SIZE_PRESETS = {
+  compact: [1000, 680],
+  standard: [1200, 780],
+  wide: [1366, 840],
+  large: [1600, 960],
+};
+const DEFAULT_WINDOW_SIZE = { preset: "default", width: 1280, height: 820 };
 let settings = {
   volume: 0.8, pos: null, rate: 1,
   appearance: "classic",
   audioQuality: "exhigh",
   biliAnonymous: false,
+  windowSize: Object.assign({}, DEFAULT_WINDOW_SIZE),
   proxy: Object.assign({}, DEFAULT_PROXY),
   githubAccel: Object.assign({}, DEFAULT_GITHUB_ACCEL),
   font: Object.assign({}, DEFAULT_FONT),
   skin: Object.assign({}, DEFAULT_SKIN),
 };  // pos: {key, time}
+function normalizeWindowSize(value) {
+  const s = value && typeof value === "object" ? value : {};
+  const rawP = typeof s.preset === "string" ? s.preset.trim().toLowerCase() : "default";
+  const preset = ["default", "compact", "standard", "wide", "large", "custom"].includes(rawP) ? rawP : "default";
+  const rawW = Number(s.width);
+  const rawH = Number(s.height);
+  const width = Number.isFinite(rawW) && rawW > 0 ? Math.max(860, Math.min(3840, Math.round(rawW))) : DEFAULT_WINDOW_SIZE.width;
+  const height = Number.isFinite(rawH) && rawH > 0 ? Math.max(580, Math.min(2160, Math.round(rawH))) : DEFAULT_WINDOW_SIZE.height;
+  return { preset, width, height };
+}
 function saveSettings() {
   if (window.Listen && window.Listen.suppressPersist) return;
   userTouchedSettings = true;
@@ -1020,8 +1039,19 @@ function fontOptions(families, select, current) {
   refreshSelects();
 }
 function collectSettingsForm() {
+  const winPresetEl = $("set-win-preset");
+  const winPreset = winPresetEl ? winPresetEl.value : (settings.windowSize?.preset || DEFAULT_WINDOW_SIZE.preset);
+  let winWidth = DEFAULT_WINDOW_SIZE.width;
+  let winHeight = DEFAULT_WINDOW_SIZE.height;
+  if (winPreset === "custom") {
+    winWidth = Math.round(Number($("set-win-width")?.value));
+    winHeight = Math.round(Number($("set-win-height")?.value));
+  } else if (WINDOW_SIZE_PRESETS[winPreset]) {
+    [winWidth, winHeight] = WINDOW_SIZE_PRESETS[winPreset];
+  }
   return {
     appearance: normalizeAppearance($("set-appearance").value),
+    windowSize: { preset: winPreset, width: winWidth, height: winHeight },
     audioQuality: normalizeAudioQuality($("set-audio-quality") ? $("set-audio-quality").value : settings.audioQuality),
     biliAnonymous: !!$("set-bili-anon").checked,
     proxy: {
@@ -1042,12 +1072,35 @@ function collectSettingsForm() {
     skin: skinForSave(Object.assign({}, normalizeSkin(skinDraft), { fit: skinObjectFit($("set-skin-fit").value) })),
   };
 }
+function syncWindowSizeInputs() {
+  const presetEl = $("set-win-preset");
+  const rowEl = $("row-win-custom");
+  const wEl = $("set-win-width");
+  const hEl = $("set-win-height");
+  if (!presetEl || !rowEl || !wEl || !hEl) return;
+  const preset = presetEl.value || "default";
+  const isCustom = preset === "custom";
+  if (!isCustom && WINDOW_SIZE_PRESETS[preset]) {
+    wEl.value = String(WINDOW_SIZE_PRESETS[preset][0]);
+    hEl.value = String(WINDOW_SIZE_PRESETS[preset][1]);
+  } else if (preset === "default" && (!wEl.value || !hEl.value)) {
+    wEl.value = String(DEFAULT_WINDOW_SIZE.width);
+    hEl.value = String(DEFAULT_WINDOW_SIZE.height);
+  }
+  rowEl.classList.toggle("hidden", !isCustom);
+  wEl.disabled = !isCustom;
+  hEl.disabled = !isCustom;
+}
 function renderSettingsForm(override) {
   const o = override || {};
   const p = Object.assign({}, DEFAULT_PROXY, settings.proxy || {}, o.proxy || {});
   const ga = Object.assign({}, DEFAULT_GITHUB_ACCEL, settings.githubAccel || {}, o.githubAccel || {});
   const f = Object.assign({}, DEFAULT_FONT, settings.font || {}, o.font || {});
+  const ws = normalizeWindowSize(o.windowSize || settings.windowSize);
   $("set-appearance").value = settings.appearance;
+  if ($("set-win-preset")) $("set-win-preset").value = ws.preset;
+  if ($("set-win-width")) $("set-win-width").value = String(ws.width);
+  if ($("set-win-height")) $("set-win-height").value = String(ws.height);
   if ($("set-audio-quality")) $("set-audio-quality").value = normalizeAudioQuality(o.audioQuality || settings.audioQuality);
   $("set-bili-anon").checked = !!settings.biliAnonymous;
   $("set-proxy-mode").value = p.mode;
@@ -1066,6 +1119,7 @@ function renderSettingsForm(override) {
   $("set-skin-fit").value = skinObjectFit(skinDraft.fit);
   renderSkinPreview(skinDraft);
   $("set-msg").textContent = "";
+  syncWindowSizeInputs();
   syncProxyInputs();
   syncGithubAccelInputs();
   refreshSelects();
@@ -1087,6 +1141,9 @@ function renderSettingsFormDefault() {
   skinUploadSeq++;
   setSkinUploadPending(false);
   $("set-appearance").value = "classic";
+  if ($("set-win-preset")) $("set-win-preset").value = DEFAULT_WINDOW_SIZE.preset;
+  if ($("set-win-width")) $("set-win-width").value = String(DEFAULT_WINDOW_SIZE.width);
+  if ($("set-win-height")) $("set-win-height").value = String(DEFAULT_WINDOW_SIZE.height);
   if ($("set-audio-quality")) $("set-audio-quality").value = "exhigh";
   $("set-bili-anon").checked = false;
   applyDesktopAppearance("classic");
@@ -1107,6 +1164,7 @@ function renderSettingsFormDefault() {
   renderSkinPreview(skinDraft);
   document.documentElement.style.setProperty("--font-scale", "1");
   $("set-msg").textContent = "已恢复默认，点保存后生效";
+  syncWindowSizeInputs();
   syncProxyInputs();
   syncGithubAccelInputs();
   refreshSelects();
@@ -1115,6 +1173,19 @@ async function openSettings() {
   loadVersion();
   const nativeFont = {};
   const apiObj = desktopApi();
+  const winGroup = $("set-group-window");
+  const hasWinApi = !!(apiObj && typeof apiObj.apply_window_size === "function");
+  if (winGroup) winGroup.classList.toggle("hidden", !hasWinApi);
+  const winHint = $("set-win-hint");
+  if (winHint) winHint.textContent = "主窗口已禁止拖拽缩放，可在此选择预设或输入自定义宽高（范围 860–3840 × 580–2160，超出屏幕时自动适配）。";
+  if (hasWinApi && typeof apiObj.window_size_info === "function") {
+    try {
+      const info = await apiObj.window_size_info();
+      if (winHint && info && info.ok) {
+        winHint.textContent = `主窗口已禁止拖拽缩放，可在此选择预设或输入自定义宽高（当前 ${info.width}×${info.height}，屏幕可用区 ${info.work_width}×${info.work_height}）。`;
+      }
+    } catch (e) {}
+  }
   if (apiObj && typeof apiObj.desktop_lyrics_state === "function") {
     try {
       const st = await apiObj.desktop_lyrics_state();
@@ -1160,6 +1231,7 @@ async function loadVersion() {
   el.textContent = appVersion;
 }
 async function refreshMemStats() {
+  if (document.visibilityState === "hidden") return;
   const apiObj = desktopApi();
   if (!apiObj || typeof apiObj.memory_stats !== "function") {
     $("set-mem-total").textContent = "—";
@@ -1187,6 +1259,15 @@ async function saveSettingsForm() {
     return;
   }
   const draft = collectSettingsForm();
+  const ws = draft.windowSize || {};
+  if (ws.preset === "custom") {
+    if (!Number.isInteger(ws.width) || ws.width < 860 || ws.width > 3840 ||
+        !Number.isInteger(ws.height) || ws.height < 580 || ws.height > 2160) {
+      $("set-msg").textContent = "自定义窗口宽高需为 860–3840 × 580–2160 之间的整数";
+      return;
+    }
+  }
+  draft.windowSize = normalizeWindowSize(ws);
   const body = JSON.stringify(Object.assign({}, settingSnapshot(), draft));
   if (setTimer) { clearTimeout(setTimer); setTimer = null; }
   pendingSettingsBody = null;
@@ -1201,6 +1282,7 @@ async function saveSettingsForm() {
     settings.githubAccel = draft.githubAccel;
     settings.font = draft.font;
     settings.appearance = draft.appearance;
+    settings.windowSize = draft.windowSize;
     settings.audioQuality = normalizeAudioQuality(draft.audioQuality);
     syncAudioQualityButton();
     settings.biliAnonymous = !!draft.biliAnonymous;
@@ -1210,6 +1292,18 @@ async function saveSettingsForm() {
     applyDesktopAppearance(settings.appearance);
     applySkinSettings(settings.skin);
     const apiObj = desktopApi();
+    if (apiObj && typeof apiObj.apply_window_size === "function") {
+      try {
+        const wr = await apiObj.apply_window_size(settings.windowSize);
+        if (wr && typeof wr.maximized === "boolean" && window._mhSetWindowMaximized) {
+          window._mhSetWindowMaximized(wr.maximized);
+        }
+        const winHint = $("set-win-hint");
+        if (winHint && wr && wr.ok) {
+          winHint.textContent = `主窗口已禁止拖拽缩放，可在此选择预设或输入自定义宽高（当前 ${wr.width}×${wr.height}，屏幕可用区 ${wr.work_width}×${wr.work_height}）。`;
+        }
+      } catch (e) {}
+    }
     if (apiObj && typeof apiObj.desktop_lyrics_font === "function") {
       try {
         await apiObj.desktop_lyrics_font(draft.font.lyrics_family, draft.font.lyrics_size);
@@ -1229,6 +1323,7 @@ function setupSettingsUI() {
     if (e.target.id === "settings-modal") closeSettings();
   });
   $("set-proxy-mode").addEventListener("change", syncProxyInputs);
+  $("set-win-preset")?.addEventListener("change", syncWindowSizeInputs);
   $("set-gh-accel-mode")?.addEventListener("change", syncGithubAccelInputs);
   $("set-appearance").addEventListener("change", (event) => applyDesktopAppearance(event.target.value));
   $("set-ui-family").addEventListener("change", () => {
@@ -1443,7 +1538,7 @@ function returnFromSearch() {
   if (state.source === "bilibili") showBiliRecommend(biliRecMode);
   else if (state.source === "douyu") showDouyuLive();
   else if (state.source === "douyin") showDouyinFeed();
-  else if (state.source === "netease" || state.source === "qq") showMusicHome(state.source);
+  else if (state.source === "netease" || state.source === "qq" || state.source === "migu") showMusicHome(state.source);
   else showEmpty(srcEmptyHtml());
 }
 
@@ -2503,12 +2598,12 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === " ") { e.preventDefault(); dyPlToggle(); }
 });
 
-async function showMusicHome(source) {
+async function showMusicHome(source, nocache) {
   const view = state.view = { type: "home", source: source };
   setCrumb((SRC_NAME[source] || source) + " · 推荐");
   showEmpty('<div class="loading">首页加载中…</div>');
   try {
-    const j = await api("/api/home?source=" + encodeURIComponent(source) + "&limit=30");
+    const j = await api("/api/home?source=" + encodeURIComponent(source) + "&limit=30" + (nocache ? "&nocache=1" : ""));
     if (state.view !== view) return;
     if (j.error) { showEmpty('<div class="loading">' + esc(j.error) + "</div>"); return; }
     if (source === "douyin") {
@@ -2579,9 +2674,9 @@ async function openHomeCard(kind, idx, source) {
     const v = state.view = { type: "recommend", source: source };
     setCrumb((SRC_NAME[source] || source) + " · " + esc(c.title || "排行榜"));
     showEmpty('<div class="loading">加载中…</div>');
-    const u = source === "qq"
-      ? "/api/recommend?source=qq&limit=50&topid=" + encodeURIComponent(tid)
-      : "/api/recommend?source=netease&limit=50&mode=toplist&topid=" + encodeURIComponent(tid);
+    const u = source === "netease"
+      ? "/api/recommend?source=netease&limit=50&mode=toplist&topid=" + encodeURIComponent(tid)
+      : "/api/recommend?source=" + encodeURIComponent(source) + "&limit=50&topid=" + encodeURIComponent(tid);
     const j = await api(u);
     if (state.view !== v) return;
     renderSongs(j.songs || [], { songs: j.songs || [] });
@@ -2619,7 +2714,7 @@ function bindHome() {
       e.stopPropagation();
       const source = $("home-data").dataset.source || state.source;
       if (source === "douyin") showDouyinFeed();
-      else if (source === "netease" || source === "qq") showMusicHome(source);
+      else if (source === "netease" || source === "qq" || source === "migu") showMusicHome(source, true);
       return;
     }
     const card = e.target.closest("[data-home-kind]");
@@ -3252,11 +3347,15 @@ function downloadSong(s) {
 
 // ---------------- 下载管理 ----------------
 let dlTimer = null;
+function stopDlPoll() {
+  if (dlTimer) { clearInterval(dlTimer); dlTimer = null; }
+}
 function startDlPoll() {
   if (dlTimer) return;
   dlTimer = setInterval(() => {
-    if (state.view && state.view.type === "downloads") renderDownloads();
-    else { clearInterval(dlTimer); dlTimer = null; }
+    if (!(state.view && state.view.type === "downloads")) { stopDlPoll(); return; }
+    if (document.visibilityState === "hidden") return;
+    renderDownloads();
   }, 1200);
 }
 
@@ -3266,7 +3365,6 @@ async function openDownloads() {
   setCrumb("下载管理");
   showEmpty('<div class="loading">加载中…</div>');
   await renderDownloads();
-  startDlPoll();
 }
 
 function fmtSize(b) {
@@ -3285,6 +3383,9 @@ async function renderDownloads() {
   const [tj, ij] = await Promise.all([api("/api/dl/tasks"), api("/api/downloads")]);
   if (!state.view || state.view.type !== "downloads") return;
   const tasks = (tj.tasks || []).filter((t) => t.status !== "done");
+  const hasActive = tasks.some((t) => t.status === "downloading" || t.status === "pending");
+  if (hasActive) startDlPoll();
+  else stopDlPoll();
   const items = ij.items || [];
   const list = $("list");
   list.innerHTML = "";
@@ -3873,9 +3974,12 @@ function resetPlayerBar() {
 const ICON_PLAY = '<svg viewBox="0 0 48 48" fill="currentColor"><path d="M16 10.5v27c0 1.2 1.3 1.9 2.3 1.3l20.6-13.5c1-.6 1-2 0-2.6L18.3 9.2c-1-.6-2.3.1-2.3 1.3z"/></svg>';
 const ICON_PAUSE = '<svg viewBox="0 0 48 48" fill="currentColor"><rect x="13" y="10" width="8" height="28" rx="1"/><rect x="27" y="10" width="8" height="28" rx="1"/></svg>';
 function setPlayIcon(playing) {
-  $("btn-play").innerHTML = playing ? ICON_PAUSE : ICON_PLAY;
+  const next = !!playing;
+  if (setPlayIcon._last === next) return;
+  setPlayIcon._last = next;
+  $("btn-play").innerHTML = next ? ICON_PAUSE : ICON_PLAY;
   const vp = $("v-play");
-  if (vp) vp.innerHTML = playing ? ICON_PAUSE : ICON_PLAY;
+  if (vp) vp.innerHTML = next ? ICON_PAUSE : ICON_PLAY;
 }
 
 // 播放列表行触控/鼠标: 长按拖动排序(触屏) / 竖向拖动排序(鼠标) / 左滑删除
@@ -4071,6 +4175,7 @@ function openCtxMenu(s, opts) {
   if (opts.playlist) items.push({ t: "⇓ 从此处全部加入", fn: () => $("add-all") && $("add-all").click() });
   if (opts.local && opts.pid) items.push({ t: "✕ 从本歌单移除", fn: () => removeCollected(opts.pid, s), danger: true });
   if (opts.cloudPlaylist) items.push({ t: "✕ 从该云歌单移除", fn: () => removeCloudSong(opts.cloudPlaylist, s), danger: true });
+  if (opts.biliHistory) items.push({ t: "✕ 删除该条历史记录", fn: () => deleteBiliHistoryItem(s, opts.cardEl), danger: true });
   items.forEach((it) => {
     const d = document.createElement("div");
     d.className = "ctx-item" + (it.danger ? " danger" : "");
@@ -4439,13 +4544,23 @@ function recCardEl(s) {
   const sub = artistHtml +
     (ex.view != null ? ' <span class="vg-stat">' + icPlay + fmtCount(ex.view) + "</span>" : "") +
     (ex.like != null ? ' <span class="vg-stat">' + icLike + fmtCount(ex.like) + "</span>" : "");
+  const isBiliHist = !!(state.view && state.view.type === "bili_history");
   card.innerHTML =
     '<div class="vg-cover">' +
     (s.cover ? '<img loading="lazy" src="' + esc(coverSrc(s)) + '" onerror="this.parentNode.innerHTML=\'♪\'">' : "♪") +
     (s.duration ? '<span class="vg-dur">' + fmt(s.duration) + "</span>" : "") +
+    (isBiliHist ? '<button type="button" class="vg-del-btn" title="删除该条历史记录" aria-label="删除该条历史记录">✕</button>' : "") +
     "</div>" +
     '<div class="vg-title">' + esc(s.title) + "</div>" +
     '<div class="vg-sub">' + sub + "</div>";
+  const delBtn = card.querySelector(".vg-del-btn");
+  if (delBtn) {
+    delBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      hideCardPlayer();
+      deleteBiliHistoryItem(s, card);
+    });
+  }
   const upEl = card.querySelector(".vg-up");
   if (upEl) {
     upEl.addEventListener("click", (e) => {
@@ -4464,7 +4579,11 @@ function recCardEl(s) {
     // 一起看需要等选片确认后再打开，避免先弹出上一条视频。
     if (!watching) openLyric();
   });
-  bindLongPress(card, () => openCtxMenu(s, { songs: recSongs }));
+  bindLongPress(card, () => openCtxMenu(s, {
+    songs: recSongs,
+    biliHistory: !!(state.view && state.view.type === "bili_history"),
+    cardEl: card,
+  }));
   bindCardHover(card, s);
   return card;
 }
@@ -4557,15 +4676,108 @@ async function loadMoreBiliHistory() {
   recLoading = false;
 }
 
+let biliHistPaused = false;
+async function deleteBiliHistoryItem(s, cardEl) {
+  if (!s) return;
+  const ex = s.extra || {};
+  try {
+    const r = await fetch("/api/bili/history/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kid: ex.hist_kid || "",
+        aid: ex.aid || 0,
+        bvid: s.id || "",
+        business: ex.hist_business || "archive",
+      }),
+    });
+    const j = await r.json();
+    if (!j || !j.ok) { toast((j && j.error) || "删除失败"); return; }
+    const k = songKey(s);
+    recSongs = recSongs.filter((x) => songKey(x) !== k);
+    if (cardEl && cardEl.parentNode) cardEl.remove();
+    toast("已删除该条历史记录");
+    if (!recSongs.length && state.view && state.view.type === "bili_history") {
+      showEmpty(srcEmptyHtml() + "<p>暂无观看历史</p>");
+    }
+  } catch (e) {
+    toast("删除失败：" + e);
+  }
+}
+
+async function clearAllBiliHistory() {
+  const ok = window.MusicHubControls?.confirm
+    ? await window.MusicHubControls.confirm("确定要清空全部哔哩哔哩观看历史吗？该操作不可恢复。", {
+      title: "清空历史记录", okText: "确认清空", cancelText: "取消", danger: true,
+    })
+    : window.confirm("确定要清空全部哔哩哔哩观看历史吗？");
+  if (!ok) return;
+  try {
+    const r = await fetch("/api/bili/history/clear", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+    });
+    const j = await r.json();
+    if (!j || !j.ok) { toast((j && j.error) || "清空失败"); return; }
+    recSongs = [];
+    recEnd = true;
+    showEmpty(srcEmptyHtml() + "<p>已清空全部观看历史</p>");
+    toast("已清空哔哩哔哩观看历史");
+  } catch (e) {
+    toast("清空失败：" + e);
+  }
+}
+
+async function toggleBiliHistoryPause(btn) {
+  const next = !biliHistPaused;
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch("/api/bili/history/shadow", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paused: next }),
+    });
+    const j = await r.json();
+    if (!j || !j.ok) { toast((j && j.error) || "操作失败"); return; }
+    biliHistPaused = !!j.paused;
+    if (btn) {
+      btn.textContent = biliHistPaused ? "▶ 恢复记录" : "⏸ 暂停记录";
+      btn.classList.toggle("active", biliHistPaused);
+    }
+    toast(biliHistPaused ? "已暂停记录 B 站观看历史" : "已恢复记录 B 站观看历史");
+  } catch (e) {
+    toast("操作失败：" + e);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function showBiliHistory() {
   saveCurrentBiliFeedScroll();
-  setCrumb('哔哩哔哩 · 历史记录<button type="button" class="crumb-refresh" id="bili-history-refresh">↻ 刷新</button>');
+  setCrumb(
+    '哔哩哔哩 · 历史记录' +
+    '<button type="button" class="crumb-refresh" id="bili-history-refresh">↻ 刷新</button>' +
+    '<button type="button" class="crumb-refresh" id="bili-history-pause">⏸ 暂停记录</button>' +
+    '<button type="button" class="crumb-refresh danger" id="bili-history-clear">🗑 清空历史</button>'
+  );
   $("bili-history-refresh").addEventListener("click", showBiliHistory);
+  const pauseBtn = $("bili-history-pause");
+  if (pauseBtn) pauseBtn.addEventListener("click", () => toggleBiliHistoryPause(pauseBtn));
+  const clearBtn = $("bili-history-clear");
+  if (clearBtn) clearBtn.addEventListener("click", clearAllBiliHistory);
   const view = state.view = { type: "bili_history" };
   showEmpty('<div class="loading">历史记录加载中…</div>');
   $("content").scrollTop = 0;
   recPage = 0; recEnd = false; recLoading = false; recSongs = [];
   biliHistCursor = { max: 0, view_at: 0, business: "" };
+  api("/api/bili/history/shadow").then((st) => {
+    if (state.view !== view || !st || !st.ok) return;
+    biliHistPaused = !!st.paused;
+    const pb = $("bili-history-pause");
+    if (pb) {
+      pb.textContent = biliHistPaused ? "▶ 恢复记录" : "⏸ 暂停记录";
+      pb.classList.toggle("active", biliHistPaused);
+    }
+  }).catch(() => {});
   try {
     const j = await api("/api/bili/history?limit=30");
     if (state.view !== view) return;
@@ -5013,43 +5225,74 @@ function hideCardPlayer() {
   if (p.img) p.img.style.visibility = "";
 }
 
+let _dmMeasureCtx = null;
+let _dmMeasureFont = "";
+function measureDmWidth(text, fontSizePx) {
+  const s = String(text || "");
+  if (!s) return 0;
+  try {
+    if (!_dmMeasureCtx) {
+      const cv = document.createElement("canvas");
+      _dmMeasureCtx = cv.getContext("2d");
+    }
+    if (_dmMeasureCtx) {
+      const fam = (settings && settings.font && settings.font.ui_family) ? cssFontFamily(settings.font.ui_family) : "sans-serif";
+      const f = "600 " + fontSizePx + "px " + fam;
+      if (_dmMeasureFont !== f) {
+        _dmMeasureCtx.font = f;
+        _dmMeasureFont = f;
+      }
+      return Math.ceil(_dmMeasureCtx.measureText(s).width) + 6;
+    }
+  } catch (e) {}
+  return Math.ceil(s.length * fontSizePx * 0.9) + 6;
+}
+
 function cardSpawnDm(p, d) {
-  if (p.mode === "off") return;
-  const W = p.cover.clientWidth, el = document.createElement("div");
-  el.className = "dm-item";
-  el.textContent = d.text;
-  el.style.color = (d.color && d.color !== 16777215) ? colorHex(d.color) : "#fff";
-  el.style.fontSize = Math.min(18, Math.max(12, (d.size || 25) * 0.5)) + "px";
+  if (p.mode === "off" || p.dm.childElementCount >= 24) return;
+  const W = p.cover.clientWidth;
+  if (!W) return;
+  const now = Date.now();
+  const fs = Math.min(18, Math.max(12, (d.size || 25) * 0.5));
   const fixed = (d.mode === 4 || d.mode === 5);
   if (fixed) {
     const key = d.mode === 5 ? "top" : "bottom";
     const lanes = p.fixedLanes[key] || (p.fixedLanes[key] = {});
     let lane = 0;
-    while (lanes[lane] && lanes[lane] > Date.now()) lane++;
+    while (lanes[lane] && lanes[lane] > now) lane++;
     if (lane > 5) return;
-    lanes[lane] = Date.now() + 4200;
+    lanes[lane] = now + 4200;
+    const el = document.createElement("div");
+    el.className = "dm-item " + (key === "top" ? "dm-top" : "dm-bottom");
+    el.textContent = d.text;
+    el.style.color = (d.color && d.color !== 16777215) ? colorHex(d.color) : "#fff";
+    el.style.fontSize = fs + "px";
     el.style.left = "0"; el.style.right = "0"; el.style.textAlign = "center"; el.style.transform = "none";
     if (key === "top") el.style.top = (4 + lane * 20) + "px"; else el.style.bottom = (30 + lane * 20) + "px";
-    el.classList.add(key === "top" ? "dm-top" : "dm-bottom");
     el.style.animationDuration = "4.2s";
+    el.onanimationend = () => el.remove();
     p.dm.appendChild(el);
-    setTimeout(() => el.remove(), 4400);
     return;
   }
   const lanes = Math.max(3, Math.floor(p.cover.clientHeight * (p.mode === "half" ? 0.5 : 0.7) / 22));
   if (p.scrollLanes.length < lanes) { const nl = new Array(lanes).fill(0); for (let i = 0; i < p.scrollLanes.length; i++) nl[i] = p.scrollLanes[i]; p.scrollLanes = nl; }
   let lane = -1;
-  for (let i = 0; i < p.scrollLanes.length; i++) if (p.scrollLanes[i] <= Date.now()) { lane = i; break; }
-  if (lane < 0) lane = p.scrollLanes.length - 1;
+  for (let i = 0; i < p.scrollLanes.length; i++) if (p.scrollLanes[i] <= now) { lane = i; break; }
+  if (lane < 0) return;
+  const tw = measureDmWidth(d.text, fs);
   const speed = 90;
+  const dur = (W + tw + 20) / speed;
+  const el = document.createElement("div");
+  el.className = "dm-item dm-scroll";
+  el.textContent = d.text;
+  el.style.color = (d.color && d.color !== 16777215) ? colorHex(d.color) : "#fff";
+  el.style.fontSize = fs + "px";
   el.style.top = (4 + lane * 22) + "px";
-  el.classList.add("dm-scroll");
-  p.dm.appendChild(el);
-  const dur = (W + el.offsetWidth + 20) / speed;
-  el.style.setProperty("--dm-travel", (W + el.offsetWidth) + "px");
+  el.style.setProperty("--dm-travel", (W + tw) + "px");
   el.style.animationDuration = dur.toFixed(2) + "s";
-  p.scrollLanes[lane] = Date.now() + dur * 1000 * 0.4;
-  setTimeout(() => el.remove(), dur * 1000 + 300);
+  el.onanimationend = () => el.remove();
+  p.scrollLanes[lane] = now + dur * 1000 * 0.4;
+  p.dm.appendChild(el);
 }
 function cardTick(p) {
   if (!p.dmList.length) return;
@@ -5291,7 +5534,7 @@ document.querySelectorAll(".src-btn").forEach((b) => {
     if (state.source === "bilibili") showBiliRecommend(biliRecMode);
     else if (state.source === "douyin") showDouyinFeed();
     else if (state.source === "douyu") showDouyuLive();
-    else if (state.source === "netease" || state.source === "qq") showMusicHome(state.source);
+    else if (state.source === "netease" || state.source === "qq" || state.source === "migu") showMusicHome(state.source);
     else showEmpty(srcEmptyHtml());
     $("search-input").value = "";
   });
@@ -5406,6 +5649,7 @@ $("login-close").addEventListener("click", () => {
   $("login-modal").classList.add("hidden");
   stopPoll();
   stopQrBridge();
+  stopNeNativePoll();
 });
 document.querySelectorAll(".lt").forEach((t) => {
   t.addEventListener("click", () => {
@@ -5523,6 +5767,12 @@ function startPoll() {
 }
 function stopPoll() { clearInterval(pollTimer); pollTimer = null; }
 
+let neNativeTimer = null;
+let neNativeTimeout = null;
+function stopNeNativePoll() {
+  if (neNativeTimer) { clearInterval(neNativeTimer); neNativeTimer = null; }
+  if (neNativeTimeout) { clearTimeout(neNativeTimeout); neNativeTimeout = null; }
+}
 // 在应用内显示网易云官方登录卡片: 窗口已在后台预加载, 点开即用
 async function openNeteaseInApp(msg, mode) {
   const bridge = window.pywebview && window.pywebview.api;
@@ -5532,6 +5782,7 @@ async function openNeteaseInApp(msg, mode) {
   }
   msg.textContent = "正在打开官方登录…";
   stopPoll();
+  stopNeNativePoll();
   try {
     const r = await bridge.netease_login(mode);
     if (r && r.started === false) {
@@ -5545,18 +5796,18 @@ async function openNeteaseInApp(msg, mode) {
     msg.textContent = "打开登录窗口失败：" + e;
     return;
   }
-  const timer = setInterval(async () => {
+  neNativeTimer = setInterval(async () => {
     try {
       const s = await api("/api/netease/status");
       if (s.logged_in) {
-        clearInterval(timer);
+        stopNeNativePoll();
         msg.textContent = "登录成功 ✓";
         refreshLoginState();
         setTimeout(() => $("login-modal").classList.add("hidden"), 900);
       }
     } catch (e) {}
   }, 1500);
-  setTimeout(() => clearInterval(timer), 300000);
+  neNativeTimeout = setTimeout(stopNeNativePoll, 300000);
 }
 function preloadNeteaseLogin() {
   const bridge = window.pywebview && window.pywebview.api;
@@ -5892,6 +6143,12 @@ if ($("qq-refresh")) {
     }
   });
 }
+let qqNativeTimer = null;
+let qqNativeTimeout = null;
+function stopQqNativePoll() {
+  if (qqNativeTimer) { clearInterval(qqNativeTimer); qqNativeTimer = null; }
+  if (qqNativeTimeout) { clearTimeout(qqNativeTimeout); qqNativeTimeout = null; }
+}
 $("qq-native").addEventListener("click", async () => {
   const msg = $("qq-native-msg");
   const bridge = window.pywebview && window.pywebview.api;
@@ -5900,6 +6157,7 @@ $("qq-native").addEventListener("click", async () => {
     return;
   }
   msg.textContent = "已打开登录窗口，登录完成后会自动写入…";
+  stopQqNativePoll();
   try {
     const r = await bridge.qq_login();
     if (r && r.started === false) {
@@ -5910,21 +6168,22 @@ $("qq-native").addEventListener("click", async () => {
     msg.textContent = "打开登录窗口失败：" + e;
     return;
   }
-  const timer = setInterval(async () => {
+  qqNativeTimer = setInterval(async () => {
     try {
       const s = await api("/api/qq/status");
       if (s.logged_in) {
-        clearInterval(timer);
+        stopQqNativePoll();
         msg.textContent = "登录成功 ✓";
         refreshLoginState();
         setTimeout(() => $("qqlogin-modal").classList.add("hidden"), 900);
       }
     } catch (e) {}
   }, 1500);
-  setTimeout(() => clearInterval(timer), 300000);
+  qqNativeTimeout = setTimeout(stopQqNativePoll, 300000);
 });
 $("qqlogin-close").addEventListener("click", () => {
   $("qqlogin-modal").classList.add("hidden");
+  stopQqNativePoll();
 });
 $("qq-cookie-save").addEventListener("click", async () => {
   const raw = $("qq-cookie-input").value.trim();
@@ -6332,41 +6591,7 @@ $("douyu-logout")?.addEventListener("click", async () => {
     if (e.target.closest(".tb-btns")) return;
     toggleMax();
   });
-
-  // 无边框窗口四边与四角原生缩放(6px 边缘 / 10px 角部命中区)
-  const EDGE = 6;
-  const CORNER = 10;
-  function hitResize(e) {
-    if (winMaximized || document.fullscreenElement) return null;
-    const w = window.innerWidth, h = window.innerHeight;
-    const x = e.clientX, y = e.clientY;
-    const left = x <= EDGE, right = x >= w - EDGE;
-    const top = y <= EDGE, bottom = y >= h - EDGE;
-    if ((top && x <= CORNER) || (left && y <= CORNER)) return { hit: 13, cursor: "nwse-resize" };
-    if ((top && x >= w - CORNER) || (right && y <= CORNER)) return { hit: 14, cursor: "nesw-resize" };
-    if ((bottom && x <= CORNER) || (left && y >= h - CORNER)) return { hit: 16, cursor: "nesw-resize" };
-    if ((bottom && x >= w - CORNER) || (right && y >= h - CORNER)) return { hit: 17, cursor: "nwse-resize" };
-    if (left) return { hit: 10, cursor: "ew-resize" };
-    if (right) return { hit: 11, cursor: "ew-resize" };
-    if (top) return { hit: 12, cursor: "ns-resize" };
-    if (bottom) return { hit: 15, cursor: "ns-resize" };
-    return null;
-  }
-  document.addEventListener("pointermove", (e) => {
-    if (!api() || e.buttons) return;
-    const r = hitResize(e);
-    document.documentElement.style.cursor = r ? r.cursor : "";
-  });
-  document.addEventListener("pointerdown", (e) => {
-    if (e.pointerType === "mouse" && e.button !== 0) return;
-    const a = api();
-    if (!a || !a.start_resize) return;
-    const r = hitResize(e);
-    if (!r) return;
-    e.preventDefault();
-    e.stopPropagation();
-    a.start_resize(r.hit);
-  }, true);
+  window._mhSetWindowMaximized = setMaxIcon;
 })();
 
 // ---------------- 歌词/视频覆盖层 ----------------
@@ -6655,6 +6880,7 @@ function desktopReadState() {
 // 原生桌面歌词窗口的 ×/锁 与主界面联动: 仅在 enabled/locked 真的变化时
 // 触发完整 desktopReadState, 避免轮询带来歌词重载和桌面窗口重绘。
 async function desktopSyncState() {
+  if (!desktopLyrics.enabled || document.visibilityState === "hidden") return;
   const api = desktopApi();
   if (!api || typeof api.desktop_lyrics_state !== "function") return;
   try {
@@ -7320,11 +7546,11 @@ async function loadDanmaku(s) {
     dmList = [];
   }
   applyDmMode();
-  dmTimer = setInterval(danmakuTick, 180);
+  dmTimer = setInterval(danmakuTick, 120);
 }
-function dmLaneCount() {
-  const box = $("lo-video");
-  const usable = Math.max(120, box.clientHeight - DM_TOP_PAD - DM_BOTTOM_PAD);
+function dmLaneCount(H) {
+  const hBox = (typeof H === "number" && H > 0) ? H : ($("lo-video")?.clientHeight || 0);
+  const usable = Math.max(120, hBox - DM_TOP_PAD - DM_BOTTOM_PAD);
   const h = dmMode === "half" ? usable * 0.5 : usable;
   return Math.max(3, Math.floor(h / DM_LANE_H));
 }
@@ -7337,75 +7563,102 @@ function ensureDmLanes(n) {
 function colorHex(n) {
   return "#" + ("000000" + (n >>> 0).toString(16)).slice(-6);
 }
-function spawnDanmaku(d) {
+function spawnDanmaku(d, ctx) {
   const c = $("lo-danmaku");
-  if (!c || !dmOn) return;
-  const box = $("lo-video");
-  const W = box.clientWidth;
-  const now = Date.now();
-  const lanes = dmLaneCount();
+  if (!c || !dmOn) return false;
+  const maxCount = dmMode === "full" ? 60 : 32;
+  const curCount = ctx ? ctx.activeCount : c.childElementCount;
+  if (curCount >= maxCount) return false;
+  const W = ctx ? ctx.W : ($("lo-video")?.clientWidth || 0);
+  if (!W) return false;
+  const now = ctx ? ctx.now : Date.now();
+  const lanes = ctx ? ctx.lanes : dmLaneCount(ctx ? ctx.H : 0);
   ensureDmLanes(lanes);
-  const el = document.createElement("div");
-  el.className = "dm-item";
-  el.textContent = d.text;
-  el.style.color = (d.color && d.color !== 16777215) ? colorHex(d.color) : "#fff";
+  const target = ctx ? ctx.frag : c;
   // 行高 30px, 字号上限 24px, 避免大字号跨行压到相邻轨道
-  el.style.fontSize = Math.min(24, Math.max(16, (d.size || 25) * 0.8)) + "px";
+  const fs = Math.min(24, Math.max(16, (d.size || 25) * 0.8));
   const fixed = (d.mode === 4 || d.mode === 5);  // 4=底部, 5=顶部
   if (fixed) {
     const key = d.mode === 5 ? "top" : "bottom";
     const laneMap = dmFixedLanes[key] || (dmFixedLanes[key] = {});
     let lane = 0;
     while (lane < lanes && laneMap[lane] && laneMap[lane] > now) lane++;
-    if (lane >= lanes || lane > 7) return;  // 满则丢弃
+    if (lane >= lanes || lane > 7) return false;  // 满则丢弃
     const until = now + 4200;
     laneMap[lane] = until;
     // 固定弹幕占用的水平带同步禁给滚动弹幕, 否则两者必然交叉重叠
     const idx = key === "top" ? lane : lanes - 1 - lane;
     if (idx >= 0 && idx < lanes) dmScrollLanes[idx] = Math.max(dmScrollLanes[idx], until);
+    const el = document.createElement("div");
+    el.className = "dm-item " + (key === "top" ? "dm-top" : "dm-bottom");
+    el.textContent = d.text;
+    el.style.color = (d.color && d.color !== 16777215) ? colorHex(d.color) : "#fff";
+    el.style.fontSize = fs + "px";
     el.style.left = "0"; el.style.right = "0"; el.style.textAlign = "center";
     el.style.transform = "none";
     if (key === "top") el.style.top = (DM_TOP_PAD + lane * DM_LANE_H) + "px";
     else el.style.bottom = (46 + lane * DM_LANE_H) + "px";
-    el.classList.add(key === "top" ? "dm-top" : "dm-bottom");
     el.style.animationDuration = "4.2s";
-    c.appendChild(el);
-    setTimeout(() => el.remove(), 4400);
-    return;
+    el.onanimationend = () => el.remove();
+    target.appendChild(el);
+    return true;
   }
   // 滚动弹幕: 只复用已释放的轨道, 没有空轨就丢弃(挤轨道必然重叠)
   let lane = -1;
   for (let i = 0; i < lanes; i++) {
     if (dmScrollLanes[i] <= now) { lane = i; break; }
   }
-  if (lane < 0) return;
-  el.style.top = (DM_TOP_PAD + lane * DM_LANE_H) + "px";
-  el.classList.add("dm-scroll");
-  c.appendChild(el);
-  const w = el.offsetWidth;
+  if (lane < 0) return false;
+  const w = measureDmWidth(d.text, fs);
   const dur = (W + w + 40) / DM_SPEED;
-  el.style.setProperty("--dm-travel", (W + w) + "px");
-  el.style.animationDuration = dur.toFixed(2) + "s";
   // 占用到"整条弹幕完全进入画面"+间距为止: 同速前进, 之后不会追尾
   dmScrollLanes[lane] = now + ((w + 12) / DM_SPEED) * 1000;
-  setTimeout(() => el.remove(), dur * 1000 + 300);
+  const el = document.createElement("div");
+  el.className = "dm-item dm-scroll";
+  el.textContent = d.text;
+  el.style.color = (d.color && d.color !== 16777215) ? colorHex(d.color) : "#fff";
+  el.style.fontSize = fs + "px";
+  el.style.top = (DM_TOP_PAD + lane * DM_LANE_H) + "px";
+  el.style.setProperty("--dm-travel", (W + w) + "px");
+  el.style.animationDuration = dur.toFixed(2) + "s";
+  el.onanimationend = () => el.remove();
+  target.appendChild(el);
+  return true;
 }
 function danmakuTick() {
-  if (!dmList.length) return;
+  const c = $("lo-danmaku");
+  if (c) c.classList.toggle("paused", audio.paused);
+  if (!dmList.length || !c) return;
   const t = audio.currentTime;
   // seek 检测: 回退或大幅跳转会重置指针并清屏
   if (dmLastT < 0 || Math.abs(t - dmLastT) > 1.2) {
     dmPtr = 0;
     while (dmPtr < dmList.length && dmList[dmPtr].time < t) dmPtr++;
-    $("lo-danmaku").innerHTML = "";
+    dmScrollLanes = [];
+    dmFixedLanes = {};
+    c.innerHTML = "";
   }
   dmLastT = t;
-  if (audio.paused) return;
+  if (audio.paused || !dmOn || document.hidden) return;
+  const box = $("lo-video");
+  if (!box) return;
+  const W = box.clientWidth;
+  const H = box.clientHeight;
+  if (!W || !H) return;
+  const lanes = dmLaneCount(H);
+  ensureDmLanes(lanes);
+  const ctx = {
+    W, H, lanes,
+    now: Date.now(),
+    frag: document.createDocumentFragment(),
+    activeCount: c.childElementCount,
+  };
   let guard = 0;
-  while (dmPtr < dmList.length && dmList[dmPtr].time <= t && guard++ < 12) {
-    spawnDanmaku(dmList[dmPtr]);
+  while (dmPtr < dmList.length && dmList[dmPtr].time <= t && guard++ < 8) {
+    if (spawnDanmaku(dmList[dmPtr], ctx)) ctx.activeCount++;
     dmPtr++;
   }
+  if (ctx.frag.childNodes.length) c.appendChild(ctx.frag);
 }
 function applyDmMode() {
   dmOn = dmMode !== "off";
@@ -9173,7 +9426,7 @@ async function boot() {
   // pywebview 注入原生 API 后恢复桌面歌词开关；普通浏览器会安全跳过。
   desktopReadState();
   if (window.desktopStateSyncTimer) clearInterval(window.desktopStateSyncTimer);
-  window.desktopStateSyncTimer = setInterval(desktopSyncState, 1000);
+  window.desktopStateSyncTimer = setInterval(desktopSyncState, 3000);
   // 加载本地设置(音量 + 播放进度); 响应迟到时不覆盖用户已修改的设置
   try {
     const st = await api("/api/settings");
@@ -9187,6 +9440,7 @@ async function boot() {
       if (st.githubAccel && typeof st.githubAccel === "object") settings.githubAccel = Object.assign({}, DEFAULT_GITHUB_ACCEL, st.githubAccel);
       if (st.font && typeof st.font === "object") settings.font = Object.assign({}, DEFAULT_FONT, st.font);
       if (st.skin && typeof st.skin === "object") settings.skin = normalizeSkin(st.skin);
+      if (st.windowSize && typeof st.windowSize === "object") settings.windowSize = normalizeWindowSize(st.windowSize);
       settings.appearance = normalizeAppearance(st.appearance);
       settings.audioQuality = normalizeAudioQuality(st.audioQuality);
       syncAudioQualityButton();
@@ -9375,7 +9629,13 @@ setInterval(() => {
 // 收进托盘/窗口隐藏时用户看不到界面, 是最安全的完整强回收时机
 document.addEventListener("visibilitychange", () => {
   syncNativeVideoActive();
-  if (document.visibilityState === "hidden") memReclaim(true, true);
+  if (document.visibilityState === "hidden") {
+    memReclaim(true, true);
+  } else if (document.visibilityState === "visible") {
+    if (desktopLyrics.enabled) desktopSyncState();
+    if (state.view && state.view.type === "downloads") renderDownloads();
+    if (!$("settings-modal").classList.contains("hidden")) refreshMemStats();
+  }
 });
 audio.addEventListener("play", syncNativeVideoActive);
 audio.addEventListener("pause", syncNativeVideoActive);
