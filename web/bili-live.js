@@ -2044,7 +2044,7 @@
     const seed = (typeof roomOrId === "object" && roomOrId) ? roomOrId : { room_id: rid };
     currentRoom = {
       platform,
-      wantPlay: true,
+      wantPlay: opts.wantPlay !== false,
       infoAttempts: 0,
       room_id: rid,
       uid: Number(seed.uid) || 0,

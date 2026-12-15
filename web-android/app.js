@@ -81,7 +81,7 @@ function syncNativeStatusBar() {
     if (typeof window.MHNative.setStatusBarStyle === "function") {
       window.MHNative.setStatusBarStyle(app, darkOverlay);
     } else if (typeof window.MHNative.setStatusBarLight === "function") {
-      window.MHNative.setStatusBarLight(app === "capsule-light" && !darkOverlay);
+      window.MHNative.setStatusBarLight(app.endsWith("-light") && !darkOverlay);
     }
   } catch (e) {}
 }
@@ -2042,10 +2042,16 @@ function loadTrack(i, playing, showPlayer = true) {
   resumePending = null;
   lastPosition = 0;
   reloadStream = false;
+  try { audio.pause(); } catch (e) {}
+  state.playing = false;
   audio.src = proxyUrl(s);
   audio.load();
   updatePlayerBar(s);
   if (playing) playAudio();
+  else {
+    setToggleIcon(false);
+    pushMedia(true);
+  }
   markRows();
   savePlayerState(true);
   // 一起看在列表页换片时继续同步音频，点击底部播放条后再加载画面。
@@ -2096,12 +2102,14 @@ function updatePlayerBar(s) {
   box.appendChild(img);
   img.src = cov;
 }
-function setToggleIcon() {
-  const playing = isAudioPlaying();
+function setToggleIcon(showCtl = true) {
+  const room = window.WatchRoom;
+  const clock = room?.active ? room.clock() : null;
+  const playing = clock ? (clock.playing || isAudioPlaying()) : isAudioPlaying();
   $("ptoggle").textContent = playing ? "❚❚" : "▶";
   $("videopage").classList.toggle("video-playing", playing);
   $("video-play").setAttribute("aria-label", playing ? "暂停" : "播放");
-  showVideoControls();
+  if (showCtl) showVideoControls();
 }
 
 /* ---------------- 播放记录: 记住上次的歌曲与播放列表 ---------------- */
@@ -2188,6 +2196,7 @@ audio.addEventListener("loadedmetadata", () => {
   const t = Math.min(resumePending.time, d > 1 ? d - 1 : 0);
   resumePending = null;
   if (t > 0) { try { audio.currentTime = t; } catch (e) {} }
+  paintPlaybackTime();
 });
 window.addEventListener("pagehide", () => savePlayerState(true));
 document.addEventListener("visibilitychange", () => {
@@ -2391,8 +2400,15 @@ function consumeSuppress() {
   suppressClick = false;
   return true;
 }
-function openMenu(title, labels, actions) {
+let menuCancelCb = null;
+function openMenu(title, labels, actions, onCancel) {
+  if (menuCancelCb) {
+    const prev = menuCancelCb;
+    menuCancelCb = null;
+    try { prev(); } catch (e) {}
+  }
   menuActions = actions || [];
+  menuCancelCb = typeof onCancel === "function" ? onCancel : null;
   $("menu-title").textContent = title || "操作";
   $("menu-body").innerHTML = labels.map((t, i) =>
     '<button class="menu-item" type="button" data-mi="' + i + '">' + esc(t) + "</button>").join("") +
@@ -2400,9 +2416,21 @@ function openMenu(title, labels, actions) {
   $("menu").classList.remove("hidden");
   notifyBack();
 }
-function closeMenu() {
+function closeMenu(fromAction) {
   $("menu").classList.add("hidden");
   notifyBack();
+  const cancel = menuCancelCb;
+  menuCancelCb = null;
+  if (!fromAction && cancel) {
+    try { cancel(); } catch (e) {}
+  }
+}
+function showConfirm(msg, okLabel) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+    openMenu(msg || "确认操作？", [okLabel || "确定"], [() => done(true)], () => done(false));
+  });
 }
 function queueInsert(s, where) {
   if (!s) return;
@@ -3130,8 +3158,9 @@ $("menu-body").addEventListener("click", (e) => {
   const b = e.target.closest(".menu-item");
   if (!b) return;
   const idx = b.dataset.mi;
-  closeMenu();
-  if (b.dataset.cancel != null || idx == null) return;
+  const isCancel = b.dataset.cancel != null || idx == null;
+  closeMenu(!isCancel);
+  if (isCancel) return;
   const fn = menuActions[Number(idx)];
   if (fn) fn();
 });
@@ -5223,26 +5252,42 @@ function paintPlaybackTime() {
   if (window.BiliLive?.isActive?.()) return;
   const room = window.WatchRoom;
   const clock = room?.active ? room.clock() : null;
-  const duration = clock?.duration || (Number.isFinite(audio.duration) ? audio.duration : 0);
-  const time = clock?.pos ?? audio.currentTime;
+  const pendingTime = (!clock && resumePending && !audio.currentTime) ? Number(resumePending.time) || 0 : null;
+  const songDur = Number(state.queue[state.index]?.duration) || 0;
+  const duration = clock?.duration || (Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (pendingTime != null ? songDur : 0));
+  const time = clock?.pos ?? (pendingTime != null ? pendingTime : audio.currentTime);
   if (!seekDragging) {
     $("pfill").style.width = (duration ? Math.min(1, time / duration) * 100 : 0) + "%";
     $("ptcur").textContent = fmt(time);
     $("ptdur").textContent = fmt(duration);
   }
-  if (karaokeVisible()) {
-    const ks = $("karaoke-room-status");
-    if (ks) {
+  setToggleIcon(false);
+  const ks = $("karaoke-room-status");
+  if (ks) {
+    if (clock && karaokeVisible()) {
       const member = !!room?.isMember();
       const restricted = member && !room.canControl();
-      ks.textContent = clock ? ("一起看 · " + clock.status_text + (restricted ? " · 仅房主可操作" : "")) : "";
+      ks.textContent = "一起看 · " + clock.status_text + (restricted ? " · 仅房主可操作" : "");
+    } else if (!clock) {
+      ks.textContent = "";
     }
+  }
+  if (karaokeVisible()) {
     syncKaraoke();
   }
-  if ($("videopage").classList.contains("hidden")) return;
-  tickVideoDanmaku();
   const member = !!room?.isMember();
-  const restricted = member && !room.canControl();
+  const restricted = !!clock && member && !room.canControl();
+  if ($("videopage").classList.contains("hidden")) {
+    if (!clock) {
+      videoPage.classList.remove("has-room-chat");
+      $("video-room-status").textContent = "";
+      for (const id of ["video-prev", "video-next", "video-fs-prev", "video-fs-next", "video-quality", "video-part", "lo-speed", "video-fs-speed-btn", "video-fs-quality-btn", "video-fs-part-btn"]) {
+        if ($(id) && $(id).disabled) $(id).disabled = false;
+      }
+    }
+    return;
+  }
+  tickVideoDanmaku();
   const bar = $("video-seek");
   bar.disabled = restricted || !duration;
   if (!videoScrubbing) {
@@ -5253,7 +5298,7 @@ function paintPlaybackTime() {
   }
   $("video-duration").textContent = fmt(duration);
   const roomOpenBtn = $("watch-room-open");
-  videoPage.classList.toggle("has-room-chat", !!(roomOpenBtn && !roomOpenBtn.classList.contains("hidden")));
+  videoPage.classList.toggle("has-room-chat", !!(clock && roomOpenBtn && !roomOpenBtn.classList.contains("hidden")));
   $("video-room-status").textContent = clock ? clock.status_text + (restricted ? " · 仅房主可操作" : "") : "";
   for (const id of ["video-prev", "video-next", "video-fs-prev", "video-fs-next", "video-quality", "video-part", "lo-speed", "video-fs-speed-btn", "video-fs-quality-btn", "video-fs-part-btn"]) {
     if ($(id) && $(id).disabled !== restricted) $(id).disabled = restricted;
@@ -5374,11 +5419,12 @@ window.MusicHubPlayer = {
     if (state.sheetTab === "live") state.sheetTab = "queue";
   },
   restorePlayerBar() {
+    $("player")?.classList.remove("live-mode", "live-paused");
     const s = state.queue[state.index];
     if (s) {
       updatePlayerBar(s);
       paintPlaybackTime();
-      setToggleIcon();
+      setToggleIcon(false);
     } else {
       $("pcover").textContent = "♪";
       $("ptitle").textContent = "未在播放";
@@ -5386,7 +5432,8 @@ window.MusicHubPlayer = {
       $("pfill").style.width = "0";
       $("ptcur").textContent = "0:00";
       $("ptdur").textContent = "0:00";
-      $("ptoggle").textContent = "▶";
+      setToggleIcon(false);
+      pushMedia(true);
     }
   },
 };
@@ -5408,7 +5455,9 @@ window.WatchRoomMedia = {
     return String(native.watchLanAddresses() || "").split(",").filter(Boolean);
   },
   save: () => ({queue: state.queue.slice(), index: state.index,
-    time: resumePending?.time ?? audio.currentTime, rate: audio.playbackRate, quality: videoQuality}),
+    time: resumePending?.time ?? audio.currentTime,
+    duration: (Number.isFinite(audio.duration) && audio.duration > 0) ? audio.duration : (Number(state.queue[state.index]?.duration) || 0),
+    rate: audio.playbackRate, quality: videoQuality}),
   fetch(url, options) {
     const headers = Object.assign({}, options.headers, {"X-MH-Token": TOKEN});
     return fetch(url, Object.assign({}, options, {headers}));
@@ -5420,6 +5469,9 @@ window.WatchRoomMedia = {
     videoQuality = snapshot.qn;
     syncVideoSettingsChips();
     loadTrack(snapshot.index, false, showPlayer);
+    if (!$("sheet")?.classList.contains("hidden")) renderQueueSheet();
+    setToggleIcon(false);
+    paintPlaybackTime();
   },
   close() {
     if (!videoPage.classList.contains("hidden")) closeVideo();
@@ -5429,15 +5481,26 @@ window.WatchRoomMedia = {
     closeVideo();
     closeKaraoke();
     audio.pause();
+    state.playing = false;
     if (hadSong) {
       state.queue = [];
       state.index = -1;
+      resumePending = null;
+      lastPosition = 0;
+      reloadStream = false;
       audio.removeAttribute("src");
       audio.load();
+      $("player")?.classList.remove("live-mode", "live-paused");
       $("pcover").textContent = "♪";
       $("ptitle").textContent = "尚未点播";
       $("partist").textContent = "—";
+      $("pfill").style.width = "0";
+      $("ptcur").textContent = "0:00";
+      $("ptdur").textContent = "0:00";
+      setToggleIcon(false);
+      pushMedia(true);
       markRows();
+      if (!$("sheet")?.classList.contains("hidden")) renderQueueSheet();
     }
   },
   restore(saved) {
@@ -5449,17 +5512,39 @@ window.WatchRoomMedia = {
     $("lo-speed").value = String(saved.rate);
     refreshSelects();
     syncVideoSettingsChips();
+    $("player")?.classList.remove("live-mode", "live-paused");
+    videoPage.classList.remove("has-room-chat");
+    if ($("video-room-status")) $("video-room-status").textContent = "";
+    if ($("karaoke-room-status")) $("karaoke-room-status").textContent = "";
+    for (const id of ["video-prev", "video-next", "video-fs-prev", "video-fs-next", "video-quality", "video-part", "lo-speed", "video-fs-speed-btn", "video-fs-quality-btn", "video-fs-part-btn"]) {
+      if ($(id)) $(id).disabled = false;
+    }
     const song = state.queue[state.index];
     if (song) {
-      resumePending = {time: saved.time};
+      const t = Number(saved.time) || 0;
+      const dur = Number(saved.duration) || Number(song.duration) || 0;
+      resumePending = t > 0 ? {time: t} : null;
+      lastPosition = t;
       audio.src = proxyUrl(song);
       updatePlayerBar(song);
+      $("ptcur").textContent = fmt(t);
+      $("ptdur").textContent = fmt(dur);
+      $("pfill").style.width = (dur ? Math.min(1, t / dur) * 100 : 0) + "%";
     } else {
+      $("pcover").textContent = "♪";
       $("ptitle").textContent = "未在播放";
+      $("partist").textContent = "—";
+      $("pfill").style.width = "0";
+      $("ptcur").textContent = "0:00";
+      $("ptdur").textContent = "0:00";
       resumePending = null;
+      lastPosition = 0;
+      pushMedia(true);
     }
+    setToggleIcon(false);
     markRows();
     paintPlaybackTime();
+    if (!$("sheet")?.classList.contains("hidden")) renderQueueSheet();
   },
   select(song, list, qn, showPlayer) {
     videoQuality = qn;

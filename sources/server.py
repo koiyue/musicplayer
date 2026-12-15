@@ -1968,14 +1968,16 @@ def _validate_skin(v):
     return None
 
 
-_APPEARANCE_STYLES = ("classic", "capsule-light")
+_APPEARANCE_STYLES = ("classic", "classic-light", "capsule-light")
 _AUDIO_QUALITIES = ("standard", "higher", "exhigh", "lossless", "hires")
 _audio_quality = "exhigh"
 
 
 def _normalize_appearance(v):
-    """已移除黑色胶囊玻璃(capsule), 历史配置自动回退到 classic."""
-    return "capsule-light" if v == "capsule-light" else "classic"
+    """已移除黑色胶囊玻璃(capsule)及独立白色玻璃(glass-light); 历史配置自动迁移."""
+    if v == "glass-light":
+        return "capsule-light"
+    return v if v in _APPEARANCE_STYLES else "classic"
 
 
 def _normalize_audio_quality(v):
@@ -2081,7 +2083,7 @@ def _validate_settings(obj):
         err = _validate_skin(obj["skin"])
         if err:
             return err
-    if "appearance" in obj and obj["appearance"] not in _APPEARANCE_STYLES and obj["appearance"] != "capsule":
+    if "appearance" in obj and obj["appearance"] not in _APPEARANCE_STYLES and obj["appearance"] not in ("capsule", "glass-light"):
         return "appearance:invalid_style"
     if "windowSize" in obj:
         err = _validate_window_size(obj["windowSize"])
@@ -4849,7 +4851,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True})
         if path == "/api/appearance":
             raw_appearance = body.get("appearance")
-            if raw_appearance not in _APPEARANCE_STYLES and raw_appearance != "capsule":
+            if raw_appearance not in _APPEARANCE_STYLES and raw_appearance not in ("capsule", "glass-light"):
                 return self._send(400, {"error": "界面样式无效"})
             appearance = _normalize_appearance(raw_appearance)
             patch = {"appearance": appearance}
@@ -5133,8 +5135,13 @@ class Handler(BaseHTTPRequestHandler):
                 if s_src != source:
                     return self._send(400, {"error": "跨平台歌曲请收藏到本地歌单"})
                 sid = str(s.get("id") or body.get("songId") or "").strip()
+                extra = s.get("extra") if isinstance(s.get("extra"), dict) else {}
                 if source == "qq":
-                    out = src.add_to_playlist(body.get("dirid"), sid)
+                    out = src.add_to_playlist(
+                        body.get("dirid"),
+                        sid,
+                        song_id=str(extra.get("songid") or body.get("numSongId") or ""),
+                    )
                 else:
                     out = src.add_to_playlist(body.get("id"), sid)
             elif action == "remove":

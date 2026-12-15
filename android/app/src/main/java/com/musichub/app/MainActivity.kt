@@ -136,7 +136,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun setStatusBarStyle(appearance: String, darkOverlay: Boolean) {
             runOnUiThread {
-                val light = (appearance == "capsule-light") && !darkOverlay
+                val light = appearance.endsWith("-light") && !darkOverlay
                 if (statusBarLight != light) {
                     statusBarLight = light
                     applySystemBarAppearance()

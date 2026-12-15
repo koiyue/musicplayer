@@ -395,10 +395,8 @@ function roomApplyState(st) {
     if (loSpeed) loSpeed.value = String(settings.rate);
     refreshSelects();
     const s = curSong();
-    mediaUpdateMetadata(s);
-    mediaUpdateState();
-    mediaUpdatePosition();
     if (s) {
+      $("playerbar")?.classList.remove("live-mode", "live-paused");
       const key = songKey(s);
       const mediaKey = key + "|" + (Number(raw.song_rev) || 0) + "|" + qn;
       $("pb-title").textContent = s.title || "";
@@ -410,6 +408,7 @@ function roomApplyState(st) {
       if (Listen.role === "host" || (window.WatchRoom && WatchRoom.active)) {
         biliQn = qn;
         if (Listen.loadedMediaKey !== mediaKey) {
+          if (!raw.playing && !audio.paused) audio.pause();
           audio.src = proxyUrl(s);
           Listen.loadedMediaKey = mediaKey;
         }
@@ -418,6 +417,8 @@ function roomApplyState(st) {
           Listen.loadedVideoKey = mediaKey;
         }
         if (raw.playing) audio.play().catch(() => {}); else audio.pause();
+        state.playing = !audio.paused;
+        setPlayIcon(!audio.paused, true);
       } else {
         if (audio.hasAttribute("src")) { audio.pause(); audio.removeAttribute("src"); audio.load(); }
         const vel = $("lo-video-el");
@@ -426,8 +427,18 @@ function roomApplyState(st) {
       if (desktopLyrics.enabled) desktopBeginSong(s);
       if (lyricOpen && s.source !== "bilibili") setupVideo(s);
       loadLyrics(s);
+    } else {
+      state.playing = false;
+      setPlayIcon(false, true);
+      desktopReset();
+      mediaReset();
     }
     roomSetTimeline(raw, { origin: "apply", render: false });
+    if (s) {
+      mediaUpdateMetadata(s);
+      mediaUpdateState();
+      mediaUpdatePosition();
+    }
     renderQueue(); markPlayingRows();
     const modeBtn = $("btn-mode");
     if (modeBtn) { modeBtn.innerHTML = MODES[state.mode].icon; modeBtn.title = MODES[state.mode].name; }
@@ -496,35 +507,77 @@ window.MusicHubPlayer = {
     }
     renderQueue();
   },
+  clearPlayerBar: (titleText = "未在播放") => {
+    playVersion++;
+    clearTimeout(skipTimer);
+    skipTimer = null;
+    state.playing = false;
+    try { audio.pause(); audio.removeAttribute("src"); audio.load(); } catch (e) {}
+    audio.dataset.key = "";
+    audio.dataset.resume = "";
+    $("playerbar")?.classList.remove("live-mode", "live-paused");
+    $("pb-title").textContent = titleText || "未在播放";
+    $("pb-artist").textContent = "— · —";
+    $("pb-cover").innerHTML = "<span>♪</span>";
+    $("seek-fill").style.width = "0";
+    $("t-cur").textContent = "0:00";
+    $("t-dur").textContent = "0:00";
+    setPlayIcon(false, true);
+    stopAsr();
+    desktopReset();
+    mediaReset();
+  },
   // 离开一起听后把播放栏挂回日常列表当前那首(暂停态), 不动 settings.pos
-  restorePlayerBar: () => {
+  restorePlayerBar: (savedMeta) => {
     const s = curSong();
     const audio = window.MusicHubPlayer.audio;
     try { audio.pause(); } catch (e) {}
+    state.playing = false;
+    $("playerbar")?.classList.remove("live-mode", "live-paused");
     if (!s) {
       state.index = -1;
       try { audio.removeAttribute("src"); audio.load(); } catch (e) {}
+      audio.dataset.key = "";
+      audio.dataset.resume = "";
       $("pb-title").textContent = "未在播放";
       $("pb-artist").textContent = "— · —";
       $("pb-cover").innerHTML = "<span>♪</span>";
       $("seek-fill").style.width = "0";
       $("t-cur").textContent = "0:00";
       $("t-dur").textContent = "0:00";
-      setPlayIcon(false);
+      setPlayIcon(false, true);
       desktopReset();
       mediaReset();
       return;
     }
+    const key = songKey(s);
+    let t = 0;
+    if (savedMeta && Number.isFinite(savedMeta.time) && savedMeta.time > 0) {
+      t = savedMeta.time;
+    } else if (settings.pos && settings.pos.key === key && settings.pos.time > 0) {
+      t = settings.pos.time;
+    }
+    const dur = (savedMeta && Number.isFinite(savedMeta.duration) && savedMeta.duration > 0)
+      ? savedMeta.duration
+      : (Number(s.duration) || 0);
     $("pb-title").textContent = s.title || "未在播放";
     $("pb-artist").textContent = (s.artist || "—") + " · " + (SRC_NAME[s.source] || s.source);
     const pcs = coverSrc(s);
     $("pb-cover").innerHTML = pcs ? '<img src="' + esc(pcs) + '">' : "♪";
+    audio.dataset.key = key;
+    audio.dataset.resume = t > 0.5 ? String(t) : "";
     audio.src = proxyUrl(s);
-    audio.dataset.key = songKey(s);
-    $("seek-fill").style.width = "0";
-    $("t-cur").textContent = "0:00";
-    $("t-dur").textContent = s.duration ? fmt(s.duration) : "0:00";
-    setPlayIcon(false);
+    $("seek-fill").style.width = (dur ? Math.min(1, t / dur) * 100 : 0) + "%";
+    $("t-cur").textContent = fmt(t);
+    $("t-dur").textContent = dur ? fmt(dur) : "0:00";
+    setPlayIcon(false, true);
+    if (desktopLyrics.enabled) {
+      desktopBeginSong(s);
+      loadLyrics(s);
+      desktopPush(true);
+    } else {
+      desktopReset();
+    }
     mediaUpdateMetadata(s);
     mediaUpdateState();
     mediaUpdatePosition();
@@ -1011,7 +1064,8 @@ let nativeAppearanceTask = Promise.resolve();
 
 function applyDesktopAppearance(value) {
   const appearance = normalizeAppearance(value);
-  const glass = appearance !== "classic";
+  const glass = appearance === "capsule-light";
+  const dark = !appearance.endsWith("-light");
   desktopAppearance = appearance;
   applyAppearance(appearance);
   if (!glass) delete document.documentElement.dataset.windowGlass;
@@ -1020,7 +1074,7 @@ function applyDesktopAppearance(value) {
   nativeAppearanceTask = nativeAppearanceTask.then(async () => {
     if (desktopAppearance !== appearance) return;
     try {
-      const out = await native.set_window_glass(glass, appearance !== "capsule-light");
+      const out = await native.set_window_glass(glass, dark);
       if (desktopAppearance === appearance && out?.active === true) {
         document.documentElement.dataset.windowGlass = "true";
       } else if (desktopAppearance === appearance) {
@@ -3973,9 +4027,9 @@ function resetPlayerBar() {
 // Windows 媒体风格播放/暂停图标
 const ICON_PLAY = '<svg viewBox="0 0 48 48" fill="currentColor"><path d="M16 10.5v27c0 1.2 1.3 1.9 2.3 1.3l20.6-13.5c1-.6 1-2 0-2.6L18.3 9.2c-1-.6-2.3.1-2.3 1.3z"/></svg>';
 const ICON_PAUSE = '<svg viewBox="0 0 48 48" fill="currentColor"><rect x="13" y="10" width="8" height="28" rx="1"/><rect x="27" y="10" width="8" height="28" rx="1"/></svg>';
-function setPlayIcon(playing) {
+function setPlayIcon(playing, force = false) {
   const next = !!playing;
-  if (setPlayIcon._last === next) return;
+  if (!force && setPlayIcon._last === next) return;
   setPlayIcon._last = next;
   $("btn-play").innerHTML = next ? ICON_PAUSE : ICON_PLAY;
   const vp = $("v-play");
@@ -4272,7 +4326,15 @@ audio.addEventListener("loadedmetadata", () => {
   mediaUpdatePosition();
   if (roomActive() || roomApplying()) return;
   const t = parseFloat(audio.dataset.resume || "0");
-  if (t > 3 && audio.duration && t < audio.duration - 3) audio.currentTime = t;
+  if (t > 0.5 && audio.duration && t < audio.duration - 1) {
+    audio.currentTime = t;
+    audio.dataset.resume = "";
+    if (!seekDrag.on) {
+      $("t-cur").textContent = fmt(audio.currentTime);
+      $("t-dur").textContent = fmt(audio.duration);
+      $("seek-fill").style.width = (audio.duration ? (audio.currentTime / audio.duration * 100) : 0) + "%";
+    }
+  }
 });
 audio.addEventListener("timeupdate", () => {
   if (window.BiliLive && window.BiliLive.isActive && window.BiliLive.isActive()) return;
@@ -9364,7 +9426,7 @@ function openLyric() {
     setupVideo(s);
     loadLyrics(s);
   }
-  setPlayIcon(!audio.paused);  // 按当前播放状态初始化视频底栏播放按钮
+  setPlayIcon(!audio.paused, true);  // 按当前播放状态初始化视频底栏播放按钮
   // 打开即同步一次时间; 音频尚未加载(启动恢复未播放)时用歌单元信息兜底
   if (audio.duration) {
     syncLoSeek();

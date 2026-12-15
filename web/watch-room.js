@@ -12,7 +12,19 @@
       const song = curSong();
       return song ? $(song.source === "bilibili" ? "lo-video-el" : "dy-video") : null;
     },
-    save: () => player.state.feedMode ? player.state.mainIndex : player.state.index,
+    restoreHost: true,
+    save: () => ({
+      feedMode: !!player.state.feedMode,
+      feedQueue: player.state.feedMode ? player.state.feedQueue.slice() : [],
+      feedLocked: !!player.state.feedLocked,
+      mainIndex: player.state.mainIndex,
+      plView: player.state.plView,
+      index: player.state.index,
+      time: audio.currentTime || 0,
+      duration: (Number.isFinite(audio.duration) && audio.duration > 0) ? audio.duration : (Number(curSong()?.duration) || 0),
+      rate: settings.rate || 1,
+      qn: biliQn,
+    }),
     apply(snapshot, showPlayer) {
       this.close();
       player.reset();
@@ -25,19 +37,42 @@
     },
     clear(hadSong) {
       this.close();
-      if (hadSong) clearRoomQueueLocal(false);
-      else audio.pause();
+      if (hadSong) {
+        player.state.feedMode = true;
+        player.state.feedQueue = [];
+        player.state.feedLocked = true;
+        player.state.index = -1;
+        player.state.plView = "feed";
+        player.reset();
+        if (player.clearPlayerBar) player.clearPlayerBar("尚未点播");
+        else { audio.pause(); audio.removeAttribute("src"); audio.load(); }
+        player.renderLists();
+      } else {
+        audio.pause();
+      }
     },
-    restore(index) {
+    restore(saved) {
       this.close();
       audio.pause();
       audio.removeAttribute("src");
       audio.load();
-      player.state.feedMode = false;
-      player.state.feedQueue = [];
-      player.state.index = index;
+      const s = (saved && typeof saved === "object") ? saved : {index: saved};
+      player.state.feedMode = !!s.feedMode;
+      player.state.feedQueue = Array.isArray(s.feedQueue) ? s.feedQueue : [];
+      player.state.feedLocked = !!s.feedLocked;
+      if (Number.isFinite(s.mainIndex)) player.state.mainIndex = s.mainIndex;
+      player.state.plView = s.plView || "feed";
+      player.state.index = Number.isFinite(s.index) ? s.index : -1;
+      if (Number.isFinite(s.rate) && s.rate > 0) {
+        settings.rate = s.rate;
+        audio.playbackRate = s.rate;
+        const spd = $("lo-speed");
+        if (spd) spd.value = String(s.rate);
+        window.MusicHubControls?.refreshSelects();
+      }
+      if (s.qn !== undefined) biliQn = s.qn;
       player.reset();
-      player.restorePlayerBar();
+      player.restorePlayerBar(s);
       player.renderLists();
     },
     select(song, list, qn, showPlayer) {
@@ -482,7 +517,7 @@
       try {
         if (!state.song) {
           if (window.BiliLive?.isActive?.()) window.BiliLive.closeRoom(true);
-          media.clear(!!previous?.song);
+          media.clear(true);
         } else if (liveSong(state.song)) {
           media.close?.();
           audio.pause();
@@ -491,6 +526,7 @@
           window.BiliLive?.openRoom?.(liveSeedFromSong(state.song), {
             fromWatchRoom: true,
             minimized: !showPlayer,
+            wantPlay: canAdvance(state),
             // 任何房间都把会话带过去: 本机取流时优先用房主账号(弹幕仍用自己账号)
             watchRoomSession: room.session || "",
             qn: lp.qn,
@@ -518,6 +554,7 @@
     }
     if (changed || previous.playbackRate !== state.playbackRate) window.MusicHubControls?.refreshSelects();
     syncMember(room, performance.now());
+    player.tick();
     if (changed) render();
   }
 
@@ -1248,8 +1285,8 @@
         const online = Number(room.onlineCount || 0);
         const total = Number(room.memberCount ?? online);
         const limit = Number(room.memberLimit || 20);
-        const modeTag = room.mediaMode && room.mediaMode !== "all" ? (" · " + mediaModeLabel(room.mediaMode)) : "";
-        badge.textContent = "持久" + modeTag + " · " + online + "/" + total + "/" + limit;
+        const modePrefix = room.mediaMode && room.mediaMode !== "all" ? (mediaModeLabel(room.mediaMode) + " · ") : "";
+        badge.textContent = modePrefix + online + "/" + total + "/" + limit;
         badge.title = "在线 " + online + " / 成员 " + total + " / 上限 " + limit + " · 类型：" + mediaModeLabel(room.mediaMode);
       } else {
         badge.textContent = "即时";
@@ -1268,23 +1305,47 @@
     list.replaceChildren(fragment);
     $("watch-room-directory-status").textContent = directory.serverError;
   }
+  function setRefreshBtnSpin(btn, on, startedAt) {
+    if (!btn) return;
+    if (btn._spinTimer) { clearTimeout(btn._spinTimer); btn._spinTimer = null; }
+    if (on) {
+      btn.disabled = true;
+      btn.classList.add("is-spinning");
+      return;
+    }
+    const remain = startedAt ? Math.max(0, 420 - (Date.now() - startedAt)) : 0;
+    const stop = () => {
+      btn._spinTimer = null;
+      btn.disabled = false;
+      btn.classList.remove("is-spinning");
+    };
+    if (remain > 0) btn._spinTimer = setTimeout(stop, remain);
+    else stop();
+  }
   async function refreshDirectory() {
     if (document.hidden || W.room || W.view !== "list" || directory.pending || $("watch-room-panel").classList.contains("hidden")) return;
     directory.pending = true;
+    const btn = $("watch-room-refresh");
+    const startedAt = Date.now();
+    setRefreshBtnSpin(btn, true);
     renderDirectory();
-    await Promise.all(["lan", "server"].map(async (source) => {
-      try {
-        const out = await query("/api/watch/rooms", {source});
-        directory[source] = out.rooms || [];
-        if (source === "server") directory.serverError = "";
-      } catch (error) {
-        directory[source] = [];
-        if (source === "server") directory.serverError = "房间服务器暂时不可用，可尝试加入局域网房间。";
-      }
+    try {
+      await Promise.all(["lan", "server"].map(async (source) => {
+        try {
+          const out = await query("/api/watch/rooms", {source});
+          directory[source] = out.rooms || [];
+          if (source === "server") directory.serverError = "";
+        } catch (error) {
+          directory[source] = [];
+          if (source === "server") directory.serverError = "房间服务器暂时不可用，可尝试加入局域网房间。";
+        }
+        renderDirectory();
+      }));
+    } finally {
+      directory.pending = false;
       renderDirectory();
-    }));
-    directory.pending = false;
-    renderDirectory();
+      setRefreshBtnSpin(btn, false, startedAt);
+    }
   }
   function connectionInfo(room) {
     return {session: room.session, base: room.base, roomId: room.roomId, name: room.roomName,
@@ -1423,7 +1484,12 @@
       rememberRoom(room.base ? connectionInfo(room) : null);
       setLobbyView("lobby");
       if (member || isPersistent) applyState(room, out.state);
-      else if (!out.lanUrls?.length && !out.relayUrl) setNotice("未检测到局域网地址，可以改用服务器开房。");
+      else {
+        if (window.BiliLive?.isActive?.()) window.BiliLive.closeRoom(true);
+        media.clear(true);
+        player.tick();
+        if (!out.lanUrls?.length && !out.relayUrl) setNotice("未检测到局域网地址，可以改用服务器开房。");
+      }
     } catch (error) {
       if (W.room && W.room.session === session) leave();
       else if (session && !resuming) request("/api/watch/leave", {session}, activeBase).catch(() => {});
@@ -1461,7 +1527,7 @@
       rememberRoom(null);
       request("/api/watch/leave", {session: room.session}, room.base).catch(() => {});
     }
-    if (room.liveSong || liveSong(room.state?.song)) {
+    if (room.liveSong || liveSong(room.state?.song) || window.BiliLive?.isActive?.()) {
       window.BiliLive?.closeRoom?.(true);
     }
     if (room.role === "member" || room.persistent || media.restoreHost) media.restore(room.savedPlayer);
@@ -1841,10 +1907,53 @@
     }
   }
 
+  // 节点按地区拼音字母排序: 一级大区(名称前缀, 如 亚太/北美/中国大陆) → 二级国家/地区 + 三级城市(region 字段, 如 中国香港/日本东京) → 名称
+  const relayCollator = (() => {
+    try { return new Intl.Collator("zh-Hans-CN-u-co-pinyin", { numeric: true, sensitivity: "base" }); }
+    catch (_) { return { compare: (a, b) => String(a).localeCompare(String(b), "zh-CN") }; }
+  })();
+
+  // 特殊权重: 中国大陆永远最上 → 澳门 → 台湾 → 香港 → 其余节点按 大区/地区/名称 拼音排序
+  const RELAY_ZONE_PIN = ["中国大陆"];
+  const RELAY_SPECIAL_PIN = ["澳门", "台湾", "香港"];
+
+  function relaySortKeys(n) {
+    const name = String(n?.name || n?.id || "");
+    const region = String(n?.region || "");
+    const idx = name.indexOf("-");
+    const zone = idx > 0 ? name.slice(0, idx).trim() : name;
+    let rank = RELAY_ZONE_PIN.length + RELAY_SPECIAL_PIN.length;
+    const zoneHit = RELAY_ZONE_PIN.indexOf(zone);
+    if (zoneHit >= 0) {
+      rank = zoneHit;
+    } else {
+      const text = region + " " + name;
+      const hit = RELAY_SPECIAL_PIN.findIndex((k) => text.includes(k));
+      if (hit >= 0) rank = RELAY_ZONE_PIN.length + hit;
+    }
+    return [rank, zone, region, name];
+  }
+
+  function sortRelayNodes(nodes) {
+    if (!Array.isArray(nodes)) return [];
+    return nodes
+      .map((n, i) => ({ n, i, k: relaySortKeys(n) }))
+      .sort((a, b) => {
+        for (let j = 0; j < a.k.length; j++) {
+          const x = a.k[j], y = b.k[j];
+          const c = (typeof x === "number" && typeof y === "number") ? x - y : relayCollator.compare(x, y);
+          if (c) return c;
+        }
+        return a.i - b.i;
+      })
+      .map((x) => x.n);
+  }
+
   function renderRelaysList() {
     const list = $("watch-relay-list");
     const verEl = $("watch-relay-ver");
     if (verEl) verEl.textContent = relayState.version ? ("v" + relayState.version) : "";
+    relayState.nodes = sortRelayNodes(relayState.nodes);
     populateNodeSelects();
     if (!list) return;
     list.textContent = "";
@@ -1891,10 +2000,10 @@
     if (relayState.probing) return;
     const btn = $("watch-relay-refresh");
     relayState.probing = !!probe;
-    const origText = btn ? btn.textContent : "";
+    const startedAt = probe ? Date.now() : 0;
     if (btn) {
-      btn.disabled = true;
-      if (probe) btn.textContent = "刷新中…";
+      if (probe) setRefreshBtnSpin(btn, true);
+      else btn.disabled = true;
     }
     if (!relayState.nodes.length) {
       try {
@@ -1907,10 +2016,7 @@
     }
     renderRelaysList();
     if (!probe) {
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = origText || "刷新";
-      }
+      setRefreshBtnSpin(btn, false, 0);
       return;
     }
     try {
@@ -1925,10 +2031,7 @@
       // 保留上次结果
     } finally {
       relayState.probing = false;
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = origText || "刷新";
-      }
+      setRefreshBtnSpin(btn, false, startedAt);
       renderRelaysList();
     }
   }
@@ -1954,7 +2057,7 @@
       relayState.updatingRelays = false;
       if (triggerBtn) {
         triggerBtn.disabled = false;
-        triggerBtn.textContent = origText || "更新节点";
+        triggerBtn.textContent = origText || "更新";
       }
     }
   }
@@ -2527,7 +2630,8 @@
       const room = W.room;
       const state = room.state || {};
       const member = isMember();
-      const playing = member ? !!canAdvance(state) : !!room.wantsPlay && !audio.ended;
+      const blocked = room.blocked.has(audio) || room.blocked.has(currentVideo());
+      const playing = !blocked && (member ? !!canAdvance(state) : !!room.wantsPlay && !audio.ended);
       const buffering = room.buffering || (member && state.hostBuffering);
       const duration = Number.isFinite(audio.duration) && (member ? state.song : room.sharing)
         ? audio.duration : state.duration || 0;

@@ -21,7 +21,7 @@
 
 /* 隐藏所有滚动条(内容仍可正常滚动) */
 ::-webkit-scrollbar { width: 0; height: 0; display: none; }
-html, body { scrollbar-width: none; -ms-overflow-style: none; }
+* { scrollbar-width: none; -ms-overflow-style: none; }
 
 html, body {
   margin: 0; padding: 0; height: 100%;
@@ -92,8 +92,8 @@ textarea, [contenteditable="true"],
 }
 body.skin-active #skin-bg { opacity: 1; }
 
-/* 经典模式整体轻透磨砂材质(与顶栏 #top.scrolled / 播放器 #player 保持一致, 不影响白色胶囊玻璃) */
-:root:not([data-appearance="capsule-light"]) {
+/* 经典模式整体轻透磨砂材质(与顶栏 #top.scrolled / 播放器 #player 保持一致) */
+:root:not([data-appearance$="-light"]) {
   --classic-glass: rgba(18, 18, 26, .42);
   --classic-glass-card: rgba(18, 18, 26, .46);
   --classic-glass-sheet: rgba(18, 18, 26, .68);
@@ -103,7 +103,7 @@ body.skin-active #skin-bg { opacity: 1; }
   --classic-glass-border-hi: rgba(255, 255, 255, .24);
   --classic-blur: blur(12px) saturate(135%);
 }
-:root:not([data-appearance="capsule-light"]) :is(.top-actions button, #search-open, .chip) {
+:root:not([data-appearance$="-light"]) :is(.top-actions button, #search-open, .chip) {
   background: var(--classic-glass-btn);
   border: 1px solid var(--classic-glass-border);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .08);
@@ -111,39 +111,39 @@ body.skin-active #skin-bg { opacity: 1; }
   backdrop-filter: var(--classic-blur);
   transition: background .16s ease, border-color .16s ease;
 }
-:root:not([data-appearance="capsule-light"]) :is(.top-actions button, #search-open, .chip):active {
+:root:not([data-appearance$="-light"]) :is(.top-actions button, #search-open, .chip):active {
   background: rgba(255, 255, 255, .14);
   border-color: var(--classic-glass-border-hi);
 }
-:root:not([data-appearance="capsule-light"]) .chip.on {
+:root:not([data-appearance$="-light"]) .chip.on {
   color: #fff;
   background: rgba(251, 114, 153, .28);
   border-color: rgba(251, 114, 153, .72);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .16);
 }
-:root:not([data-appearance="capsule-light"]) :is(.card, .quick-card, .row.bili-card, .blive-card) {
+:root:not([data-appearance$="-light"]) :is(.card, .quick-card, .row.bili-card, .blive-card) {
   background: var(--classic-glass-card);
   border: 1px solid var(--classic-glass-border);
   box-shadow: 0 4px 16px rgba(0, 0, 0, .18), inset 0 1px 0 rgba(255, 255, 255, .06);
   -webkit-backdrop-filter: var(--classic-blur);
   backdrop-filter: var(--classic-blur);
 }
-:root:not([data-appearance="capsule-light"]) .row.bili-card:active {
+:root:not([data-appearance$="-light"]) .row.bili-card:active {
   background: rgba(28, 28, 40, .54);
 }
-:root:not([data-appearance="capsule-light"]) :is(.sheet, .mb-panel, .watch-room-box) {
+:root:not([data-appearance$="-light"]) :is(.sheet, .mb-panel, .watch-room-box) {
   background: var(--classic-glass-sheet);
   border-color: var(--classic-glass-border);
   box-shadow: 0 -10px 32px rgba(0, 0, 0, .42), inset 0 1px 0 rgba(255, 255, 255, .10);
   -webkit-backdrop-filter: blur(16px) saturate(140%);
   backdrop-filter: blur(16px) saturate(140%);
 }
-:root:not([data-appearance="capsule-light"]) body.skin-active :is(.page, #searchpage, #up-page) {
+:root:not([data-appearance$="-light"]) body.skin-active :is(.page, #searchpage, #up-page) {
   background: rgba(14, 14, 22, .68);
   -webkit-backdrop-filter: blur(16px) saturate(135%);
   backdrop-filter: blur(16px) saturate(135%);
 }
-:root:not([data-appearance="capsule-light"]) :is(
+:root:not([data-appearance$="-light"]) :is(
   .mobile-skin-btn,
   .login-actions button,
   .watch-room-body button:not(.set-select-trigger),
@@ -157,7 +157,7 @@ body.skin-active #skin-bg { opacity: 1; }
   -webkit-backdrop-filter: var(--classic-blur);
   backdrop-filter: var(--classic-blur);
 }
-:root:not([data-appearance="capsule-light"]) :is(
+:root:not([data-appearance$="-light"]) :is(
   .mobile-skin-btn.primary,
   .login-actions button.primary,
   .sheet-tab.on,
@@ -169,7 +169,7 @@ body.skin-active #skin-bg { opacity: 1; }
   color: #fff;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .20);
 }
-:root:not([data-appearance="capsule-light"]) :is(
+:root:not([data-appearance$="-light"]) :is(
   .mobile-skin-btn:not(.primary),
   .login-actions button:not(.primary),
   .watch-room-body button:not(.set-select-trigger),
@@ -179,6 +179,177 @@ body.skin-active #skin-bg { opacity: 1; }
   background: rgba(255, 255, 255, .16);
   border-color: var(--classic-glass-border-hi);
 }
+
+/* 经典白色: 沿用经典轻透材质与布局, 透明度与经典深色保持一致 */
+:root[data-appearance="classic-light"] {
+  --classic-glass: rgba(248, 250, 255, .44);
+  --classic-glass-card: rgba(255, 255, 255, .46);
+  --classic-glass-sheet: rgba(249, 251, 255, .68);
+  --classic-glass-btn: rgba(255, 255, 255, .44);
+  --classic-glass-btn-soft: rgba(255, 255, 255, .46);
+  --classic-glass-border: rgba(55, 69, 106, .14);
+  --classic-glass-border-hi: rgba(55, 69, 106, .26);
+  --classic-blur: blur(12px) saturate(135%);
+}
+:root[data-appearance="classic-light"] :is(.top-actions button, #search-open, .chip) {
+  background: var(--classic-glass-btn);
+  border: 1px solid var(--classic-glass-border);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .65);
+  -webkit-backdrop-filter: var(--classic-blur);
+  backdrop-filter: var(--classic-blur);
+  transition: background .16s ease, border-color .16s ease;
+}
+:root[data-appearance="classic-light"] :is(.top-actions button, #search-open, .chip):active {
+  background: rgba(255, 255, 255, .68);
+  border-color: var(--classic-glass-border-hi);
+}
+:root[data-appearance="classic-light"] .chip.on {
+  color: var(--accent2);
+  background: rgba(170, 54, 92, .14);
+  border-color: rgba(170, 54, 92, .45);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .55);
+}
+:root[data-appearance="classic-light"] :is(.card, .quick-card, .row.bili-card, .row.dy-card, .blive-card) {
+  background: var(--classic-glass-card);
+  border: 1px solid var(--classic-glass-border);
+  box-shadow: 0 4px 16px rgba(39, 54, 89, .08), inset 0 1px 0 rgba(255, 255, 255, .65);
+  -webkit-backdrop-filter: var(--classic-blur);
+  backdrop-filter: var(--classic-blur);
+}
+:root[data-appearance="classic-light"] .row.bili-card:active {
+  background: rgba(242, 246, 255, .66);
+}
+:root[data-appearance="classic-light"] :is(.sheet, .mb-panel, .watch-room-box) {
+  background: var(--classic-glass-sheet);
+  border-color: var(--classic-glass-border);
+  box-shadow: 0 -10px 32px rgba(39, 54, 89, .14), inset 0 1px 0 rgba(255, 255, 255, .75);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
+  backdrop-filter: blur(16px) saturate(140%);
+}
+:root[data-appearance="classic-light"] #skin-bg .skin-bg-shade {
+  background: rgba(246, 249, 255, .46);
+}
+:root[data-appearance="classic-light"] body.skin-active :is(.page, #searchpage, #up-page, #up-space-page) {
+  background: rgba(246, 249, 255, .68);
+  -webkit-backdrop-filter: blur(16px) saturate(135%);
+  backdrop-filter: blur(16px) saturate(135%);
+}
+:root[data-appearance="classic-light"] :is(
+  .mobile-skin-btn,
+  .login-actions button,
+  .watch-room-body button:not(.set-select-trigger),
+  .sheet-tab,
+  .sec-refresh,
+  .blive-area-btn
+) {
+  background: var(--classic-glass-btn-soft);
+  border: 1px solid var(--classic-glass-border);
+  color: var(--fg);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .65);
+  -webkit-backdrop-filter: var(--classic-blur);
+  backdrop-filter: var(--classic-blur);
+}
+:root[data-appearance="classic-light"] :is(
+  .mobile-skin-btn.primary,
+  .login-actions button.primary,
+  .sheet-tab.on,
+  .blive-area-btn.on,
+  #mb-cmt-send
+) {
+  background: rgba(170, 54, 92, .90);
+  border-color: rgba(170, 54, 92, .42);
+  color: #fff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .25);
+}
+:root[data-appearance="classic-light"] :is(
+  .mobile-skin-btn:not(.primary),
+  .login-actions button:not(.primary),
+  .watch-room-body button:not(.set-select-trigger),
+  .sheet-tab:not(.on),
+  .sec-refresh
+):active {
+  background: rgba(255, 255, 255, .68);
+  border-color: var(--classic-glass-border-hi);
+}
+
+/* 白色磨砂玻璃移动端全量适配(常规 20% / 弹窗抽屉与覆层 35%) */
+:root[data-appearance="capsule-light"] :is(.top-actions button, #search-open, .chip) {
+  background: rgba(255, 255, 255, .20);
+  border: 1px solid rgba(55, 69, 106, .16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .58);
+  -webkit-backdrop-filter: blur(12px) saturate(145%);
+  backdrop-filter: blur(12px) saturate(145%);
+}
+:root[data-appearance="capsule-light"] :is(.top-actions button, #search-open, .chip):active {
+  background: rgba(255, 255, 255, .36);
+}
+:root[data-appearance="capsule-light"] .chip.on {
+  color: var(--accent2);
+  background: rgba(170, 54, 92, .14);
+  border-color: rgba(170, 54, 92, .48);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .55);
+}
+:root[data-appearance="capsule-light"] :is(.card, .quick-card, .row.bili-card, .row.dy-card, .blive-card) {
+  background: rgba(255, 255, 255, .20);
+  border: 1px solid rgba(55, 69, 106, .15);
+  box-shadow: 0 4px 16px rgba(39, 54, 89, .07), inset 0 1px 0 rgba(255, 255, 255, .58);
+  -webkit-backdrop-filter: blur(12px) saturate(145%);
+  backdrop-filter: blur(12px) saturate(145%);
+}
+:root[data-appearance="capsule-light"] :is(.sheet, .mb-panel, .watch-room-box) {
+  background: rgba(250, 252, 255, .35);
+  border-color: rgba(255, 255, 255, .45);
+  box-shadow: 0 -10px 32px rgba(39, 54, 89, .14), inset 0 1px 0 rgba(255, 255, 255, .70);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  backdrop-filter: blur(20px) saturate(160%);
+}
+:root[data-appearance="capsule-light"] #skin-bg .skin-bg-shade {
+  background: rgba(246, 249, 255, .20);
+}
+:root[data-appearance="capsule-light"] body.skin-active :is(.page, #searchpage, #up-page, #up-space-page) {
+  background: rgba(250, 252, 255, .35);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  backdrop-filter: blur(18px) saturate(150%);
+}
+:root[data-appearance="capsule-light"] :is(
+  .mobile-skin-btn:not(.primary),
+  .login-actions button:not(.primary),
+  .login-big:not(.primary),
+  .watch-room-body button:not(.set-select-trigger),
+  .sheet-tab:not(.on),
+  .sec-refresh,
+  .sh-chip,
+  .blive-area-btn:not(.on)
+) {
+  background: rgba(255, 255, 255, .20);
+  border: 1px solid rgba(55, 69, 106, .16);
+  color: var(--fg);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .58);
+  -webkit-backdrop-filter: blur(12px) saturate(145%);
+  backdrop-filter: blur(12px) saturate(145%);
+}
+:root[data-appearance="capsule-light"] #pullhint {
+  background: rgba(250, 252, 255, .35);
+  -webkit-backdrop-filter: blur(16px) saturate(150%);
+  backdrop-filter: blur(16px) saturate(150%);
+}
+
+/* 浅色模式(经典白色 / 白色磨砂玻璃)移动端共用细节适配 */
+[data-appearance$="-light"] .bc-cover { background: var(--bg3); }
+[data-appearance$="-light"] .bc-img-empty { color: var(--sub); }
+[data-appearance$="-light"] :is(.bc-more:active, #player button:active) { background: rgba(48, 59, 89, .09); }
+[data-appearance$="-light"] .mb-panel { border-left-color: var(--line); }
+[data-appearance$="-light"] :is(.mb-panel-mask, #watch-room-panel) { background: rgba(20, 28, 48, .26); }
+[data-appearance$="-light"] #pullhint {
+  background: rgba(250, 252, 255, .94);
+  color: var(--fg);
+  border: 1px solid var(--line);
+  box-shadow: 0 6px 20px rgba(39, 54, 89, .16);
+}
+[data-appearance$="-light"] .login-state.on { color: #16a34a; }
+[data-appearance$="-light"] :is(.sec-refresh.danger, .bili-hist-del:active, .mb-cmt-btn.del) { color: #dc2626; }
+[data-appearance$="-light"] .sh-tag.new { background: rgba(22, 163, 74, .12); color: #15803d; }
+
 body.skin-active :is(#sources, #tabs, #view, #pullhint) {
   position: relative;
   z-index: 1;
@@ -200,8 +371,13 @@ body.skin-active :is(#sources, #tabs, #view, #pullhint) {
   -webkit-backdrop-filter: blur(12px) saturate(135%);
   backdrop-filter: blur(12px) saturate(135%);
 }
+:root[data-appearance="classic-light"] #top.scrolled {
+  background: rgba(249, 251, 255, .44);
+}
 :root[data-appearance="capsule-light"] #top.scrolled {
-  background: rgba(249, 251, 255, .42);
+  background: rgba(255, 255, 255, .20);
+  -webkit-backdrop-filter: blur(14px) saturate(150%);
+  backdrop-filter: blur(14px) saturate(150%);
 }
 #brand { min-width: 0; overflow: hidden; font-size: 20px; font-weight: 800; letter-spacing: .5px; }
 #ver { font-size: 11px; font-weight: 500; color: var(--sub); margin-left: 6px; }

@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>Galaxveil</title>
-<link rel="stylesheet" href="/web/style.css?v=1.0.2.43">
-<link rel="stylesheet" href="/web/ui-controls.css?v=1.0.2.41">
+<link rel="stylesheet" href="/web/style.css?v=1.0.2.46-r6">
+<link rel="stylesheet" href="/web/ui-controls.css?v=1.0.2.46-r6">
 <link rel="stylesheet" href="/web/bili-live.css?v=1.0.2.25">
 </head>
 <body>
@@ -325,7 +325,8 @@
         <label for="set-appearance">界面样式</label>
         <select id="set-appearance" data-ui-select>
           <option value="classic">经典</option>
-          <option value="capsule-light">白色胶囊玻璃</option>
+          <option value="classic-light">经典白色</option>
+          <option value="capsule-light">白色磨砂玻璃</option>
         </select>
       </div>
     </div>
@@ -733,8 +734,8 @@
       <div class="watch-relay-head">
         <span class="watch-relay-title">服务器节点 <small id="watch-relay-ver"></small></span>
         <div class="watch-relay-tools">
-          <button type="button" class="watch-mini-btn" id="watch-relay-refresh">刷新</button>
-          <button type="button" class="watch-mini-btn primary" id="watch-relay-update">更新节点</button>
+          <button type="button" class="watch-mini-btn watch-icon-refresh" id="watch-relay-refresh" title="刷新节点延迟" aria-label="刷新节点延迟"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>
+          <button type="button" class="watch-mini-btn primary" id="watch-relay-update" title="更新节点配置">更新</button>
         </div>
       </div>
       <div id="watch-relay-list" class="watch-relay-list"></div>
@@ -774,7 +775,7 @@
       <button class="go-btn" id="watch-room-confirm-create" type="submit">确认创建</button>
     </form>
     <div id="watch-room-list-menu" class="hidden">
-      <div class="set-row"><input id="watch-room-room-query" type="search" placeholder="搜索房间名或房间码" aria-label="搜索房间"><button class="go-btn ghost" id="watch-room-refresh" type="button">刷新</button></div>
+      <div class="set-row"><input id="watch-room-room-query" type="search" placeholder="搜索房间名或房间码" aria-label="搜索房间"><button class="go-btn ghost watch-icon-refresh" id="watch-room-refresh" type="button" title="刷新房间列表" aria-label="刷新房间列表"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button></div>
       <div class="watch-room-results" id="watch-room-directory"></div>
       <div class="set-hint" id="watch-room-directory-status" role="status"></div>
     </div>
@@ -928,12 +929,12 @@
   </div>
 </div>
 
-<script src="/web/ui-controls.js?v=1.0.2.41"></script>
+<script src="/web/ui-controls.js?v=1.0.2.46-r6"></script>
 <script src="/web/bangumi.js"></script>
 <script src="/web/mpegts.min.js"></script>
 <script src="/web/playback-retry.js?v=1.0.2.26-r2"></script>
-<script src="/web/bili-live.js?v=1.0.2.26-r2"></script>
-<script src="/web/app.js?v=1.0.2.43"></script>
-<script src="/web/watch-room.js?v=1.0.2.42"></script>
+<script src="/web/bili-live.js?v=1.0.2.46-r2"></script>
+<script src="/web/app.js?v=1.0.2.46-r6"></script>
+<script src="/web/watch-room.js?v=1.0.2.46-r5"></script>
 </body>
 </html>

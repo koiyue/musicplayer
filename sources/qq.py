@@ -894,21 +894,106 @@ def _qq_post_auth(url_tpl, extra_fields, referer="https://y.qq.com/n/ryqq/profil
     return {"error": "QQ 音乐 Cookie 已过期，请重新登录", "expired": True}
 
 
+def _qq_musics_rpc(module, method, param, timeout=12):
+    """带自动续期重试的 QQ 音乐 u.y.qq.com/cgi-bin/musics.fcg 签名 RPC."""
+    maybe_auto_refresh(force=False)
+    for attempt in range(2):
+        ck_dict = _load_cookie()
+        ck_str = _cookie_str()
+        if not ck_str:
+            return {"error": "请先登录 QQ 音乐"}
+        uin = _uin()
+        gk = _gtk_login()
+        key = str(ck_dict.get("qqmusic_key") or ck_dict.get("qm_keyst") or ck_dict.get("music_key") or "")
+        tme_type = _tme_login_type(ck_dict)
+        payload = {
+            "comm": {
+                "ct": 24,
+                "cv": 4747474,
+                "format": "json",
+                "inCharset": "utf-8",
+                "outCharset": "utf-8",
+                "notice": 0,
+                "platform": "yqq.json",
+                "needNewCode": 1,
+                "uin": uin,
+                "g_tk_new_20200303": gk,
+                "g_tk": gk,
+                "authst": key,
+                "tmeLoginType": tme_type,
+            },
+            "req": {
+                "module": module,
+                "method": method,
+                "param": param,
+            },
+        }
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        url = ("https://u.y.qq.com/cgi-bin/musics.fcg?_=%d&sign=%s"
+               % (int(time.time() * 1000), _zzc_sign(raw)))
+        h = _headers(ck_str)
+        h["User-Agent"] = UA
+        h["Content-Type"] = "application/json; charset=UTF-8"
+        req = urllib.request.Request(url, data=raw, headers=h, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                j = json.loads(resp.read(256 * 1024).decode("utf-8", "replace"))
+        except Exception as e:
+            return {"error": "网络请求失败: %s" % e}
+        if not isinstance(j, dict):
+            return {"error": "QQ 音乐返回格式异常"}
+        code = j.get("code")
+        req_obj = j.get("req") if isinstance(j.get("req"), dict) else {}
+        req_code = req_obj.get("code")
+        if code in _AUTH_EXPIRED_CODES or req_code in _AUTH_EXPIRED_CODES:
+            if attempt == 0 and refresh_cookie(force=True).get("ok"):
+                continue
+            return {"error": "QQ 音乐 Cookie 已过期，请重新登录", "expired": True}
+        if code not in (0, None):
+            return {"error": str(j.get("msg") or ("QQ 音乐请求失败(code=%s)" % code))}
+        return req_obj
+    return {"error": "QQ 音乐 Cookie 已过期，请重新登录", "expired": True}
+
+
+def _resolve_dir_and_song(dirid, song_id="", song_mid=""):
+    did_s = str(dirid or "").strip()
+    if not did_s:
+        return None, None, "歌单参数不完整"
+    try:
+        did_int = int(did_s)
+    except (TypeError, ValueError):
+        return None, None, "歌单 ID 无效"
+    ck = _cookie_str()
+    if not ck:
+        return None, None, "请先登录 QQ 音乐"
+    sid = str(song_id or "").strip()
+    if not sid or not sid.isdigit():
+        sid = _qq_resolve_songid(song_mid or sid, ck)
+    if not sid or not sid.isdigit():
+        return None, None, "无法定位该歌曲的 QQ 音乐 ID"
+    return did_int, int(sid), None
+
+
 def create_playlist(name):
     if not _cookie_str():
         return {"error": "请先登录 QQ 音乐"}
     name = str(name or "").strip()[:40]
     if not name:
         return {"error": "歌单名称不能为空"}
-    j = _qq_post_auth(
-        "https://c.y.qq.com/splcloud/fcgi-bin/create_playlist.fcg?g_tk=%d",
-        {"source": "103", "dirName": name},
-    )
-    if not isinstance(j, dict):
-        return {"error": "创建歌单失败"}
-    if j.get("code") not in (0, None) or j.get("error"):
-        return {"error": str(j.get("msg") or j.get("error") or ("创建歌单失败(code=%s)" % j.get("code")))}
-    return {"ok": True, "id": j.get("tid") or "", "dirid": j.get("dirid"), "name": name}
+    req_obj = _qq_musics_rpc("music.musicasset.PlaylistBaseWrite", "AddPlaylist", {"dirName": name})
+    if not isinstance(req_obj, dict) or req_obj.get("error"):
+        return {"error": str((req_obj or {}).get("error") or "创建歌单失败")}
+    code = req_obj.get("code")
+    data = req_obj.get("data") or {}
+    if code not in (0, None):
+        return {"error": str(data.get("msg") or ("创建歌单失败(code=%s)" % code))}
+    res = data.get("result") or {}
+    return {
+        "ok": True,
+        "id": res.get("tid") or "",
+        "dirid": res.get("dirId"),
+        "name": res.get("dirName") or name,
+    }
 
 
 def rename_playlist(dirid, name):
@@ -918,13 +1003,22 @@ def rename_playlist(dirid, name):
     name = str(name or "").strip()[:40]
     if not did or not name:
         return {"error": "歌单参数不完整"}
-    j = _qq_post_auth(
-        "https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_moddir.fcg?g_tk=%d",
-        {"source": "103", "dirid": did, "dirName": name},
+    try:
+        did_int = int(did)
+    except (TypeError, ValueError):
+        return {"error": "歌单 ID 无效"}
+    req_obj = _qq_musics_rpc(
+        "music.musicasset.PlaylistBaseWrite",
+        "EditPlaylist",
+        {"dirId": did_int, "dirNewName": name, "mask": 1},
     )
-    if not isinstance(j, dict) or j.get("code") not in (0, None) or j.get("error"):
-        return {"error": str((j or {}).get("msg") or (j or {}).get("error") or ("重命名失败(code=%s)" % (j or {}).get("code")))}
-    return {"ok": True, "dirid": did, "name": name}
+    if not isinstance(req_obj, dict) or req_obj.get("error"):
+        return {"error": str((req_obj or {}).get("error") or "重命名失败")}
+    code = req_obj.get("code")
+    data = req_obj.get("data") or {}
+    if code not in (0, None):
+        return {"error": str(data.get("msg") or ("重命名失败(code=%s)" % code))}
+    return {"ok": True, "dirid": did_int, "name": name}
 
 
 def delete_playlist(dirid):
@@ -935,60 +1029,57 @@ def delete_playlist(dirid):
         return {"error": "歌单 ID 无效"}
     if did == "201":
         return {"error": "无法删除「我喜欢」默认歌单"}
-    j = _qq_post_auth(
-        "https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_deldir.fcg?g_tk=%d",
-        {"source": "103", "dirid": did},
-    )
-    if not isinstance(j, dict) or j.get("code") not in (0, None) or j.get("error"):
-        return {"error": str((j or {}).get("msg") or (j or {}).get("error") or ("删除歌单失败(code=%s)" % (j or {}).get("code")))}
+    try:
+        did_int = int(did)
+    except (TypeError, ValueError):
+        return {"error": "歌单 ID 无效"}
+    req_obj = _qq_musics_rpc("music.musicasset.PlaylistBaseWrite", "DelPlaylist", {"dirId": did_int})
+    if not isinstance(req_obj, dict) or req_obj.get("error"):
+        return {"error": str((req_obj or {}).get("error") or "删除歌单失败")}
+    code = req_obj.get("code")
+    data = req_obj.get("data") or {}
+    if code not in (0, None):
+        return {"error": str(data.get("msg") or ("删除歌单失败(code=%s)" % code))}
     return {"ok": True}
 
 
-def add_to_playlist(dirid, song_mid):
-    if not _cookie_str():
-        return {"error": "请先登录 QQ 音乐"}
-    did = str(dirid or "").strip()
-    mid = str(song_mid or "").strip()
-    if not did or not mid:
-        return {"error": "参数不完整"}
-    j = _qq_post_auth(
-        "https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_add2songdir.fcg?g_tk=%d",
-        {
-            "typelist": "13",
-            "midlist": mid,
-            "dirid": did,
-            "addtype": "",
-            "source": "153",
-            "r2": "0",
-            "r3": "1",
-        },
+def add_to_playlist(dirid, song_mid, song_id=""):
+    did_int, sid_int, err = _resolve_dir_and_song(dirid, song_id=song_id, song_mid=song_mid)
+    if err:
+        return {"error": err}
+    req_obj = _qq_musics_rpc(
+        "music.musicasset.PlaylistDetailWrite",
+        "AddSonglist",
+        {"dirId": did_int, "v_songInfo": [{"songType": 0, "songId": sid_int}]},
     )
-    if not isinstance(j, dict) or j.get("error"):
-        return {"error": str((j or {}).get("error") or "添加歌曲失败")}
-    code = j.get("code")
+    if not isinstance(req_obj, dict) or req_obj.get("error"):
+        return {"error": str((req_obj or {}).get("error") or "添加歌曲失败")}
+    code = req_obj.get("code")
     if code == 21:
         return {"ok": True, "existed": True}
+    data = req_obj.get("data") or {}
     if code not in (0, None):
-        return {"error": str(j.get("msg") or ("添加歌曲失败(code=%s)" % code))}
-    return {"ok": True, "existed": False}
+        return {"error": str(data.get("msg") or ("添加歌曲失败(code=%s)" % code))}
+    songlist = (data.get("result") or {}).get("songlist") or []
+    existed = bool(songlist and isinstance(songlist[0], dict) and songlist[0].get("existed"))
+    return {"ok": True, "existed": existed}
 
 
 def remove_from_playlist(dirid, song_id="", song_mid=""):
-    ck = _cookie_str()
-    if not ck:
-        return {"error": "请先登录 QQ 音乐"}
-    did = str(dirid or "").strip()
-    sid = str(song_id or "").strip()
-    if not sid or not sid.isdigit():
-        sid = _qq_resolve_songid(song_mid or sid, ck)
-    if not did or not sid:
-        return {"error": "无法定位该歌曲的 QQ 音乐 ID"}
-    j = _qq_post_auth(
-        "https://c.y.qq.com/qzone/fcg-bin/fcg_music_delbatchsong.fcg?g_tk=%d",
-        {"dirid": did, "ids": sid, "types": "3", "source": "103"},
+    did_int, sid_int, err = _resolve_dir_and_song(dirid, song_id=song_id, song_mid=song_mid)
+    if err:
+        return {"error": err}
+    req_obj = _qq_musics_rpc(
+        "music.musicasset.PlaylistDetailWrite",
+        "DelSonglist",
+        {"dirId": did_int, "v_songInfo": [{"songType": 0, "songId": sid_int}]},
     )
-    if not isinstance(j, dict) or j.get("code") not in (0, None) or j.get("error"):
-        return {"error": str((j or {}).get("msg") or (j or {}).get("error") or ("移除歌曲失败(code=%s)" % (j or {}).get("code")))}
+    if not isinstance(req_obj, dict) or req_obj.get("error"):
+        return {"error": str((req_obj or {}).get("error") or "移除歌曲失败")}
+    code = req_obj.get("code")
+    data = req_obj.get("data") or {}
+    if code not in (0, None):
+        return {"error": str(data.get("msg") or ("移除歌曲失败(code=%s)" % code))}
     return {"ok": True}
 
 

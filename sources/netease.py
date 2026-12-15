@@ -361,6 +361,7 @@ def _weapi_post(path, payload, cookie):
     """返回 (json_dict, set_cookie_dict); 失败时 json_dict 带 error."""
     body = urllib.parse.urlencode(_weapi_encrypt(payload)).encode("utf-8")
     h = _headers(cookie)
+    h.setdefault("User-Agent", UA)
     h["Content-Type"] = "application/x-www-form-urlencoded"
     try:
         raw, setck = _post_v4(path, body, h)
@@ -853,6 +854,10 @@ def _weapi_authed(path, payload):
     ck = _cookie_str()
     if not ck:
         return {"error": "请先登录网易云音乐"}
+    if "os=" not in ck:
+        ck = ck + "; os=pc"
+    if "appver=" not in ck:
+        ck = ck + "; appver=2.9.7"
     csrf = _session_value(ck, "__csrf")
     body = dict(payload or {})
     if csrf:
