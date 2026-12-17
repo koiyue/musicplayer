@@ -1,0 +1,54 @@
+# -*- coding: utf-8 -*-
+'''QQ 音乐 Provider: 组合账号/续期/客户端/歌单/首页/目录/取流各协作者.'''
+from ..base import MusicProvider
+from .account import QqAccount
+from .auth import QqAuthService
+from .catalog import QqCatalog
+from .client import QqClient
+from .home import QqHomeService
+from .playlists import QqPlaylistManager
+from .refresher import QqCookieRefresher
+from .stream import QqStreamResolver
+
+
+class QqProvider(MusicProvider):
+    name = 'qq'
+    display_name = 'QQ音乐'
+
+    def __init__(self):
+        self.account = QqAccount()
+        self.refresher = QqCookieRefresher(self.account)
+        self.auth = QqAuthService(self.account, self.refresher)
+        self.client = QqClient(self.account, self.refresher)
+        self.playlists = QqPlaylistManager(self.account, self.refresher, self.client)
+        self.home_service = QqHomeService(self.account)
+        self.catalog = QqCatalog(self.account, self.refresher, self.home_service.fast_get)
+        self.streams = QqStreamResolver(self.account, self.refresher)
+
+    # ---------- MusicProvider 接口 ----------
+
+    def search(self, keyword, limit=30, page=1):
+        return self.catalog.search(keyword, limit=limit, page=page)
+
+    def get_playlist(self, ref, quick=False):
+        return self.catalog.get_playlist(ref, quick=quick)
+
+    def get_stream(self, song, quality='exhigh'):
+        return self.streams.get_stream(song, quality)
+
+    def get_lyrics(self, song):
+        return self.catalog.get_lyrics(song)
+
+    def home(self, limit=30, nocache=False):
+        return self.home_service.home(limit=limit, nocache=nocache)
+
+    def recommend(self, limit=30, mode=None, topid=None, albumid=None):
+        return self.home_service.recommend(limit=limit, mode=mode, topid=topid, albumid=albumid)
+
+    # ---------- QQ 特有能力 ----------
+
+    def list_my_playlists(self):
+        return self.playlists.list_mine()
+
+    def hq_purl(self, songmid, quality='M800'):
+        return self.streams.hq_purl(songmid, quality)
