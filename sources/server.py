@@ -90,14 +90,13 @@ IMG_HOSTS = ("hdslb.com", "biliimg.com", "bilibili.com",
              "douyucdn.cn", "douyu.com")
 IMG_MAX = 10 * 1024 * 1024
 
-SRC = {
-    "netease": netease,
-    "qq": qq,
-    "migu": migu,
-    "bilibili": bilibili,
-    "douyin": douyin,
-    "douyu": douyu,
-}
+# 音源统一经注册表取 provider(导入上面的兼容模块即触发注册)
+SRC = {n: registry.get(n) for n in ("netease", "qq", "migu", "bilibili", "douyin", "douyu")}
+
+
+def _sname(source):
+    """provider 的音源名; None 表示未知音源."""
+    return getattr(source, "name", None)
 
 _queue_lock = threading.Lock()
 _pl_lock = threading.Lock()
@@ -2045,10 +2044,10 @@ def _call_get_stream(src, song, quality=None):
 # ---------- 一起看元数据(三处入口共用) ----------
 def _watch_meta_basic(source, kind, song, g, kook=False):
     # 弹幕/评论/分P/统计/清晰度/歌词: 命中返回 (状态码, 响应体), 否则 None
-    is_bili = source is bilibili
+    is_bili = _sname(source) == "bilibili"
     if kind == "danmaku" and is_bili:
         return 200, source.get_danmaku(song)
-    if kind == "comments" and source in (bilibili, douyin):
+    if kind == "comments" and _sname(source) in ("bilibili", "douyin"):
         if is_bili:
             return 200, source.get_comments(
                 song, page=int(g("page", "1") or 1), size=int(g("size", "20") or 20),
@@ -2073,8 +2072,8 @@ def _watch_meta_basic(source, kind, song, g, kook=False):
 
 
 def _watch_meta_is_stream(kind, source):
-    return ((kind == "stream_audio" and source in (netease, qq, migu, bilibili, douyin)) or
-            (kind == "stream_video" and source in (bilibili, douyin)))
+    return ((kind == "stream_audio" and _sname(source) in ("netease", "qq", "migu", "bilibili", "douyin")) or
+            (kind == "stream_video" and _sname(source) in ("bilibili", "douyin")))
 
 
 def _watch_meta_stream(source, kind, song, g):
@@ -3981,7 +3980,7 @@ class Handler(BaseHTTPRequestHandler):
             if not state.get("ok"):
                 return self._send(403, {"ok": False, "error": "会话无效"})
             source = SRC.get(g("source"))
-            if source not in (bilibili, douyin):
+            if _sname(source) not in ("bilibili", "douyin"):
                 return self._send(400, {"ok": False, "error": "不支持的音源"})
             try:
                 out = source.search(g("keyword"), limit=min(30, int(g("limit", "20") or 20)), page=1)
@@ -5613,7 +5612,7 @@ class Handler(BaseHTTPRequestHandler):
             if not WATCH.can_control(_watch_private_id(g("session"))):
                 return self._send(403, {"ok": False, "error": "当前没有房间操作权限"})
             source = SRC.get(g("source"))
-            if source not in (bilibili, douyin):
+            if _sname(source) not in ("bilibili", "douyin"):
                 return self._send(400, {"ok": False, "error": "不支持的音源"})
             try:
                 out = source.search(g("keyword"), limit=min(30, int(g("limit", "20") or 20)), page=1)

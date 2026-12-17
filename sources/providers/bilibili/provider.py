@@ -17,8 +17,8 @@ class BilibiliProvider(MusicProvider):
     def get_stream(self, song, quality=None):
         return video.get_stream(song)
 
-    def recommend(self, limit=30, mode=None, topid=None, albumid=None):
-        return _rec.recommend(None, limit=limit, mode=mode, topid=topid, albumid=albumid)
+    def recommend(self, limit=30, mode=None, topid=None, albumid=None, pn=1):
+        return _rec.recommend(None, limit=limit, pn=pn, mode=mode, topid=topid, albumid=albumid)
 
     # ---- 哔哩哔哩特有能力 ----
     def get_video(self, s, qn=None, room=False):
