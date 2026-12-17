@@ -1136,83 +1136,11 @@ class DesktopLyrics:
                     kara_bx = kara_x_start + int(kara_tw * min(1.0, max(0.0, frac)))
             # 不可见(alpha=1)命中带: 窗口按逐像素 alpha 穿透, 只画字形的话必须精确
             # 点到笔画才能拖动/唤出按钮层, 表现为"有时候点不动"; 给歌词文字铺满命中带.
-            hit_brush = gdi32.CreateSolidBrush(0x00000100)
-            if kara_tw:
-                user32.FillRect(self._mask_dc, ctypes.byref(_RECT(
-                    max(0, kara_x_start - 12), y0,
-                    min(W, kara_x_start + kara_tw + 12), y0 + pitch)), hit_brush)
-            elif not st:
-                cur, nxt = self._current_next()
-                w = self._text_w(self._mask_dc, cur, fs, True)
-                if nxt:
-                    w = max(w, self._text_w(self._mask_dc, nxt, fs, False))
-                if w:
-                    user32.FillRect(self._mask_dc, ctypes.byref(_RECT(
-                        max(0, (W - w) // 2 - 12), center - pitch // 2,
-                        min(W, (W + w) // 2 + 12),
-                        center + pitch // 2 + (pitch if nxt else 0))), hit_brush)
-            gdi32.DeleteObject(hit_brush)
+            self._paint_hit_band(W, y0, pitch, center, fs, st, kara_tw, kara_x_start)
             # 通道即元素身份: 纯蓝=已唱(白), 纯红=未唱/相邻行(灰), 纯绿=控件
-            if st:
-                shift = shift * shift * (3 - 2 * shift)  # smoothstep
-                clip = gdi32.CreateRectRgn(0, y0, W, y0 + pitch)
-                for j in (idx - 1, idx, idx + 1):
-                    if not (0 <= j < len(lines)):
-                        continue
-                    txt = str(lines[j].get("text") or "")
-                    if not txt:
-                        continue
-                    yc = int(center + (j - idx - shift) * pitch)
-                    r = _RECT(14, yc - pitch // 2, W - 14, yc + pitch // 2)
-                    gdi32.SelectClipRgn(self._mask_dc, clip)
-                    if j == idx:
-                        tw, x_start, bx = kara_tw, kara_x_start, kara_bx
-                        rgn = gdi32.CreateRectRgn(x_start, y0, bx, y0 + pitch)
-                        gdi32.SelectClipRgn(self._mask_dc, rgn)
-                        self._draw(self._mask_dc, txt, r, fs, 0x00FF0000, True, center=True)
-                        gdi32.DeleteObject(rgn)
-                        rgn = gdi32.CreateRectRgn(bx, y0, x_start + tw + 8, y0 + pitch)
-                        gdi32.SelectClipRgn(self._mask_dc, rgn)
-                        self._draw(self._mask_dc, txt, r, fs, 0x000000FF, True, center=True)
-                        gdi32.DeleteObject(rgn)
-                    else:
-                        self._draw(self._mask_dc, txt, r, fs, 0x000000FF, False, center=True)
-                gdi32.DeleteObject(clip)
-                gdi32.SelectClipRgn(self._mask_dc, None)
-            else:
-                current, nxt = self._current_next()
-                self._draw(self._mask_dc, current,
-                           _RECT(14, center - pitch // 2, W - 14, center + pitch // 2),
-                           fs, 0x00FF0000, True, center=True)
-                if nxt:
-                    self._draw(self._mask_dc, nxt,
-                               _RECT(14, center + pitch // 2, W - 14, center + pitch // 2 + pitch),
-                               other, 0x000000FF, False, center=True)
+            self._paint_lyrics(W, y0, pitch, center, fs, other, st, kara_tw, kara_x_start, kara_bx)
             # 按钮层默认隐藏(整窗穿透), 点击歌词字形唤出后才绘制; 锁定态 锁 字为红色
-            bh = self._strip()
-            if self._ui_shown:
-                for x0, x1, label, key, fsize in self._controls():
-                    # 命中底: 绿通道=1(alpha=1)视觉不可见, 保证整个按钮格都能点中
-                    hit_brush = gdi32.CreateSolidBrush(0x00000100)
-                    user32.FillRect(self._mask_dc, ctypes.byref(
-                        _RECT(x0, 2, x1, 2 + bh)), hit_brush)
-                    gdi32.DeleteObject(hit_brush)
-                    if key == "lock":
-                        # 实体底: 整个方格填充低强度灰(绿通道 70), alpha>0 保证
-                        # 锁定态(无隐形底)也能在方格内任意位置命中上锁/解锁
-                        pen = gdi32.CreatePen(0, 1, 0x00004600)
-                        brush = gdi32.CreateSolidBrush(0x00004600)
-                        oldp = gdi32.SelectObject(self._mask_dc, pen)
-                        oldbr = gdi32.SelectObject(self._mask_dc, brush)
-                        rad = max(4, int(bh * 0.30))
-                        gdi32.RoundRect(self._mask_dc, x0 + 2, 4, x1 - 2, 4 + bh - 2, rad, rad)
-                        gdi32.SelectObject(self._mask_dc, oldp)
-                        gdi32.SelectObject(self._mask_dc, oldbr)
-                        gdi32.DeleteObject(pen)
-                        gdi32.DeleteObject(brush)
-                    color = 0x0000FFFF if (key == "lock" and self._locked) else 0x0000FF00
-                    self._draw(self._mask_dc, label, _RECT(x0, 4, x1, 4 + bh),
-                               fsize, color, False, center=True)
+            self._paint_controls()
             # 按钮层显示时整窗为实体命中区(可任意位置拖动/点按钮);
             # 隐藏时只保留歌词文字带可点, 其余穿透到桌面。
             veil_on = self._ui_shown
@@ -1233,77 +1161,165 @@ class DesktopLyrics:
                 cx0, cx1 = self._content_span(st, fs, W, self._ui_shown)
             if cx1 - cx0 < 1:
                 cx0, cx1 = 0, W
-            mask_view = self._numpy_view(self._mask_bits, h, W)
-            out_view = self._numpy_view(self._final_bits, h, W)
-            if mask_view is None or out_view is None:
-                # 无 numpy 兜底: 整窗逐像素(慢, 仅异常环境)
-                mask = ctypes.string_at(self._mask_bits, h * W * 4)
-                base = bytes((0, 0, 0, _BASE_ALPHA if veil_on else 0))
-                ba = bytearray(base * (h * W))
-                lut_main = self._main_lut()
-                lut_sub, lut_ctrl, lut_red = self._sub_lut(), _LUT_CTRL, _LUT_RED
-                end = h * W * 4
-                for off in range(0, end, 4):
-                    b = mask[off]
-                    g = mask[off + 1]
-                    r = mask[off + 2]
-                    if b:
-                        ba[off:off + 4] = lut_main[b]
-                    elif g and r:
-                        ba[off:off + 4] = lut_red[g if g > r else r]
-                    elif r:
-                        ba[off:off + 4] = lut_sub[r]
-                    elif g:
-                        ba[off:off + 4] = lut_ctrl[g]
-                ctypes.memmove(self._final_bits, bytes(ba), h * W * 4)
-            else:
-                # 只合成实际着墨的列, 并直接写入最终 DIB(省掉整窗 bytes 拷贝)
-                m = mask_view[:, cx0:cx1, :]
-                bch = m[..., 0].astype(_np.int32)
-                gch = m[..., 1].astype(_np.int32)
-                rch = m[..., 2].astype(_np.int32)
-                cR, cG, cB = self._color
-                # 未唱 = 当前颜色稍变灰(淡化 45%), 按钮仍为固定亮灰
-                gray_r = rch * cR * 45 // (255 * 100) + gch * 229 // 255
-                gray_g = rch * cG * 45 // (255 * 100) + gch * 229 // 255
-                gray_b = rch * cB * 45 // (255 * 100) + gch * 229 // 255
-                pr = _np.clip(bch * cR // 255 + gray_r, 0, 255)
-                pg = _np.clip(bch * cG // 255 + gray_g, 0, 255)
-                pb = _np.clip(bch * cB // 255 + gray_b, 0, 255)
-                red = (bch == 0) & (gch > 0) & (rch > 0)
-                v = _np.maximum.reduce([bch, gch, rch])
-                aa = _np.where(red, v, _np.clip(bch + rch + gch, 0, 255))
-                if veil_on:
-                    aa = _np.where(aa > 0, aa, _BASE_ALPHA)
-                if not inc and (self._painted_span != (cx0, cx1)
-                                or self._painted_veil != veil_on):
-                    # 列范围/命中底状态变化(换句/锁定切换): 先清空整窗, 避免旧像素残留
-                    out_view[:] = 0
-                    self._painted_span = (cx0, cx1)
-                    self._painted_veil = veil_on
-                    if veil_on:
-                        # 整窗不可见命中底: 只填 alpha=1, RGB 保持 0(不增加逐像素运算)
-                        out_view[..., 3] = _BASE_ALPHA
-                dst = out_view[:, cx0:cx1, :]
-                dst[..., 0] = _np.where(red, 0, pb)
-                dst[..., 1] = _np.where(red, 0, pg)
-                dst[..., 2] = _np.where(red, v, pr)
-                dst[..., 3] = aa
-            rr = _RECT()
-            user32.GetWindowRect(hwnd, ctypes.byref(rr))
-            if (rr.bottom - rr.top) != h or (rr.right - rr.left) != W:
-                # 字号/屏幕变化时按左上角锚点调整窗口尺寸, 边距保持固定
-                user32.SetWindowPos(hwnd, _HWND_TOPMOST_PTR, 0, 0, W, h,
-                                    _SWP_NOMOVE | _SWP_NOACTIVATE)
-            size = _SIZE(W, h)
-            src = _POINT(0, 0)
-            blend = _BLENDFUNCTION(0, 0, 255, _AC_SRC_ALPHA)
-            user32.UpdateLayeredWindow(hwnd, None, None, ctypes.byref(size),
-                                       self._final_dc, ctypes.byref(src), 0,
-                                       ctypes.byref(blend), _ULW_ALPHA)
-            self._last_shown = sig
+            self._composite(h, W, veil_on, inc, cx0, cx1)
+            self._present(hwnd, h, W, sig)
         except Exception:
             pass
+
+    def _paint_hit_band(self, W, y0, pitch, center, fs, st, kara_tw, kara_x_start):
+        hit_brush = gdi32.CreateSolidBrush(0x00000100)
+        if kara_tw:
+            user32.FillRect(self._mask_dc, ctypes.byref(_RECT(
+                max(0, kara_x_start - 12), y0,
+                min(W, kara_x_start + kara_tw + 12), y0 + pitch)), hit_brush)
+        elif not st:
+            cur, nxt = self._current_next()
+            w = self._text_w(self._mask_dc, cur, fs, True)
+            if nxt:
+                w = max(w, self._text_w(self._mask_dc, nxt, fs, False))
+            if w:
+                user32.FillRect(self._mask_dc, ctypes.byref(_RECT(
+                    max(0, (W - w) // 2 - 12), center - pitch // 2,
+                    min(W, (W + w) // 2 + 12),
+                    center + pitch // 2 + (pitch if nxt else 0))), hit_brush)
+        gdi32.DeleteObject(hit_brush)
+
+    def _paint_lyrics(self, W, y0, pitch, center, fs, other, st, kara_tw, kara_x_start, kara_bx):
+        if st:
+            lines, idx, frac, shift = st
+            shift = shift * shift * (3 - 2 * shift)  # smoothstep
+            clip = gdi32.CreateRectRgn(0, y0, W, y0 + pitch)
+            for j in (idx - 1, idx, idx + 1):
+                if not (0 <= j < len(lines)):
+                    continue
+                txt = str(lines[j].get("text") or "")
+                if not txt:
+                    continue
+                yc = int(center + (j - idx - shift) * pitch)
+                r = _RECT(14, yc - pitch // 2, W - 14, yc + pitch // 2)
+                gdi32.SelectClipRgn(self._mask_dc, clip)
+                if j == idx:
+                    tw, x_start, bx = kara_tw, kara_x_start, kara_bx
+                    rgn = gdi32.CreateRectRgn(x_start, y0, bx, y0 + pitch)
+                    gdi32.SelectClipRgn(self._mask_dc, rgn)
+                    self._draw(self._mask_dc, txt, r, fs, 0x00FF0000, True, center=True)
+                    gdi32.DeleteObject(rgn)
+                    rgn = gdi32.CreateRectRgn(bx, y0, x_start + tw + 8, y0 + pitch)
+                    gdi32.SelectClipRgn(self._mask_dc, rgn)
+                    self._draw(self._mask_dc, txt, r, fs, 0x000000FF, True, center=True)
+                    gdi32.DeleteObject(rgn)
+                else:
+                    self._draw(self._mask_dc, txt, r, fs, 0x000000FF, False, center=True)
+            gdi32.DeleteObject(clip)
+            gdi32.SelectClipRgn(self._mask_dc, None)
+        else:
+            current, nxt = self._current_next()
+            self._draw(self._mask_dc, current,
+                       _RECT(14, center - pitch // 2, W - 14, center + pitch // 2),
+                       fs, 0x00FF0000, True, center=True)
+            if nxt:
+                self._draw(self._mask_dc, nxt,
+                           _RECT(14, center + pitch // 2, W - 14, center + pitch // 2 + pitch),
+                           other, 0x000000FF, False, center=True)
+
+    def _paint_controls(self):
+        bh = self._strip()
+        if self._ui_shown:
+            for x0, x1, label, key, fsize in self._controls():
+                # 命中底: 绿通道=1(alpha=1)视觉不可见, 保证整个按钮格都能点中
+                hit_brush = gdi32.CreateSolidBrush(0x00000100)
+                user32.FillRect(self._mask_dc, ctypes.byref(
+                    _RECT(x0, 2, x1, 2 + bh)), hit_brush)
+                gdi32.DeleteObject(hit_brush)
+                if key == "lock":
+                    # 实体底: 整个方格填充低强度灰(绿通道 70), alpha>0 保证
+                    # 锁定态(无隐形底)也能在方格内任意位置命中上锁/解锁
+                    pen = gdi32.CreatePen(0, 1, 0x00004600)
+                    brush = gdi32.CreateSolidBrush(0x00004600)
+                    oldp = gdi32.SelectObject(self._mask_dc, pen)
+                    oldbr = gdi32.SelectObject(self._mask_dc, brush)
+                    rad = max(4, int(bh * 0.30))
+                    gdi32.RoundRect(self._mask_dc, x0 + 2, 4, x1 - 2, 4 + bh - 2, rad, rad)
+                    gdi32.SelectObject(self._mask_dc, oldp)
+                    gdi32.SelectObject(self._mask_dc, oldbr)
+                    gdi32.DeleteObject(pen)
+                    gdi32.DeleteObject(brush)
+                color = 0x0000FFFF if (key == "lock" and self._locked) else 0x0000FF00
+                self._draw(self._mask_dc, label, _RECT(x0, 4, x1, 4 + bh),
+                           fsize, color, False, center=True)
+
+    def _composite(self, h, W, veil_on, inc, cx0, cx1):
+        mask_view = self._numpy_view(self._mask_bits, h, W)
+        out_view = self._numpy_view(self._final_bits, h, W)
+        if mask_view is None or out_view is None:
+            # 无 numpy 兜底: 整窗逐像素(慢, 仅异常环境)
+            mask = ctypes.string_at(self._mask_bits, h * W * 4)
+            base = bytes((0, 0, 0, _BASE_ALPHA if veil_on else 0))
+            ba = bytearray(base * (h * W))
+            lut_main = self._main_lut()
+            lut_sub, lut_ctrl, lut_red = self._sub_lut(), _LUT_CTRL, _LUT_RED
+            end = h * W * 4
+            for off in range(0, end, 4):
+                b = mask[off]
+                g = mask[off + 1]
+                r = mask[off + 2]
+                if b:
+                    ba[off:off + 4] = lut_main[b]
+                elif g and r:
+                    ba[off:off + 4] = lut_red[g if g > r else r]
+                elif r:
+                    ba[off:off + 4] = lut_sub[r]
+                elif g:
+                    ba[off:off + 4] = lut_ctrl[g]
+            ctypes.memmove(self._final_bits, bytes(ba), h * W * 4)
+        else:
+            # 只合成实际着墨的列, 并直接写入最终 DIB(省掉整窗 bytes 拷贝)
+            m = mask_view[:, cx0:cx1, :]
+            bch = m[..., 0].astype(_np.int32)
+            gch = m[..., 1].astype(_np.int32)
+            rch = m[..., 2].astype(_np.int32)
+            cR, cG, cB = self._color
+            # 未唱 = 当前颜色稍变灰(淡化 45%), 按钮仍为固定亮灰
+            gray_r = rch * cR * 45 // (255 * 100) + gch * 229 // 255
+            gray_g = rch * cG * 45 // (255 * 100) + gch * 229 // 255
+            gray_b = rch * cB * 45 // (255 * 100) + gch * 229 // 255
+            pr = _np.clip(bch * cR // 255 + gray_r, 0, 255)
+            pg = _np.clip(bch * cG // 255 + gray_g, 0, 255)
+            pb = _np.clip(bch * cB // 255 + gray_b, 0, 255)
+            red = (bch == 0) & (gch > 0) & (rch > 0)
+            v = _np.maximum.reduce([bch, gch, rch])
+            aa = _np.where(red, v, _np.clip(bch + rch + gch, 0, 255))
+            if veil_on:
+                aa = _np.where(aa > 0, aa, _BASE_ALPHA)
+            if not inc and (self._painted_span != (cx0, cx1)
+                            or self._painted_veil != veil_on):
+                # 列范围/命中底状态变化(换句/锁定切换): 先清空整窗, 避免旧像素残留
+                out_view[:] = 0
+                self._painted_span = (cx0, cx1)
+                self._painted_veil = veil_on
+                if veil_on:
+                    # 整窗不可见命中底: 只填 alpha=1, RGB 保持 0(不增加逐像素运算)
+                    out_view[..., 3] = _BASE_ALPHA
+            dst = out_view[:, cx0:cx1, :]
+            dst[..., 0] = _np.where(red, 0, pb)
+            dst[..., 1] = _np.where(red, 0, pg)
+            dst[..., 2] = _np.where(red, v, pr)
+            dst[..., 3] = aa
+
+    def _present(self, hwnd, h, W, sig):
+        rr = _RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rr))
+        if (rr.bottom - rr.top) != h or (rr.right - rr.left) != W:
+            # 字号/屏幕变化时按左上角锚点调整窗口尺寸, 边距保持固定
+            user32.SetWindowPos(hwnd, _HWND_TOPMOST_PTR, 0, 0, W, h,
+                                _SWP_NOMOVE | _SWP_NOACTIVATE)
+        size = _SIZE(W, h)
+        src = _POINT(0, 0)
+        blend = _BLENDFUNCTION(0, 0, 255, _AC_SRC_ALPHA)
+        user32.UpdateLayeredWindow(hwnd, None, None, ctypes.byref(size),
+                                   self._final_dc, ctypes.byref(src), 0,
+                                   ctypes.byref(blend), _ULW_ALPHA)
+        self._last_shown = sig
 
     def _tick(self) -> None:
         """100ms 心跳(10 FPS): 先处理按钮层超时隐藏, 再按变化检测决定是否重绘。"""
