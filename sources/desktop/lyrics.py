@@ -1350,96 +1350,13 @@ class DesktopLyrics:
             # 穿透完全由逐像素 alpha 决定(锁定=除文字/解锁按钮外 alpha 0), 这里恒为客户区
             return 1  # HTCLIENT
         if msg == _WM_DPICHANGED:
-            # 拖到高 DPI 屏(或反之): 按钮/边距按新 DPI 重排; 宽度跟随所在屏幕,
-            # 尺寸变化时重建 DIB 缓冲, _repaint 内会同步窗口尺寸
-            dpi = wparam & 0xFFFF
-            if dpi:
-                self._dpi_scale = max(1.0, dpi / 96.0)
-            w2 = self._monitor_width(hwnd)
-            if w2 and w2 != self.WIDTH:
-                self.WIDTH = w2
-                self._cleanup_gdi()
-                self._create_gdi()
-            self._repaint()
-            return 0
+            return self._on_dpichanged(hwnd, wparam, lparam)
         if msg == _WM_MOUSEMOVE:
-            if self._dragging:
-                pt = _POINT()
-                user32.GetCursorPos(ctypes.byref(pt))
-                if abs(pt.x - self._drag_origin[0]) + abs(pt.y - self._drag_origin[1]) > 4:
-                    self._drag_moved = True
-                nx = self._window_origin[0] + int(pt.x - self._drag_origin[0])
-                ny = self._window_origin[1] + int(pt.y - self._drag_origin[1])
-                user32.SetWindowPos(hwnd, _HWND_TOPMOST_PTR, nx, ny, 0, 0,
-                                    _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_SHOWWINDOW)
-            return 0
+            return self._on_mousemove(hwnd, wparam, lparam)
         if msg == _WM_LBUTTONDOWN:
-            with self._lock:
-                locked = self._locked
-            x, y = self._xy(lparam)
-            was_hidden = not self._ui_shown
-            self._ui_just_opened = was_hidden
-            if was_hidden:
-                # 按钮层隐藏: 这次按下唤出按钮层; 未锁定时继续走拖动, 不必松手再按第二次
-                self._set_ui(True)
-                if locked:
-                    return 0
-            hit = None if was_hidden else self._control_at(x, y)
-            if hit == "close":
-                self._set_ui(False)
-                self.set_enabled(False)
-                return 0
-            if hit == "lock":
-                self.toggle_lock()
-                self._ui_touch()
-                self._repaint()
-                return 0
-            if hit == "center":
-                self._center_horizontal()
-                self._ui_touch()
-                return 0
-            if hit in ("plus", "minus"):
-                with self._lock:
-                    self._font_size = self._clamp_font(self._font_size + (6 if hit == "plus" else -6))
-                self._save_prefs()
-                self._notify_change()
-                self._ui_touch()
-                self._repaint()
-                return 0
-            if locked:
-                self._set_ui(False)  # 锁定态点空白: 收起按钮层
-                return 0
-            self._dragging = True
-            self._drag_moved = False
-            pt = _POINT()
-            user32.GetCursorPos(ctypes.byref(pt))
-            rr = _RECT()
-            user32.GetWindowRect(hwnd, ctypes.byref(rr))
-            self._drag_origin = (int(pt.x), int(pt.y))
-            self._window_origin = (int(rr.left), int(rr.top))
-            user32.SetCapture(hwnd)
-            return 0
+            return self._on_lbuttondown(hwnd, wparam, lparam)
         if msg == _WM_LBUTTONUP:
-            if self._dragging:
-                self._dragging = False
-                user32.ReleaseCapture()
-                if not self._drag_moved:
-                    # 这次按下刚唤出按钮层: 松手后保持 5 秒, 不立刻收起
-                    if self._ui_just_opened:
-                        self._ui_touch()
-                    else:
-                        self._set_ui(False)  # 已显示时轻点: 收起按钮层
-                    self._ui_just_opened = False
-                    return 0
-                self._ui_just_opened = False
-                rr = _RECT()
-                user32.GetWindowRect(hwnd, ctypes.byref(rr))
-                with self._lock:
-                    self._x, self._y = int(rr.left), int(rr.top)
-                self._save_prefs()
-                self._notify_change()
-                self._ui_touch()
-            return 0
+            return self._on_lbuttonup(hwnd, wparam, lparam)
         if msg == _WM_CLOSE:
             self.set_enabled(False)
             return 0
@@ -1447,6 +1364,101 @@ class DesktopLyrics:
             user32.PostQuitMessage(0)
             return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _on_dpichanged(self, hwnd, wparam, lparam):
+        # 拖到高 DPI 屏(或反之): 按钮/边距按新 DPI 重排; 宽度跟随所在屏幕,
+        # 尺寸变化时重建 DIB 缓冲, _repaint 内会同步窗口尺寸
+        dpi = wparam & 0xFFFF
+        if dpi:
+            self._dpi_scale = max(1.0, dpi / 96.0)
+        w2 = self._monitor_width(hwnd)
+        if w2 and w2 != self.WIDTH:
+            self.WIDTH = w2
+            self._cleanup_gdi()
+            self._create_gdi()
+        self._repaint()
+        return 0
+
+    def _on_mousemove(self, hwnd, wparam, lparam):
+        if self._dragging:
+            pt = _POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            if abs(pt.x - self._drag_origin[0]) + abs(pt.y - self._drag_origin[1]) > 4:
+                self._drag_moved = True
+            nx = self._window_origin[0] + int(pt.x - self._drag_origin[0])
+            ny = self._window_origin[1] + int(pt.y - self._drag_origin[1])
+            user32.SetWindowPos(hwnd, _HWND_TOPMOST_PTR, nx, ny, 0, 0,
+                                _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_SHOWWINDOW)
+        return 0
+
+    def _on_lbuttondown(self, hwnd, wparam, lparam):
+        with self._lock:
+            locked = self._locked
+        x, y = self._xy(lparam)
+        was_hidden = not self._ui_shown
+        self._ui_just_opened = was_hidden
+        if was_hidden:
+            # 按钮层隐藏: 这次按下唤出按钮层; 未锁定时继续走拖动, 不必松手再按第二次
+            self._set_ui(True)
+            if locked:
+                return 0
+        hit = None if was_hidden else self._control_at(x, y)
+        if hit == "close":
+            self._set_ui(False)
+            self.set_enabled(False)
+            return 0
+        if hit == "lock":
+            self.toggle_lock()
+            self._ui_touch()
+            self._repaint()
+            return 0
+        if hit == "center":
+            self._center_horizontal()
+            self._ui_touch()
+            return 0
+        if hit in ("plus", "minus"):
+            with self._lock:
+                self._font_size = self._clamp_font(self._font_size + (6 if hit == "plus" else -6))
+            self._save_prefs()
+            self._notify_change()
+            self._ui_touch()
+            self._repaint()
+            return 0
+        if locked:
+            self._set_ui(False)  # 锁定态点空白: 收起按钮层
+            return 0
+        self._dragging = True
+        self._drag_moved = False
+        pt = _POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        rr = _RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rr))
+        self._drag_origin = (int(pt.x), int(pt.y))
+        self._window_origin = (int(rr.left), int(rr.top))
+        user32.SetCapture(hwnd)
+        return 0
+
+    def _on_lbuttonup(self, hwnd, wparam, lparam):
+        if self._dragging:
+            self._dragging = False
+            user32.ReleaseCapture()
+            if not self._drag_moved:
+                # 这次按下刚唤出按钮层: 松手后保持 5 秒, 不立刻收起
+                if self._ui_just_opened:
+                    self._ui_touch()
+                else:
+                    self._set_ui(False)  # 已显示时轻点: 收起按钮层
+                self._ui_just_opened = False
+                return 0
+            self._ui_just_opened = False
+            rr = _RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(rr))
+            with self._lock:
+                self._x, self._y = int(rr.left), int(rr.top)
+            self._save_prefs()
+            self._notify_change()
+            self._ui_touch()
+        return 0
 
 
 __all__ = ["DesktopLyrics"]
