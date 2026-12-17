@@ -117,7 +117,9 @@ class RoomState:
         self.saved_at = 0.0
 
 
-ROOM_STATE_FILE = os.path.join(S.DATA_DIR, "room.json")
+def _room_state_file():
+    # 延迟读取 DATA_DIR, 避免模块加载时与 server 循环导入
+    return os.path.join(S.DATA_DIR, "room.json")
 
 
 def _room_save_locked(room, force=False):
@@ -146,17 +148,17 @@ def _room_save_locked(room, force=False):
     }
     try:
         os.makedirs(S.DATA_DIR, exist_ok=True)
-        tmp = ROOM_STATE_FILE + ".tmp"
+        tmp = _room_state_file() + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
-        os.replace(tmp, ROOM_STATE_FILE)
+        os.replace(tmp, _room_state_file())
     except Exception:
         pass
 
 
 def _room_drop_saved():
     try:
-        os.remove(ROOM_STATE_FILE)
+        os.remove(_room_state_file())
     except OSError:
         pass
 
@@ -342,7 +344,7 @@ def _room_restore_locked():
     成员侧保存的邀请码里有 room_id 与 epoch, 只要房间没解散, 重新打开应用后仍能连上。
     """
     try:
-        with open(ROOM_STATE_FILE, "r", encoding="utf-8") as f:
+        with open(_room_state_file(), "r", encoding="utf-8") as f:
             data = json.load(f)
     except Exception:
         return None
@@ -380,7 +382,7 @@ def _room_status():
     global _room_state
     with _room_cond:
         room = _room_state
-        if room is None and os.path.exists(ROOM_STATE_FILE):
+        if room is None and os.path.exists(_room_state_file()):
             room = _room_restore_locked()
             if room is not None:
                 _room_state = room
