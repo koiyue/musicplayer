@@ -71,3 +71,23 @@ class QqProvider(MusicProvider):
 
     def remove_from_playlist(self, *a, **k):
         return self.playlists.remove_song(*a, **k)
+
+    def cloud_playlist_action(self, action, body):
+        """云歌单统一入口: 把 HTTP 请求体映射到 QQ 音乐的歌单参数; 未知操作返回 None."""
+        name = str(body.get("name") or "").strip()
+        s = body.get("song") if isinstance(body.get("song"), dict) else {}
+        sid = str(s.get("id") or body.get("songId") or "").strip()
+        extra = s.get("extra") if isinstance(s.get("extra"), dict) else {}
+        num_id = str(extra.get("songid") or body.get("numSongId") or "")
+        dirid = body.get("dirid")
+        if action == "create":
+            return self.create_playlist(name)
+        if action == "rename":
+            return self.rename_playlist(dirid, name)
+        if action == "delete":
+            return self.delete_playlist(dirid)
+        if action == "add":
+            return self.add_to_playlist(dirid, sid, song_id=num_id)
+        if action == "remove":
+            return self.remove_from_playlist(dirid, song_id=num_id, song_mid=sid)
+        return None

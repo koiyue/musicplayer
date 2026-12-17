@@ -132,3 +132,21 @@ class NeteaseProvider(MusicProvider):
 
     def remove_from_playlist(self, *a, **k):
         return self.playlists.remove_song(*a, **k)
+
+    def cloud_playlist_action(self, action, body):
+        """云歌单统一入口: 把 HTTP 请求体映射到网易云的歌单参数; 未知操作返回 None."""
+        name = str(body.get("name") or "").strip()
+        s = body.get("song") if isinstance(body.get("song"), dict) else {}
+        sid = str(s.get("id") or body.get("songId") or "").strip()
+        pid = body.get("id")
+        if action == "create":
+            return self.create_playlist(name)
+        if action == "rename":
+            return self.rename_playlist(pid, name)
+        if action == "delete":
+            return self.delete_playlist(pid, subscribed=bool(body.get("subscribed")))
+        if action == "add":
+            return self.add_to_playlist(pid, sid)
+        if action == "remove":
+            return self.remove_from_playlist(pid, sid)
+        return None

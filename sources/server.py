@@ -25,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import netease, qq, migu, bilibili, douyin, douyu, asr, common, discovery, watch, watch_relay, media_cache, secure_store, updater
 from .common import UA
+from .providers.registry import registry
 
 # 一起看中继/持久房客户端连接统一接入应用内代理设置
 watch_relay.CONNECTION_FACTORY = common.open_http_connection
@@ -5110,52 +5111,16 @@ class Handler(BaseHTTPRequestHandler):
         source = str(body.get("source") or "").strip().lower()
         if source not in ("netease", "qq"):
             return self._send(400, {"error": "仅支持网易云音乐和 QQ 音乐云歌单管理"})
-        src = SRC.get(source)
-        if not src:
+        provider = registry.get(source)
+        if not provider:
             return self._send(400, {"error": "音源不可用"})
         try:
-            if action == "create":
-                name = str(body.get("name") or "").strip()
-                out = src.create_playlist(name)
-            elif action == "rename":
-                name = str(body.get("name") or "").strip()
-                if source == "qq":
-                    out = src.rename_playlist(body.get("dirid"), name)
-                else:
-                    out = src.rename_playlist(body.get("id"), name)
-            elif action == "delete":
-                if source == "qq":
-                    out = src.delete_playlist(body.get("dirid"))
-                else:
-                    out = src.delete_playlist(body.get("id"), subscribed=bool(body.get("subscribed")))
-            elif action == "add":
+            if action == "add":
                 s = body.get("song") if isinstance(body.get("song"), dict) else {}
-                s_src = str(s.get("source") or source).strip().lower()
-                if s_src != source:
+                if str(s.get("source") or source).strip().lower() != source:
                     return self._send(400, {"error": "跨平台歌曲请收藏到本地歌单"})
-                sid = str(s.get("id") or body.get("songId") or "").strip()
-                extra = s.get("extra") if isinstance(s.get("extra"), dict) else {}
-                if source == "qq":
-                    out = src.add_to_playlist(
-                        body.get("dirid"),
-                        sid,
-                        song_id=str(extra.get("songid") or body.get("numSongId") or ""),
-                    )
-                else:
-                    out = src.add_to_playlist(body.get("id"), sid)
-            elif action == "remove":
-                s = body.get("song") if isinstance(body.get("song"), dict) else {}
-                sid = str(s.get("id") or body.get("songId") or "").strip()
-                extra = s.get("extra") if isinstance(s.get("extra"), dict) else {}
-                if source == "qq":
-                    out = src.remove_from_playlist(
-                        body.get("dirid"),
-                        song_id=str(extra.get("songid") or body.get("numSongId") or ""),
-                        song_mid=sid,
-                    )
-                else:
-                    out = src.remove_from_playlist(body.get("id"), sid)
-            else:
+            out = provider.cloud_playlist_action(action, body)
+            if out is None:
                 return self._send(404, {"error": "未知歌单操作"})
             return self._send(200, out if isinstance(out, dict) else {"error": "操作失败"})
         except Exception as e:
