@@ -69,25 +69,82 @@ def _clean(text):
     return t if any("\u4e00" <= c <= "\u9fff" or c.isalnum() for c in t) else ""
 
 
-def _run(stop_ev):
-    """识别线程: 停止事件经参数传入, 不读全局 _stop, 避免新旧实例竞态覆盖."""
-    global _thread, _stop, _seq, _partial
-    err = ""
-    utterance = ""
-    silence_since = None
+class _Utterance:
+    # 当前句子的累积状态: 文本与静音起点
+    def __init__(self):
+        self.text = ''
+        self.silence_since = None
 
-    def finish_sentence():
-        nonlocal utterance
+    def finish(self):
         global _seq, _partial
-        text = _clean(utterance)
-        utterance = ""
-        _partial = ""
+        text = _clean(self.text)
+        self.text = ''
+        _partial = ''
         if text:
             with _lock:
                 _seq += 1
-                _segments.append({"seq": _seq, "t": time.time(), "text": text})
+                _segments.append({'seq': _seq, 't': time.time(), 'text': text})
                 del _segments[:-_MAX_KEEP]
 
+    def track_silence(self, rms, now):
+        if rms > 250:
+            self.silence_since = None
+        elif self.silence_since is None:
+            self.silence_since = now
+
+    def add(self, text):
+        global _partial
+        if text:
+            # paraformer streaming 每块返回增量文本, 拼成当前句
+            self.text += text
+            _partial = self.text
+
+    def should_cut(self, now):
+        # 停顿收尾, 或句子过长时主动切句, 防止字幕越滚越长
+        if not self.text:
+            return False
+        quiet = self.silence_since is not None and now - self.silence_since > 1.0
+        return quiet or len(self.text) > 64
+
+
+def _recognize_block(np, model, cache, block):
+    samples = np.frombuffer(block, dtype=np.int16)
+    rms = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2))) if len(samples) else 0.0
+    wave = samples.astype(np.float32) / 32768.0
+    res = model.generate(input=wave, cache=cache, is_final=False,
+                         chunk_size=[0, 10, 5],
+                         encoder_chunk_look_back=4,
+                         decoder_chunk_look_back=1)
+    return rms, _clean(res[0].get('text') if res else '')
+
+
+def _capture_loop(stop_ev, np, model, stream, channels, rate, chunk, utt):
+    cache = {}
+    pcm = bytearray()
+    while not stop_ev.is_set():
+        data = stream.read(chunk, exception_on_overflow=False)
+        if channels == 2:
+            data = audioop.tomono(data, 2, 0.5, 0.5)
+        data, _ = audioop.ratecv(data, 2, 1, rate, _TARGET_RATE, None)
+        pcm.extend(data)
+        if len(pcm) < _CHUNK_BYTES:
+            continue
+        block = bytes(pcm[:_CHUNK_BYTES])
+        del pcm[:_CHUNK_BYTES]
+        now = time.time()
+        rms, text = _recognize_block(np, model, cache, block)
+        utt.track_silence(rms, now)
+        utt.add(text)
+        if utt.should_cut(now):
+            utt.finish()
+            utt.silence_since = None
+
+
+def _run(stop_ev):
+    # 识别线程: 停止事件经参数传入, 不读全局 _stop, 避免新旧实例竞态覆盖
+    global _thread, _stop
+    err = ''
+    utt = _Utterance()
     try:
         import numpy as np
         import pyaudiowpatch as pyaudio
@@ -96,48 +153,15 @@ def _run(stop_ev):
         try:
             dev = _pick_loopback(p)
             if not dev:
-                raise RuntimeError("未找到 WASAPI 回环设备")
-            rate = int(dev.get("defaultSampleRate") or 48000)
+                raise RuntimeError('未找到 WASAPI 回环设备')
+            rate = int(dev.get('defaultSampleRate') or 48000)
             chunk = 2400
             # WASAPI 回环通常只允许按设备声道数(2)打开; 识别器要 16k 单声道
-            channels = 2 if int(dev.get("maxInputChannels") or 2) >= 2 else 1
+            channels = 2 if int(dev.get('maxInputChannels') or 2) >= 2 else 1
             stream = p.open(format=pyaudio.paInt16, channels=channels, rate=rate, input=True,
-                            input_device_index=dev["index"], frames_per_buffer=chunk)
+                            input_device_index=dev['index'], frames_per_buffer=chunk)
             try:
-                cache = {}
-                pcm = bytearray()
-                while not stop_ev.is_set():
-                    data = stream.read(chunk, exception_on_overflow=False)
-                    if channels == 2:
-                        data = audioop.tomono(data, 2, 0.5, 0.5)
-                    data, _ = audioop.ratecv(data, 2, 1, rate, _TARGET_RATE, None)
-                    pcm.extend(data)
-                    if len(pcm) < _CHUNK_BYTES:
-                        continue
-                    block = bytes(pcm[:_CHUNK_BYTES])
-                    del pcm[:_CHUNK_BYTES]
-                    samples = np.frombuffer(block, dtype=np.int16)
-                    rms = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2))) if len(samples) else 0.0
-                    now = time.time()
-                    if rms > 250:
-                        silence_since = None
-                    elif silence_since is None:
-                        silence_since = now
-                    wave = samples.astype(np.float32) / 32768.0
-                    res = model.generate(input=wave, cache=cache, is_final=False,
-                                         chunk_size=[0, 10, 5],
-                                         encoder_chunk_look_back=4,
-                                         decoder_chunk_look_back=1)
-                    text = _clean(res[0].get("text") if res else "")
-                    if text:
-                        # paraformer streaming 每块返回增量文本, 拼成当前句
-                        utterance += text
-                        _partial = utterance
-                    # 停顿收尾, 或句子过长时主动切行, 防止字幕越滚越长
-                    if utterance and ((silence_since is not None and now - silence_since > 1.0)
-                                      or len(utterance) > 64):
-                        finish_sentence()
-                        silence_since = None
+                _capture_loop(stop_ev, np, model, stream, channels, rate, chunk, utt)
             finally:
                 stream.stop_stream()
                 stream.close()
@@ -145,12 +169,12 @@ def _run(stop_ev):
             p.terminate()
     except Exception as e:
         err = str(e)
-    if utterance:
-        finish_sentence()
+    if utt.text:
+        utt.finish()
     with _lock:
-        _state["running"] = False
-        _state["error"] = err
-    # 身份判断后再清全局引用: 若 start() 已装入新实例, 绝不覆盖新句柄
+        _state['running'] = False
+        _state['error'] = err
+    # 身份判断后再清全局引用: 若 start() 已写入新实例, 绝不覆盖新句柄
     if _stop is stop_ev:
         _stop = None
     if _thread is threading.current_thread():
