@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """抖音相关路由"""
-from sources import douyin
+from sources.providers.douyin import provider as douyin
 from ._core import S
 
 
@@ -8,20 +8,20 @@ class DouyinRoutes:
     """抖音相关路由(Handler 的 mixin)"""
 
     def _get_api_douyin_resolve(self, path, parsed, qs, g):
-        return self._send(200, douyin.resolve_share(g("text") or g("url") or ""))
+        return self._send(200, douyin.catalog.resolve_share(g("text") or g("url") or ""))
 
     def _get_api_douyin_status(self, path, parsed, qs, g):
-        return self._send(200, douyin.status())
+        return self._send(200, douyin.account.status())
 
     def _get_api_douyin_history(self, path, parsed, qs, g):
         try:
-            return self._send(200, douyin.history(int(g("limit", "30") or 30)))
+            return self._send(200, douyin.catalog.history(int(g("limit", "30") or 30)))
         except Exception as e:
             return self._send(200, {"songs": [], "error": str(e)})
 
     def _get_api_douyin_feed(self, path, parsed, qs, g):
         try:
-            return self._send(200, douyin.feed_page(
+            return self._send(200, douyin.feed.feed_page(
                 int(g("limit", "20") or 20), int(g("index", "1") or 1)))
         except Exception as e:
             return self._send(200, {"songs": [], "has_more": False, "error": str(e)})
@@ -41,7 +41,7 @@ class DouyinRoutes:
         return self._send(200, {"code": 0, "message": "扫码状态由桌面客户端监控"})
 
     def _post_api_douyin_manual(self, path, parsed, body):
-        return self._send(200, douyin.manual_cookie(body.get("cookie", "")))
+        return self._send(200, douyin.account.manual_cookie(body.get("cookie", "")))
 
     def _post_api_douyin_logout(self, path, parsed, body):
         return self._send(200, douyin.logout())
