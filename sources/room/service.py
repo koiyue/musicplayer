@@ -500,6 +500,48 @@ def _room_proposals(since, wait):
                 _room_cond.wait(rem)
 
 
+def _room_stale_check(room, state, ev_in, prev):
+    """陈旧状态守卫: 返回 (song_rev, state_seq, anchor_wall_ms); 状态陈旧时返回 None."""
+    try:
+        cur_rev = int(prev.get("song_rev") or 0)
+        cur_seq = int(prev.get("state_seq") or room.seq)
+        cur_wall = int(prev.get("anchor_wall_ms") or 0)
+        in_rev = int(state.get("song_rev") or ev_in.get("song_rev") or cur_rev)
+        in_seq = int(state.get("state_seq") or ev_in.get("state_seq") or cur_seq)
+        in_wall = int(state.get("anchor_wall_ms") or ev_in.get("anchor_wall_ms") or 0)
+    except (TypeError, ValueError):
+        cur_rev = cur_seq = cur_wall = 0
+        in_rev, in_seq, in_wall = cur_rev, cur_seq, 0
+    if in_rev < cur_rev or (in_rev == cur_rev and in_seq < cur_seq) or \
+            (in_rev == cur_rev and in_seq == cur_seq and in_wall and cur_wall and in_wall < cur_wall):
+        return None
+    return in_rev, in_seq, in_wall
+
+
+def _room_apply_anchor(room, prev, state, ev_in, members, chat, gen, transport):
+    """心跳 anchor: 只刷新同一歌曲版本的权威快照, 不增加事件序号 (调用方已持有 _room_cond)."""
+    # 心跳只刷新同一歌曲版本的权威快照, 不增加事件序号。
+    ev = copy.deepcopy(ev_in)
+    ev["seq"] = room.seq
+    ev["rev"] = room.rev
+    ev["room_id"] = room.room_id
+    ev.setdefault("v", 1)
+    ev.setdefault("actor", room.host_id)
+    ev.setdefault("ts", time.time())
+    ev["transport"] = ev.get("transport") if ev.get("transport") in ("webrtc", "http") else transport
+    room.state = state
+    room.members = copy.deepcopy(members[:ROOM_MAX_MEMBERS + 1])
+    room.chat_tail = copy.deepcopy(chat[-50:])
+    room.generation = gen
+    room.transport = transport
+    # anchor 每 2 秒一次, 只在歌曲或状态发生变化时落盘
+    changed = (state.get("song_key") != (prev.get("song_key") if isinstance(prev, dict) else None)
+               or state.get("status") != (prev.get("status") if isinstance(prev, dict) else None))
+    _room_save_locked(room, force=changed)
+    _room_cond.notify_all()
+    return {"ok": True, "event": ev, "seq": room.seq, "rev": room.rev}
+
+
 def _room_commit(body):
     ev_in, state_in = body.get("event"), body.get("state")
     if not isinstance(ev_in, dict) or not isinstance(state_in, dict):
@@ -536,19 +578,10 @@ def _room_commit(body):
             return {"ok": False, "error": "房间不存在"}
         # 陈旧状态守卫: 旧歌曲版本、旧状态序号或旧墙钟锚点不得覆盖权威状态。
         prev = room.state if isinstance(room.state, dict) else {}
-        try:
-            cur_rev = int(prev.get("song_rev") or 0)
-            cur_seq = int(prev.get("state_seq") or room.seq)
-            cur_wall = int(prev.get("anchor_wall_ms") or 0)
-            in_rev = int(state.get("song_rev") or ev_in.get("song_rev") or cur_rev)
-            in_seq = int(state.get("state_seq") or ev_in.get("state_seq") or cur_seq)
-            in_wall = int(state.get("anchor_wall_ms") or ev_in.get("anchor_wall_ms") or 0)
-        except (TypeError, ValueError):
-            cur_rev = cur_seq = cur_wall = 0
-            in_rev, in_seq, in_wall = cur_rev, cur_seq, 0
-        if in_rev < cur_rev or (in_rev == cur_rev and in_seq < cur_seq) or \
-                (in_rev == cur_rev and in_seq == cur_seq and in_wall and cur_wall and in_wall < cur_wall):
+        guard = _room_stale_check(room, state, ev_in, prev)
+        if guard is None:
             return {"ok": False, "error": "陈旧状态已丢弃"}
+        in_rev, in_seq, in_wall = guard
         state["song_rev"] = in_rev
         state["state_seq"] = in_seq
         state["anchor_wall_ms"] = in_wall or int(time.time() * 1000)
@@ -564,26 +597,7 @@ def _room_commit(body):
         except (TypeError, ValueError):
             want = 0
         if ev_in.get("type") == "anchor":
-            # 心跳只刷新同一歌曲版本的权威快照, 不增加事件序号。
-            ev = copy.deepcopy(ev_in)
-            ev["seq"] = room.seq
-            ev["rev"] = room.rev
-            ev["room_id"] = room.room_id
-            ev.setdefault("v", 1)
-            ev.setdefault("actor", room.host_id)
-            ev.setdefault("ts", time.time())
-            ev["transport"] = ev.get("transport") if ev.get("transport") in ("webrtc", "http") else transport
-            room.state = state
-            room.members = copy.deepcopy(members[:ROOM_MAX_MEMBERS + 1])
-            room.chat_tail = copy.deepcopy(chat[-50:])
-            room.generation = gen
-            room.transport = transport
-            # anchor 每 2 秒一次, 只在歌曲或状态发生变化时落盘
-            changed = (state.get("song_key") != (prev.get("song_key") if isinstance(prev, dict) else None)
-                       or state.get("status") != (prev.get("status") if isinstance(prev, dict) else None))
-            _room_save_locked(room, force=changed)
-            _room_cond.notify_all()
-            return {"ok": True, "event": ev, "seq": room.seq, "rev": room.rev}
+            return _room_apply_anchor(room, prev, state, ev_in, members, chat, gen, transport)
         seq = max(want, room.seq + 1)
         ev = copy.deepcopy(ev_in)
         ev["seq"] = seq
