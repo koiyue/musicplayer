@@ -56,3 +56,6 @@ class DouyinProvider(MusicProvider):
         self.account.remove()
         self.streams.clear_streams()
         return {'ok': True}
+
+    def invalidate_stream_cache(self, *a, **k):
+        return self.streams.invalidate(*a, **k)

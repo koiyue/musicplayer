@@ -113,3 +113,22 @@ class NeteaseProvider(MusicProvider):
             return out
         except Exception as e:
             return {"error": "获取歌词失败: %s" % e}
+
+    # ---- 歌单管理(委托 playlists 协作者) ----
+    def list_my_playlists(self, *a, **k):
+        return self.playlists.list_mine(*a, **k)
+
+    def create_playlist(self, *a, **k):
+        return self.playlists.create(*a, **k)
+
+    def rename_playlist(self, *a, **k):
+        return self.playlists.rename(*a, **k)
+
+    def delete_playlist(self, *a, **k):
+        return self.playlists.delete(*a, **k)
+
+    def add_to_playlist(self, *a, **k):
+        return self.playlists.add_song(*a, **k)
+
+    def remove_from_playlist(self, *a, **k):
+        return self.playlists.remove_song(*a, **k)
