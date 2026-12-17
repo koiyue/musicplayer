@@ -2,7 +2,7 @@
 """搜索 / 设置 / 外观 / 队列 / 下载 / 本地与云歌单路由"""
 from concurrent.futures import ThreadPoolExecutor
 from sources.providers.bilibili.discover import hot_search, search_discover
-from sources import common
+from sources.core import common
 from sources import updater
 from sources.providers.registry import registry
 import os

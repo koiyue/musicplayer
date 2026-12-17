@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """综合搜索"""
 from ... import song
-from ...common import http_get
+from sources.core.common import http_get
 from concurrent.futures import ThreadPoolExecutor
 import re
 from .bangumi import search_bangumi

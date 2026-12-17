@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """视频: 分P / 播放流 / 字幕 / 弹幕 / 清晰度"""
 from ... import song
-from ...common import UA
-from ...common import http_get
-from ...common import http_post
+from sources.core.common import UA
+from sources.core.common import http_get
+from sources.core.common import http_post
 import copy
 import hashlib
 import re

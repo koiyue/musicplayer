@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """HTTP 公共层: buvid / WBI 签名 / 请求头"""
-from ...common import UA
-from ...common import http_get
+from sources.core.common import UA
+from sources.core.common import http_get
 import hashlib
 import re
 import time

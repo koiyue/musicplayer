@@ -2,7 +2,7 @@
 '''QQ 音乐登录歌单管理: 列表 / 新建 / 重命名 / 删除 / 增删曲目.'''
 import time
 
-from ...common import http_get
+from sources.core.common import http_get
 from . import cookie_utils as cu
 from .constants import NEED_LOGIN_MSG
 from .parser import QqParser

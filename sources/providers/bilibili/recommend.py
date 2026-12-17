@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """推荐: feed / hot / short / related"""
-from ...common import http_get
+from sources.core.common import http_get
 from concurrent.futures import ThreadPoolExecutor
 from .client import _ensure_buvid, _headers, _wbi_sign
 from .constants import API

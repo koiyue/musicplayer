@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """评论"""
-from ...common import http_get
-from ...common import http_post
+from sources.core.common import http_get
+from sources.core.common import http_post
 import urllib.request
 from .account import _load_cookie
 from .client import _ensure_buvid, _headers

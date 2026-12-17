@@ -3,7 +3,7 @@
 import os
 import re
 
-from ...common import data_dir
+from sources.core.common import data_dir
 
 DATA_DIR = data_dir()
 COOKIE_FILE = os.path.join(DATA_DIR, 'douyu_cookie.json')

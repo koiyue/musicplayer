@@ -6,7 +6,7 @@ import random
 import threading
 import time
 
-from ... import secure_store
+from sources.core import secure_store
 from . import cookie_utils as cu
 from .constants import COOKIE_FILE, DATA_DIR, GUID_FILE, KEY_KEYS, SHARE_CK_KEYS
 

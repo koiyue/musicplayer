@@ -7,7 +7,7 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
-from ...common import http_get
+from sources.core.common import http_get
 from ..base import MusicProvider
 from .client import MiguClient
 from .constants import (APP_BASE, DEFAULT_CHARTS, DEFAULT_PLAYLISTS, HEADERS,

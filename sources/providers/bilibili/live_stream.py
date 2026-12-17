@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """直播: fMP4 HLS 清单与分片代理"""
-from ...common import http_get
+from sources.core.common import http_get
 import copy
 import secrets
 import time

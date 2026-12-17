@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """直播: 弹幕发送与实时接收"""
 from . import client as _client
-from ...common import UA
-from ...common import http_get
-from ...common import http_post
-from ...common import open_tcp
+from sources.core.common import UA
+from sources.core.common import http_get
+from sources.core.common import http_post
+from sources.core.common import open_tcp
 import base64
 import json
 import os

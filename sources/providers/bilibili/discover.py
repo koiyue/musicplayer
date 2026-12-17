@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """热搜 / 搜索发现"""
-from ...common import http_get
+from sources.core.common import http_get
 import time
 from .cache import _CACHE_LOCK
 from .client import _ensure_buvid, _headers, _wbi_sign

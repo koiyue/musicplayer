@@ -30,9 +30,9 @@ def _qq_can_refresh(ck=None):
     return qq_cu.can_refresh(ck if isinstance(ck, dict) else qq.account.load())
 
 
-from sources import secure_store
+from sources.core import secure_store
 from sources import watch_relay
-from sources.common import UA
+from sources.core.common import UA
 from sources.routes._core import S
 
 

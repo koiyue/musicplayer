@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """直播公共: 锁 / 缓存 / 请求头"""
-from ...common import UA
+from sources.core.common import UA
 import threading
 from .client import _headers
 

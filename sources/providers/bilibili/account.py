@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """哔哩哔哩账号: Cookie 读写 / 状态 / 手动登录"""
-from ... import secure_store
-from ...common import UA
-from ...common import http_get
+from sources.core import secure_store
+from sources.core.common import UA
+from sources.core.common import http_get
 import contextlib
 import hashlib
 import os

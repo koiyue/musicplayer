@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """纯函数解析器: 无网络, 无状态"""
 from ... import song
-from ...common import UA
+from sources.core.common import UA
 import html
 import os
 import re

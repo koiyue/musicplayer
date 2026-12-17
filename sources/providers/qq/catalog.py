@@ -3,7 +3,7 @@
 import base64
 import urllib.parse
 
-from ...common import http_get
+from sources.core.common import http_get
 from . import cookie_utils as cu
 from .constants import AUTH_EXPIRED_CODES, EXPIRED_MSG, QQ_HEADERS
 from .parser import QqParser

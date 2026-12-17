@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """扫码登录"""
-from ...common import UA
-from ...common import http_get
+from sources.core.common import UA
+from sources.core.common import http_get
 import json
 import time
 import urllib.request

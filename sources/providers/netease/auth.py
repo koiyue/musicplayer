@@ -5,7 +5,7 @@ import re
 import threading
 import urllib.parse
 
-from ...common import http_get
+from sources.core.common import http_get
 from .account import CookieParser
 from .constants import DEFAULT_WEB_COOKIE, LOGIN_ERRORS, SMS_ERRORS
 

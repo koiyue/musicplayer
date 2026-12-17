@@ -27,7 +27,7 @@ def data_dir():
     env = os.environ.get("MUSICHUB_DATA_DIR")
     if env:
         return os.path.abspath(os.path.expanduser(env))
-    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     return os.path.join(base, "data")
 
 # 仅这些 HTTP 状态码触发重试; 其余 4xx / 3xx / 解析失败一律不重试.

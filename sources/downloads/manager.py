@@ -13,7 +13,7 @@ import time
 import urllib.error
 import urllib.request
 
-from sources.common import UA
+from sources.core.common import UA
 from sources.routes._core import S
 
 _UNSAFE_NAME = re.compile(r'[\\/:*?"<>|]')

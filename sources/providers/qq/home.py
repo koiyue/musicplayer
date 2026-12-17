@@ -11,7 +11,7 @@ import urllib.parse
 import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from ...common import http_get
+from sources.core.common import http_get
 from . import cookie_utils as cu
 from .constants import (HOME_BUDGET, HOME_FALLBACK_ACTIVITIES, HOME_FALLBACK_PLAYLISTS,
                         HOME_TOPLIST_META, HOME_TTL, QQ_HEADERS)

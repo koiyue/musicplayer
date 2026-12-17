@@ -4,7 +4,7 @@ import json
 import urllib.parse
 import urllib.request
 
-from ...common import UA
+from sources.core.common import UA
 from .constants import REFERER
 
 # 固定密钥滚动异或(非 AES): plain[j] = (cipher[j] + seed - key[j % 32]) mod 256

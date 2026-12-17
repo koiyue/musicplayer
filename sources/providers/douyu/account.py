@@ -4,8 +4,8 @@ import contextlib
 import os
 import threading
 
-from ... import secure_store
-from ...common import UA, http_get
+from sources.core import secure_store
+from sources.core.common import UA, http_get
 from .constants import COOKIE_FILE, COOKIE_KEYS, DEFAULT_DID
 from .parser import DouyuParser
 

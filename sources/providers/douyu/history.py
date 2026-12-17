@@ -4,8 +4,8 @@ import json
 import threading
 import time
 
-from ... import secure_store
-from ...common import http_get
+from sources.core import secure_store
+from sources.core.common import http_get
 from .constants import HISTORY_FILE, HISTORY_LIMIT
 from .parser import DouyuParser
 

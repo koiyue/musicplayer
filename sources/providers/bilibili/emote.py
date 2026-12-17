@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """表情包"""
-from ...common import UA
-from ...common import http_get
+from sources.core.common import UA
+from sources.core.common import http_get
 import time
 import urllib.request
 from .client import _headers

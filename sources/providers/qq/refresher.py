@@ -5,7 +5,7 @@ import threading
 import time
 import urllib.request
 
-from ...common import UA, http_get
+from sources.core.common import UA, http_get
 from . import cookie_utils as cu
 from .constants import (AUTH_EXPIRED_CODES, AUTO_REFRESH_FIRST_DELAY, AUTO_REFRESH_INTERVAL, CHECK_TTL,
                         NO_REFRESH_MSG, REFRESH_FAIL_COOLDOWN, SHARE_CK_KEYS)

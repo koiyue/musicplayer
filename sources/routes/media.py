@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """媒体代理 / 图片代理 / 皮肤路由"""
-from sources.common import UA
+from sources.core.common import UA
 import json
 import os
 import re

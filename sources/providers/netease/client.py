@@ -7,7 +7,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from ...common import UA, http_get, http_post, use_direct_pool
+from sources.core.common import UA, http_get, http_post, use_direct_pool
 from .account import CookieParser
 from .constants import BASE_URL, NE_HEADERS
 from .crypto import WeapiCipher

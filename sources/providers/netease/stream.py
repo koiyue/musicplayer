@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """网易云播放地址: 按音质链逐级降级."""
-from ...common import UA
+from sources.core.common import UA
 from .constants import QUALITY_BR, QUALITY_CHAIN
 
 _PLAY_HEADERS = {"Referer": "https://music.163.com/", "User-Agent": UA}

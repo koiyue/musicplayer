@@ -3,7 +3,7 @@
 import threading
 import time
 
-from ...common import UA
+from sources.core.common import UA
 from .constants import STREAM_CACHE_MAX, STREAM_TTL
 from .parser import DouyinParser
 

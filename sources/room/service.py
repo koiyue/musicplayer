@@ -19,7 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from sources import discovery
-from sources.common import UA
+from sources.core.common import UA
 from sources.validation.validators import _validate_queue
 from sources.routes._core import S
 

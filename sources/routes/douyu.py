@@ -2,7 +2,7 @@
 """斗鱼相关路由"""
 from sources.providers.douyu import provider as douyu
 from sources.providers.douyu.parser import DouyuParser
-from sources.common import UA
+from sources.core.common import UA
 import ssl
 import urllib.error
 import urllib.parse

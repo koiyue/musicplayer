@@ -5,7 +5,7 @@ import time
 import urllib.parse
 import urllib.request
 
-from ...common import UA, http_get
+from sources.core.common import UA, http_get
 from . import cookie_utils as cu
 from .constants import AUTH_EXPIRED_CODES, EXPIRED_MSG, NEED_LOGIN_MSG
 from .signer import ZzcSigner

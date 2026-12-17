@@ -4,7 +4,7 @@ import contextlib
 import os
 import threading
 
-from ... import secure_store
+from sources.core import secure_store
 from .constants import COOKIE_FILE, HEADERS
 
 

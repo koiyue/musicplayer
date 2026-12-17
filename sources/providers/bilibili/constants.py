@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """哔哩哔哩常量: API 地址 / 正则 / 清晰度表 / Cookie 路径"""
-from ...common import data_dir
+from sources.core.common import data_dir
 import os
 import re
 

@@ -24,7 +24,7 @@ import urllib.request
 import zipfile
 
 from . import watch_relay
-from .common import UA
+from sources.core.common import UA
 
 DEFAULT_GITHUB_REPO = "koiyue/musicplayer"
 

@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """一起看相关路由"""
-from sources import common
-from sources import secure_store
+from sources.core import common
+from sources.core import secure_store
 from sources import watch
 from sources import watch_relay
-from sources.common import UA
+from sources.core.common import UA
 import http.client
 import ipaddress
 import json

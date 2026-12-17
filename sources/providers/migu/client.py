@@ -4,7 +4,7 @@ import gzip
 import json
 import urllib.request
 
-from ...common import UA
+from sources.core.common import UA
 from .constants import APP_HEADERS
 
 

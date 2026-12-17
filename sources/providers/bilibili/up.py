@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """UP 主"""
 from ... import song
-from ...common import http_get
-from ...common import http_post
+from sources.core.common import http_get
+from sources.core.common import http_post
 import urllib.request
 from .account import _cookie_str, _load_cookie
 from .client import _ensure_buvid, _headers, _wbi_sign

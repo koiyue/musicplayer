@@ -5,7 +5,7 @@ import threading
 import time
 import urllib.parse
 
-from ...common import UA, http_get
+from sources.core.common import UA, http_get
 from . import cookie_utils as cu
 from .constants import (ALL_SIZE_KEYS, DEFAULT_STREAM_BASE, EXPIRED_MSG, QQ_HEADERS, QUALITY_PLAN,
                         SIZE_KEYS, SONG_FILE_CACHE_MAX, SONG_FILE_TTL)

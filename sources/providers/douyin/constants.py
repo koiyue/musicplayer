@@ -2,7 +2,7 @@
 '''抖音常量: 文件路径、请求头、缓存 TTL、网页端公共参数.'''
 import os
 
-from ...common import data_dir
+from sources.core.common import data_dir
 
 DATA_DIR = data_dir()
 COOKIE_FILE = os.path.join(DATA_DIR, 'douyin_cookie.json')

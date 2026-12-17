@@ -5,7 +5,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from sources.providers.netease import provider as netease
-from sources.common import UA
+from sources.core.common import UA
 from sources.validation.validators import _normalize_audio_quality
 from sources.watch_bridge.bridge import _watch_media_allowed
 from sources.routes._core import S

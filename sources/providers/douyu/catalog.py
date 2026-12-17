@@ -4,7 +4,7 @@ import copy
 import time
 import urllib.parse
 
-from ...common import http_get
+from sources.core.common import http_get
 from .parser import DouyuParser
 
 

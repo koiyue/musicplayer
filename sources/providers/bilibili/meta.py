@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """视频元信息与互动: 统计 / 分享 / 点赞 / 投币 / 历史上报"""
-from ...common import UA
-from ...common import http_get
-from ...common import http_post
+from sources.core.common import UA
+from sources.core.common import http_get
+from sources.core.common import http_post
 import re
 import time
 import urllib.request

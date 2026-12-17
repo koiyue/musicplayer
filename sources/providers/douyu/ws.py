@@ -5,7 +5,7 @@ import os
 import ssl
 import struct
 
-from ...common import UA, open_tcp
+from sources.core.common import UA, open_tcp
 
 
 class WsCodec:

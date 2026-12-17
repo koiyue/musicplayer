@@ -4,8 +4,8 @@ import contextlib
 import os
 import threading
 
-from ... import secure_store
-from ...common import data_dir
+from sources.core import secure_store
+from sources.core.common import data_dir
 
 COOKIE_FILE = os.path.join(data_dir(), "netease_cookie.json")
 

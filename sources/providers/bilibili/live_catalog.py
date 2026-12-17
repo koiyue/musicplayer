@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """直播: 分区 / 列表 / 房间信息 / 搜索"""
-from ...common import http_get
+from sources.core.common import http_get
 import copy
 import time
 import urllib.request

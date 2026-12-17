@@ -4,7 +4,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from ...common import http_get
+from sources.core.common import http_get
 from .constants import DEFAULT_DOUYIN_URL, MOBILE_HEADERS, WEB_BASE
 from .parser import DouyinParser
 

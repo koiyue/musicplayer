@@ -8,7 +8,7 @@ import threading
 import time
 import urllib.parse
 
-from ...common import UA, http_get, http_post
+from sources.core.common import UA, http_get, http_post
 from .constants import DEFAULT_DID
 from .parser import DouyuParser
 

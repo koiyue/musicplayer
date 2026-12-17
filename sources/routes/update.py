@@ -10,7 +10,7 @@ class UpdateRoutes:
     """更新检查与下载路由(Handler 的 mixin)"""
 
     def _get_api_update_check(self, path, parsed, qs, g):
-        from .version import VERSION
+        from sources.core.version import VERSION
         plat = "android" if S.MOBILE_UI else "desktop"
         return self._send(200, updater.check_update(VERSION, platform_name=plat, force=(g("force") == "1")))
 

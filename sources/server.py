@@ -24,8 +24,9 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .providers import netease as _reg_netease, qq as _reg_qq, migu as _reg_migu, bilibili as _reg_bilibili, douyin as _reg_douyin, douyu as _reg_douyu  # noqa: F401 (触发音源注册)
-from . import asr, common, discovery, watch, watch_relay, media_cache, secure_store, updater
-from .common import UA
+from .core import common, secure_store
+from . import asr, discovery, watch, watch_relay, media_cache, updater
+from sources.core.common import UA
 from .providers.registry import registry
 from .routes import AccountRoutes, BilibiliRoutes, DouyinRoutes, DouyuRoutes, LibraryRoutes, MediaRoutes, RoomRoutes, UpdateRoutes, WatchRoutes
 
@@ -599,7 +600,7 @@ class Handler(AccountRoutes, BilibiliRoutes, DouyinRoutes, DouyuRoutes, LibraryR
         return self._send(200, {"sources": list(SRC.keys())})
 
     def _get_api_version(self, path, parsed, qs, g):
-        from .version import VERSION
+        from sources.core.version import VERSION
         return self._send(200, {"version": VERSION, "platform": "android" if MOBILE_UI else "desktop"})
 
     def _get_api_fonts(self, path, parsed, qs, g):
@@ -895,7 +896,7 @@ def serve_auto(preferred=8787):
     updater.configure_github_accel(_boot_st.get("githubAccel"))
     _set_audio_quality(_boot_st.get("audioQuality"))
     try:
-        from .version import VERSION as _BOOT_VERSION
+        from sources.core.version import VERSION as _BOOT_VERSION
         updater.cleanup_installed_updates(DATA_DIR, _BOOT_VERSION)
     except Exception:
         pass
@@ -929,7 +930,7 @@ def serve(port):
     updater.configure_github_accel(_boot_st.get("githubAccel"))
     _set_audio_quality(_boot_st.get("audioQuality"))
     try:
-        from .version import VERSION as _BOOT_VERSION
+        from sources.core.version import VERSION as _BOOT_VERSION
         updater.cleanup_installed_updates(DATA_DIR, _BOOT_VERSION)
     except Exception:
         pass

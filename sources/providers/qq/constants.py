@@ -2,7 +2,7 @@
 '''QQ 音乐常量: 文件路径、请求头、Cookie 键集合、签名表、音质档位、首页静态数据.'''
 import os
 
-from ...common import data_dir
+from sources.core.common import data_dir
 
 DATA_DIR = data_dir()
 GUID_FILE = os.path.join(DATA_DIR, 'qq_guid.txt')

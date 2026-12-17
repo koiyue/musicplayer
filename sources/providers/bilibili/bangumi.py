@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """番剧 / 影视"""
 from ... import song
-from ...common import http_get
+from sources.core.common import http_get
 import html
 import re
 import urllib.request

@@ -5,7 +5,7 @@
 import os
 import urllib.parse
 
-from ...common import UA, http_get
+from sources.core.common import UA, http_get
 from .constants import WEB_BASE
 from .parser import DouyinParser
 
