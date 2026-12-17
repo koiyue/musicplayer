@@ -213,6 +213,11 @@ class WatchRoutes:
             return self._send(502, {"ok": False, "error": "目标服务器暂不支持迁移接口，请上传最新版 watch_relay.py 并重启"})
         if st_imp != 200 or not joined.get("ok"):
             return self._send(st_imp if st_imp >= 400 else 400, joined)
+        joined = self._kook_finish_switch(ksid, room_id, owner_tok, old_code, old_node, target_node, joined)
+        return self._send(200, joined)
+
+    def _kook_finish_switch(self, ksid, room_id, owner_tok, old_code, old_node, target_node, joined):
+        """节点切换收尾: 迁移本机 cookie 缓存并通知旧节点广播 room-migrated, 返回补全后的 joined."""
         new_code = str(joined.get("code") or "")
         new_sid = str(joined.get("sessionId") or "")
         new_base = "relay://%s/%s" % (target_node["id"], new_code)
@@ -250,7 +255,7 @@ class WatchRoutes:
         joined["relayUrl"] = new_base
         joined["nodeId"] = target_node["id"]
         joined["nodeName"] = target_node["name"]
-        return self._send(200, joined)
+        return joined
 
     def _post_api_watch_kook_cookie_sync(self, path, parsed, body):
         raw_base = str(body.get("base") or "").strip()
