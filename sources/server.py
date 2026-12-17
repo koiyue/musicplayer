@@ -2041,6 +2041,69 @@ def _call_get_stream(src, song, quality=None):
     return fn(song)
 
 
+# ---------- 一起看元数据(三处入口共用) ----------
+def _watch_meta_basic(source, kind, song, g, kook=False):
+    # 弹幕/评论/分P/统计/清晰度/歌词: 命中返回 (状态码, 响应体), 否则 None
+    is_bili = source is bilibili
+    if kind == "danmaku" and is_bili:
+        return 200, source.get_danmaku(song)
+    if kind == "comments" and source in (bilibili, douyin):
+        if is_bili:
+            return 200, source.get_comments(
+                song, page=int(g("page", "1") or 1), size=int(g("size", "20") or 20),
+                sort=int(g("sort", "2") or 2), next_cursor=g("next") or None)
+        if kook:
+            return 200, source.comments(song["id"], g("cursor") or 0, g("count") or 20)
+        return 200, source.comments(song["id"])
+    if kind == "cmt_replies" and is_bili:
+        return 200, source.get_comment_replies(
+            song, root=int(g("root", "0") or 0),
+            page=int(g("page", "1") or 1), size=int(g("size", "10") or 10))
+    if kind == "parts" and is_bili:
+        return 200, source.get_playlist(song["id"])
+    if kind == "stats" and is_bili:
+        return 200, source.get_stats(song)
+    if kind == "qualities" and is_bili:
+        info = source.get_video(song, qn=g("qn") or 127)
+        return 200, {"qualities": info.get("qualities") or [], "picked": info.get("picked")}
+    if kind == "lyrics" and source and hasattr(source, "get_lyrics"):
+        return 200, source.get_lyrics(song)
+    return None
+
+
+def _watch_meta_is_stream(kind, source):
+    return ((kind == "stream_audio" and source in (netease, qq, migu, bilibili, douyin)) or
+            (kind == "stream_video" and source in (bilibili, douyin)))
+
+
+def _watch_meta_stream(source, kind, song, g):
+    # 房主用自己的 Cookie 代解析短期 CDN 签名地址(绝不返回 Cookie),
+    # 供成员本地直连拉流; 多分片或失败时返回 direct=False 回退代理。
+    wkey = g("watch_key")
+    if not wkey or not _watch_media_allowed(g("session"), wkey):
+        return 403, {"ok": False, "error": "媒体授权无效或已过期"}
+    if g("refresh") == "1" and hasattr(source, "invalidate_stream_cache"):
+        source.invalidate_stream_cache(song.get("id"))
+    if kind == "stream_audio":
+        info = _call_get_stream(source, song)
+    else:
+        info = source.get_video(song, qn=g("qn") or 127)
+    if not isinstance(info, dict) or info.get("error") or not info.get("url"):
+        return 200, {"direct": False}
+    http_ok = ("http", "https")
+    segs = [u for u in (info.get("segments") or [])
+            if isinstance(u, str) and u and u != info["url"] and
+            urllib.parse.urlparse(u).scheme in http_ok]
+    safe_hdrs = {k: v for k, v in (info.get("headers") or {}).items()
+                 if k in ("Referer", "User-Agent", "Origin") and isinstance(v, str)}
+    safe_hdrs.setdefault("User-Agent", UA)
+    backups = [u for u in (info.get("backup_urls") or [])
+               if isinstance(u, str) and urllib.parse.urlparse(u).scheme in http_ok]
+    return 200, {"direct": True, "url": info["url"], "segments": segs,
+                 "backup_urls": backups, "headers": safe_hdrs}
+
+
+
 _WINDOW_SIZE_PRESETS = ("default", "compact", "standard", "wide", "large", "custom")
 _WINDOW_MIN_W, _WINDOW_MAX_W = 860, 3840
 _WINDOW_MIN_H, _WINDOW_MAX_H = 580, 2160
@@ -3900,27 +3963,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 with _use_kook_cookies(ksid):
                     kind = g("kind")
-                    if kind == "danmaku" and source == bilibili:
-                        return self._send(200, source.get_danmaku(song_m))
-                    if kind == "comments" and source in (bilibili, douyin):
-                        if source == bilibili:
-                            return self._send(200, source.get_comments(
-                                song_m, page=int(g("page", "1") or 1), size=int(g("size", "20") or 20),
-                                sort=int(g("sort", "2") or 2), next_cursor=g("next") or None))
-                        return self._send(200, source.comments(song_m["id"], g("cursor") or 0, g("count") or 20))
-                    if kind == "cmt_replies" and source == bilibili:
-                        return self._send(200, source.get_comment_replies(
-                            song_m, root=int(g("root", "0") or 0),
-                            page=int(g("page", "1") or 1), size=int(g("size", "10") or 10)))
-                    if kind == "parts" and source == bilibili:
-                        return self._send(200, source.get_playlist(song_m["id"]))
-                    if kind == "stats" and source == bilibili:
-                        return self._send(200, source.get_stats(song_m))
-                    if kind == "qualities" and source == bilibili:
-                        info = source.get_video(song_m, qn=g("qn") or 127)
-                        return self._send(200, {"qualities": info.get("qualities") or [], "picked": info.get("picked")})
-                    if kind == "lyrics" and hasattr(source, "get_lyrics"):
-                        return self._send(200, source.get_lyrics(song_m))
+                    r = _watch_meta_basic(source, kind, song_m, g, kook=True)
+                    if r:
+                        return self._send(*r)
             except Exception as e:
                 return self._send(502, {"ok": False, "error": str(e)})
             return self._send(400, {"ok": False, "error": "不支持的元数据"})
@@ -3950,57 +3995,11 @@ class Handler(BaseHTTPRequestHandler):
             source = SRC.get(g("source"))
             try:
                 kind = g("kind")
-                if kind == "danmaku" and source == bilibili:
-                    return self._send(200, source.get_danmaku(out))
-                if kind == "comments" and source in (bilibili, douyin):
-                    if source == bilibili:
-                        return self._send(200, source.get_comments(
-                            out, page=int(g("page", "1") or 1), size=int(g("size", "20") or 20),
-                            sort=int(g("sort", "2") or 2), next_cursor=g("next") or None))
-                    return self._send(200, source.comments(out["id"]))
-                if kind == "cmt_replies" and source == bilibili:
-                    return self._send(200, source.get_comment_replies(
-                        out, root=int(g("root", "0") or 0),
-                        page=int(g("page", "1") or 1), size=int(g("size", "10") or 10)))
-                if kind == "parts" and source == bilibili:
-                    return self._send(200, source.get_playlist(out["id"]))
-                if kind == "stats" and source == bilibili:
-                    return self._send(200, source.get_stats(out))
-                if kind == "qualities" and source == bilibili:
-                    info = source.get_video(out, qn=g("qn") or 127)
-                    return self._send(200, {"qualities": info.get("qualities") or [], "picked": info.get("picked")})
-                if kind == "lyrics" and source and hasattr(source, "get_lyrics"):
-                    return self._send(200, source.get_lyrics(out))
-                if ((kind == "stream_audio" and source in (netease, qq, migu, bilibili, douyin)) or
-                        (kind == "stream_video" and source in (bilibili, douyin))):
-                    # 房主用自己的 Cookie 代解析短期 CDN 签名地址(绝不返回 Cookie),
-                    # 供成员本地直连拉流; 多分片或失败时返回 direct=False 回退代理。
-                    wkey = g("watch_key")
-                    if not wkey or not _watch_media_allowed(g("session"), wkey):
-                        return self._send(403, {"ok": False, "error": "媒体授权无效或已过期"})
-                    if g("refresh") == "1" and hasattr(source, "invalidate_stream_cache"):
-                        source.invalidate_stream_cache(out.get("id"))
-                    if kind == "stream_audio":
-                        info = _call_get_stream(source, out)
-                    else:
-                        info = source.get_video(out, qn=g("qn") or 127)
-                    if not isinstance(info, dict) or info.get("error") or not info.get("url"):
-                        return self._send(200, {"direct": False})
-                    segs = [u for u in (info.get("segments") or [])
-                            if isinstance(u, str) and u and u != info["url"] and
-                            urllib.parse.urlparse(u).scheme in ("http", "https")]
-                    safe_hdrs = {k: v for k, v in (info.get("headers") or {}).items()
-                                 if k in ("Referer", "User-Agent", "Origin") and isinstance(v, str)}
-                    safe_hdrs.setdefault("User-Agent", UA)
-                    backups = [u for u in (info.get("backup_urls") or [])
-                               if isinstance(u, str) and urllib.parse.urlparse(u).scheme in ("http", "https")]
-                    return self._send(200, {
-                        "direct": True,
-                        "url": info["url"],
-                        "segments": segs,
-                        "backup_urls": backups,
-                        "headers": safe_hdrs,
-                    })
+                r = _watch_meta_basic(source, kind, out, g)
+                if r:
+                    return self._send(*r)
+                if _watch_meta_is_stream(kind, source):
+                    return self._send(*_watch_meta_stream(source, kind, out, g))
             except Exception as e:
                 return self._send(502, {"ok": False, "error": str(e)})
             return self._send(400, {"ok": False, "error": "不支持的元数据"})
@@ -5664,57 +5663,11 @@ class Handler(BaseHTTPRequestHandler):
             source = SRC.get(g("source"))
             try:
                 kind = g("kind")
-                if kind == "danmaku" and source == bilibili:
-                    return self._send(200, source.get_danmaku(out))
-                if kind == "comments" and source in (bilibili, douyin):
-                    if source == bilibili:
-                        return self._send(200, source.get_comments(
-                            out, page=int(g("page", "1") or 1), size=int(g("size", "20") or 20),
-                            sort=int(g("sort", "2") or 2), next_cursor=g("next") or None))
-                    return self._send(200, source.comments(out["id"]))
-                if kind == "cmt_replies" and source == bilibili:
-                    return self._send(200, source.get_comment_replies(
-                        out, root=int(g("root", "0") or 0),
-                        page=int(g("page", "1") or 1), size=int(g("size", "10") or 10)))
-                if kind == "parts" and source == bilibili:
-                    return self._send(200, source.get_playlist(out["id"]))
-                if kind == "stats" and source == bilibili:
-                    return self._send(200, source.get_stats(out))
-                if kind == "qualities" and source == bilibili:
-                    info = source.get_video(out, qn=g("qn") or 127)
-                    return self._send(200, {"qualities": info.get("qualities") or [], "picked": info.get("picked")})
-                if kind == "lyrics" and source and hasattr(source, "get_lyrics"):
-                    return self._send(200, source.get_lyrics(out))
-                if ((kind == "stream_audio" and source in (netease, qq, migu, bilibili, douyin)) or
-                        (kind == "stream_video" and source in (bilibili, douyin))):
-                    # 房主用自己的 Cookie 代解析短期 CDN 签名地址(绝不返回 Cookie),
-                    # 供成员本地直连拉流; 多分片或失败时返回 direct=False 回退代理。
-                    wkey = g("watch_key")
-                    if not wkey or not _watch_media_allowed(g("session"), wkey):
-                        return self._send(403, {"ok": False, "error": "媒体授权无效或已过期"})
-                    if g("refresh") == "1" and hasattr(source, "invalidate_stream_cache"):
-                        source.invalidate_stream_cache(out.get("id"))
-                    if kind == "stream_audio":
-                        info = _call_get_stream(source, out)
-                    else:
-                        info = source.get_video(out, qn=g("qn") or 127)
-                    if not isinstance(info, dict) or info.get("error") or not info.get("url"):
-                        return self._send(200, {"direct": False})
-                    segs = [u for u in (info.get("segments") or [])
-                            if isinstance(u, str) and u and u != info["url"] and
-                            urllib.parse.urlparse(u).scheme in ("http", "https")]
-                    safe_hdrs = {k: v for k, v in (info.get("headers") or {}).items()
-                                 if k in ("Referer", "User-Agent", "Origin") and isinstance(v, str)}
-                    safe_hdrs.setdefault("User-Agent", UA)
-                    backups = [u for u in (info.get("backup_urls") or [])
-                               if isinstance(u, str) and urllib.parse.urlparse(u).scheme in ("http", "https")]
-                    return self._send(200, {
-                        "direct": True,
-                        "url": info["url"],
-                        "segments": segs,
-                        "backup_urls": backups,
-                        "headers": safe_hdrs,
-                    })
+                r = _watch_meta_basic(source, kind, out, g)
+                if r:
+                    return self._send(*r)
+                if _watch_meta_is_stream(kind, source):
+                    return self._send(*_watch_meta_stream(source, kind, out, g))
             except Exception as e:
                 return self._send(502, {"ok": False, "error": str(e)})
             return self._send(400, {"ok": False, "error": "不支持的元数据"})
