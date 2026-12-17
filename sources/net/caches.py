@@ -67,7 +67,7 @@ def _prune_by_age(cache, now_wall, max_age, force=False):
 
 
 def _reclaim_bilibili(now_wall, aggressive):
-    bili = S.bilibili
+    from sources.providers.bilibili import cache as bili
     try:
         with bili._CACHE_LOCK:
             return (_prune_by_age(bili._CID_CACHE, now_wall, 600, aggressive)
@@ -77,19 +77,20 @@ def _reclaim_bilibili(now_wall, aggressive):
 
 
 def _reclaim_douyin(now_wall, aggressive):
-    dy = S.douyin
+    from sources.providers.douyin import provider as dy_p
+    dy = dy_p.streams
     try:
-        with dy._CACHE_LOCK:
-            return (_prune_by_age(dy._HOME_CACHE, now_wall, 300, aggressive)
-                    + _prune_by_age(dy._STREAM_CACHE, now_wall, 300)
-                    + _prune_by_age(dy._VIDEO_CACHE, now_wall, 300))
+        with dy.lock:
+            return (_prune_by_age(dy_p.feed.home_cache, now_wall, 300, aggressive)
+                    + _prune_by_age(dy.stream_cache, now_wall, 300)
+                    + _prune_by_age(dy.video_cache, now_wall, 300))
     except Exception:
         return 0
 
 
 def _reclaim_home_caches(now_wall, aggressive):
     cleared = 0
-    for mod in (S.netease, S.qq):
+    for mod in (S.SRC.get("netease"), S.SRC.get("qq")):
         try:
             lock = getattr(mod, "_HOME_CACHE_LOCK", None)
             cache = getattr(mod, "_HOME_CACHE", None)

@@ -238,7 +238,7 @@ def _probe_cookie(platform, ck):
                 return None, False, str(st.get("mid") or "")
             return False, False, ""
         if platform == "netease":
-            j = netease._get("https://music.163.com/api/nuser/account/get",
+            j = netease.client.get("https://music.163.com/api/nuser/account/get",
                              cookie=ck, timeout=5, attempts=1)
             acc = j.get("account") or {}
             prof = j.get("profile") or {}

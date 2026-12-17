@@ -23,7 +23,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import netease, qq, migu, bilibili, douyin, douyu, asr, common, discovery, watch, watch_relay, media_cache, secure_store, updater
+from .providers import netease as _reg_netease, qq as _reg_qq, migu as _reg_migu, bilibili as _reg_bilibili, douyin as _reg_douyin, douyu as _reg_douyu  # noqa: F401 (触发音源注册)
+from . import asr, common, discovery, watch, watch_relay, media_cache, secure_store, updater
 from .common import UA
 from .providers.registry import registry
 from .routes import AccountRoutes, BilibiliRoutes, DouyinRoutes, DouyuRoutes, LibraryRoutes, MediaRoutes, RoomRoutes, UpdateRoutes, WatchRoutes
@@ -900,8 +901,9 @@ def serve_auto(preferred=8787):
         pass
     DOWNLOADS.restore()
     try:
-        qq.register_refresh_hook(_on_local_qq_cookie_refreshed)
-        qq.start_auto_refresh_loop()
+        _qq_refresher = registry.get("qq").refresher
+        _qq_refresher.register_hook(_on_local_qq_cookie_refreshed)
+        _qq_refresher.start_auto_loop()
     except Exception:
         pass
     try:
