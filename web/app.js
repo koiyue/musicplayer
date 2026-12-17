@@ -2565,11 +2565,16 @@ $("dy-bar").addEventListener("pointercancel", dySeekEnd);
 function stopDyHold3x() {
   if (dyDrag.holdTimer) { clearTimeout(dyDrag.holdTimer); dyDrag.holdTimer = null; }
   if (dyDrag.hold3x) {
-    const prev = dyDrag.hold3x.prev || settings.rate || 1;
+    const { prev, roomManaged } = dyDrag.hold3x;
     dyDrag.hold3x = null;
-    audio.playbackRate = prev;
-    const v = $("dy-video");
-    if (v) v.playbackRate = prev;
+    if (roomManaged && window.WatchRoom?.active) {
+      window.WatchRoom.holdSpeed(false);
+    } else {
+      const rate = prev || settings.rate || 1;
+      audio.playbackRate = rate;
+      const v = $("dy-video");
+      if (v) v.playbackRate = rate;
+    }
   }
 }
 $("dy-video").addEventListener("pointerdown", (e) => {
@@ -2589,12 +2594,17 @@ $("dy-video").addEventListener("pointerdown", (e) => {
   dyDrag.holdTimer = setTimeout(() => {
     dyDrag.holdTimer = null;
     if (dyDrag.id !== pid || dyDrag.mode) return;
-    if (window.WatchRoom && WatchRoom.isMember && WatchRoom.isMember() && !WatchRoom.canControl()) {
-      toast("房主已限制成员操作");
+    const clockRate = window.WatchRoom?.active ? window.WatchRoom.clock()?.rate : 0;
+    const prev = clockRate || settings.rate || audio.playbackRate || 1;
+    if (window.WatchRoom?.active) {
+      if (!window.WatchRoom.holdSpeed(true, prev)) return;
+      dyDrag.mode = "hold3x";
+      dyDrag.hold3x = { prev, roomManaged: true };
+      toast("3.0× 倍速快进中");
       return;
     }
     dyDrag.mode = "hold3x";
-    dyDrag.hold3x = { prev: settings.rate || audio.playbackRate || 1 };
+    dyDrag.hold3x = { prev, roomManaged: false };
     audio.playbackRate = 3;
     v.playbackRate = 3;
     if (audio.paused) { audio.play().catch(() => {}); v.play().catch(() => {}); }
@@ -2643,6 +2653,7 @@ function dyDragEnd(e) {
 }
 $("dy-video").addEventListener("pointerup", dyDragEnd);
 $("dy-video").addEventListener("pointercancel", dyDragEnd);
+$("dy-video").addEventListener("lostpointercapture", dyDragEnd);
 document.addEventListener("keydown", (e) => {
   if (!dyPl.open) return;
   if (e.target && e.target.closest && e.target.closest("input,textarea,select")) return;
@@ -8018,13 +8029,16 @@ const IC_RW = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke
 let deskHold3x = null;
 function startDeskHold3x() {
   if (deskHold3x) return true;
-  if (window.WatchRoom && WatchRoom.isMember && WatchRoom.isMember() && !WatchRoom.canControl()) {
-    toast("房主已限制成员操作");
-    return false;
-  }
   const vel = $("lo-video-el");
-  const prev = settings.rate || audio.playbackRate || 1;
-  deskHold3x = { prev };
+  const clockRate = window.WatchRoom?.active ? window.WatchRoom.clock()?.rate : 0;
+  const prev = clockRate || settings.rate || audio.playbackRate || 1;
+  if (window.WatchRoom?.active) {
+    if (!window.WatchRoom.holdSpeed(true, prev)) return false;
+    deskHold3x = { prev, roomManaged: true };
+    indicator(IC_FF, "3.0× 倍速快进中", true);
+    return true;
+  }
+  deskHold3x = { prev, roomManaged: false };
   audio.playbackRate = 3;
   if (vel) vel.playbackRate = 3;
   if (audio.paused) {
@@ -8036,13 +8050,25 @@ function startDeskHold3x() {
 }
 function stopDeskHold3x() {
   if (!deskHold3x) return;
-  const prev = deskHold3x.prev || settings.rate || 1;
+  const { prev, roomManaged } = deskHold3x;
   deskHold3x = null;
-  audio.playbackRate = prev;
-  const vel = $("lo-video-el");
-  if (vel) vel.playbackRate = prev;
+  if (roomManaged && window.WatchRoom?.active) {
+    window.WatchRoom.holdSpeed(false);
+  } else {
+    const rate = prev || settings.rate || 1;
+    audio.playbackRate = rate;
+    const vel = $("lo-video-el");
+    if (vel) vel.playbackRate = rate;
+  }
   hideIndicator();
 }
+window.addEventListener("blur", () => {
+  arrowRightHold.timer && clearTimeout(arrowRightHold.timer);
+  arrowRightHold.timer = null;
+  arrowRightHold.active = false;
+  stopDeskHold3x();
+  stopDyHold3x();
+});
 
 // 视频区域内活跃指针(供双指手势判断): pointerId -> {x0, y0, xc, yc}
 const vidPts = new Map();

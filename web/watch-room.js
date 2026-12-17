@@ -85,10 +85,13 @@
     },
     step: (amount) => amount > 0 ? next() : prev(),
     rate(value) {
-      settings.rate = value;
       audio.playbackRate = value;
-      $("lo-speed").value = String(value);
-      window.MusicHubControls?.refreshSelects();
+      const v = media.video?.();
+      if (v) v.playbackRate = value;
+      if (applySpeedSelect(value)) {
+        settings.rate = value;
+        window.MusicHubControls?.refreshSelects();
+      }
     },
     quality(qn) {
       biliQn = qn;
@@ -255,6 +258,14 @@
     if (Math.abs((el.playbackRate || 1) - clamped) > 0.004) {
       el.playbackRate = clamped;
     }
+  }
+  function applySpeedSelect(rate) {
+    const sel = $("lo-speed");
+    if (!sel) return false;
+    const val = String(rate);
+    if (!Array.from(sel.options || []).some((opt) => opt.value === val)) return false;
+    sel.value = val;
+    return true;
   }
   function seek(media, target) {
     if (media.seeking || media.readyState < 1) return false;
@@ -426,14 +437,24 @@
     }
     const video = currentVideo();
     const canPlay = canAdvance(state);
+    const sync = room.rateSync;
+    if (sync?.settling && (now >= sync.settling.until || state.playbackRate === sync.settling.rate)) {
+      sync.settling = null;
+    }
+    const settlingActive = !!(sync?.settling && now < sync.settling.until);
+    const effectiveRate = room.holdRate
+      ? room.holdRate.rate
+      : (sync && sync.desired != null ? sync.desired : (settlingActive ? sync.settling.rate : state.playbackRate));
+    const effectivePlay = canPlay || (!!room.holdRate && !!sync && (sync.playDesired || now < sync.holdPlayUntil));
+    const holdRateConfirmed = !room.holdRate || Math.abs((state.playbackRate || 1) - room.holdRate.rate) < 0.01;
     const target = targetTime(room);
     restoreReload(room, audio);
     if (video) restoreReload(room, video);
     if (room.pendingSeek && seek(audio, target)) room.pendingSeek = false;
-    if (!canPlay) {
+    if (!effectivePlay) {
       audio.pause();
-      setPlaybackRateSafe(audio, state.playbackRate);
-      followVideo(room, video, target, false, state.playbackRate, state.playbackRate);
+      setPlaybackRateSafe(audio, effectiveRate);
+      followVideo(room, video, target, false, effectiveRate, effectiveRate);
       room.buffering = false;
       return;
     }
@@ -443,9 +464,9 @@
     room.holdingAudio = !!waitingForVideo && !audioStalled;
     const drift = target - audio.currentTime;
     room.buffering = !!(audioStalled || waitingForVideo);
-    // 音频始终锁定房间基准倍速, 禁止微调 audio.playbackRate 以避免 Chromium WSOLA 重采样产生电流声/杂音
-    setPlaybackRateSafe(audio, state.playbackRate);
-    if (!audioStalled && !waitingForVideo && !room.pendingSeek) {
+    // 音频始终锁定房间基准倍速(长按快进时同步切换为目标倍速), 禁止微调 audio.playbackRate 以避免 Chromium WSOLA 重采样产生电流声/杂音
+    setPlaybackRateSafe(audio, effectiveRate);
+    if (!audioStalled && !waitingForVideo && !room.pendingSeek && holdRateConfirmed && !settlingActive) {
       if (Math.abs(drift) > 2.2 && now >= room.audioSeekAfter && seek(audio, target)) {
         room.audioSeekAfter = now + 2500;
       }
@@ -454,7 +475,7 @@
     else play(room, audio);
     const videoTarget = room.pendingSeek ? target : audio.currentTime;
     followVideo(room, video, videoTarget, (!audioStalled && !audio.paused) || !!videoStalled,
-      state.playbackRate, state.playbackRate);
+      effectiveRate, effectiveRate);
     retryMedia(room, audio, audioStalled, now, target);
     if (video) retryMedia(room, video, videoStalled, now, videoTarget);
   }
@@ -483,6 +504,9 @@
     room.state = shouldReanchor ? Object.assign({}, state, {currentTime: incomingPos}) : Object.assign({}, state, {
       currentTime: prevProjected,
     });
+    if (room.rateSync?.settling && state.playbackRate === room.rateSync.settling.rate) {
+      room.rateSync.settling = null;
+    }
     if (shouldReanchor) room.anchor = now;
     else room.anchor = now;
     // 直播的清晰度/线路以房主为准: 成员只在本机重取流, 弹幕仍走各自的账号
@@ -549,10 +573,12 @@
       } finally {
         W.applying = false;
       }
-    } else if (previous.playbackRate !== state.playbackRate) {
-      $("lo-speed").value = String(state.playbackRate);
+    } else if (previous.playbackRate !== state.playbackRate && !room.holdRate && room.rateSync?.desired == null) {
+      if (applySpeedSelect(state.playbackRate)) {
+        window.MusicHubControls?.refreshSelects();
+      }
     }
-    if (changed || previous.playbackRate !== state.playbackRate) window.MusicHubControls?.refreshSelects();
+    if (changed) window.MusicHubControls?.refreshSelects();
     syncMember(room, performance.now());
     player.tick();
     if (changed) render();
@@ -633,6 +659,7 @@
     } else if (action === "set_rate" && room.sharing) {
       media.rate(command.value);
       room.dirty = true;
+      wakeHost();
     } else if (action === "media_reload" && room.sharing && !room.liveSong && media.song()?.source === "bilibili") {
       room.qn = command.value;
       media.quality(room.qn);
@@ -872,6 +899,8 @@
       audioSeekAfter: 0, videoSeekAfter: 0, videoDriftDir: 0, heartbeatAt: 0, retryAfter: 0,
       writeAttempts: 0, pollAttempts: 0,
       videoGraceUntil: performance.now() + 3000, rttMs: 0,
+      holdRate: null,
+      rateSync: { desired: null, playDesired: false, lastSent: null, holdPlayUntil: 0, settling: null, running: false },
     });
     W.room = room;
     try { window.pywebview?.api?.set_video_active?.(true); } catch (e) {}
@@ -1514,6 +1543,21 @@
   function leave(suspended = false) {
     const room = W.room;
     if (!room) return;
+    const leftoverHold = room.holdRate;
+    room.holdRate = null;
+    if (room.rateSync) {
+      room.rateSync.desired = null;
+      room.rateSync.playDesired = false;
+      room.rateSync.settling = null;
+    }
+    if (!suspended && leftoverHold && isMember() && canControl()) {
+      request("/api/watch/command", {
+        session: room.session,
+        action: "set_rate",
+        mediaRevision: Number(room.state?.mediaRevision || 0),
+        value: clampRate(leftoverHold.prev || 1),
+      }, room.base).catch(() => {});
+    }
     W.room = null;
     W.roomView = "active";
     W.playerChat = false;
@@ -2593,11 +2637,120 @@
     });
   }
 
+  async function flushMemberRateSync(room) {
+    const sync = room.rateSync;
+    if (!sync || sync.running) return;
+    sync.running = true;
+    try {
+      while (W.room === room && (sync.desired != null || sync.playDesired)) {
+        if (sync.playDesired) {
+          sync.playDesired = false;
+          if (room.state?.song && !room.state.isPlaying) {
+            sync.holdPlayUntil = performance.now() + 2500;
+            await submitCommand("play");
+            continue;
+          }
+        }
+        if (sync.desired == null) break;
+        const targetRate = clampRate(sync.desired);
+        sync.desired = null;
+        if (sync.lastSent === targetRate && (!room.state || room.state.playbackRate === targetRate)) continue;
+        sync.lastSent = targetRate;
+        if (!room.holdRate) {
+          sync.settling = { rate: targetRate, until: performance.now() + 1800 };
+        }
+        await submitCommand("set_rate", { value: targetRate });
+        if (W.room === room && sync.desired == null && !room.holdRate && sync.lastSent === targetRate &&
+            room.state?.playbackRate === targetRate) {
+          sync.lastSent = null;
+        }
+      }
+    } finally {
+      sync.running = false;
+      if (W.room === room && (sync.desired != null || sync.playDesired)) flushMemberRateSync(room);
+    }
+  }
+
   window.WatchRoom = {
     get active() { return !!W.room; },
     get applying() { return W.applying; },
     isMember,
     canControl,
+    holdSpeed(active, fallbackPrev = 1) {
+      const room = W.room;
+      if (!room) return false;
+      if (active) {
+        if (liveSong(room.liveSong || room.state?.song)) return false;
+        if (isMember() && !canControl()) {
+          toast("房主已限制成员操作");
+          return false;
+        }
+        const video = currentVideo();
+        if (!room.holdRate) {
+          const sync = room.rateSync;
+          const candidate = isMember()
+            ? (sync?.desired ?? room.state?.playbackRate ?? fallbackPrev ?? audio.playbackRate ?? 1)
+            : (fallbackPrev || audio.playbackRate || 1);
+          const safePrev = (candidate === 3 && fallbackPrev && fallbackPrev !== 3) ? fallbackPrev : candidate;
+          room.holdRate = { rate: 3, prev: clampRate(Number(safePrev) || 1) };
+        }
+        setPlaybackRateSafe(audio, 3);
+        if (video) setPlaybackRateSafe(video, 3);
+        if (isMember()) {
+          const sync = room.rateSync;
+          sync.settling = null;
+          sync.playDesired = !!(room.state?.song && !room.state.isPlaying);
+          sync.desired = 3;
+          if (sync.playDesired || canAdvance(room.state)) {
+            sync.holdPlayUntil = performance.now() + 2500;
+            room.blocked.clear();
+            if (audio.paused) {
+              play(room, audio);
+              if (video) play(room, video);
+            }
+          }
+          flushMemberRateSync(room);
+        } else if (room.sharing) {
+          if (!room.wantsPlay && shareableSong(media.song())) {
+            room.wantsPlay = true;
+            room.blocked.clear();
+          }
+          if (audio.paused) {
+            play(room, audio);
+            if (video) play(room, video);
+          }
+          room.dirty = true;
+          wakeHost();
+        } else if (audio.paused) {
+          audio.play().catch(() => {});
+          if (video && video.src) video.play().catch(() => {});
+        }
+        return true;
+      }
+      if (!room.holdRate) return false;
+      const prev = clampRate(room.holdRate.prev || 1);
+      room.holdRate = null;
+      const video = currentVideo();
+      setPlaybackRateSafe(audio, prev);
+      if (video) setPlaybackRateSafe(video, prev);
+      if (isMember()) {
+        const sync = room.rateSync;
+        sync.playDesired = false;
+        sync.holdPlayUntil = 0;
+        if ((sync.lastSent != null && sync.lastSent !== prev) ||
+            (room.state && room.state.playbackRate !== prev)) {
+          sync.desired = prev;
+          sync.settling = { rate: prev, until: performance.now() + 1800 };
+          flushMemberRateSync(room);
+        } else {
+          sync.desired = null;
+        }
+      } else if (room.sharing) {
+        room.dirty = true;
+        wakeHost();
+      }
+      return true;
+    },
     appVisibility(visible) {
       W.appHidden = !visible;
       if (visible) wakeHost();
@@ -2801,7 +2954,15 @@
       if (isMember()) {
         if (type === "play" || type === "pause" || type === "next" || type === "prev") submitCommand(type);
         else if (type === "seek") submitCommand(type, {value: Number(payload.time)});
-        else if (type === "set_rate") submitCommand(type, {value: Number(payload.rate)});
+        else if (type === "set_rate") {
+          room.holdRate = null;
+          if (room.rateSync) {
+            room.rateSync.desired = null;
+            room.rateSync.playDesired = false;
+            room.rateSync.settling = null;
+          }
+          submitCommand(type, {value: Number(payload.rate)});
+        }
         else if (type === "media_reload") submitCommand(type, {value: Number(payload.qn)});
         else if (type === "play_index") {
           const queue = payload.main ? player.state.queue : media.queue();
@@ -2829,11 +2990,13 @@
         return true;
       }
       if (type === "media_reload") room.qn = Number(payload.qn) || 127;
+      if (type === "set_rate") room.holdRate = null;
       if (typeof localFn !== "function") return false;
       localFn();
       if (room.sharing) {
         room.dirty = true;
         if (type === "seek") room.explicitSeek = true;
+        if (type === "set_rate") wakeHost();
       }
       return true;
     },

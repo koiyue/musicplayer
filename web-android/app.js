@@ -4883,9 +4883,13 @@ function applyVideoVolume(val) {
     clearTimeout(longPressTimer);
     longPressTimer = null;
     if (hold3x) {
-      const prev = hold3x.prevRate;
+      const { prevRate, roomManaged } = hold3x;
       hold3x = null;
-      audio.playbackRate = vid.playbackRate = prev;
+      if (roomManaged && window.WatchRoom?.active) {
+        window.WatchRoom.holdSpeed(false);
+      } else {
+        audio.playbackRate = vid.playbackRate = prevRate;
+      }
       hideVideoHud(160);
     }
   }
@@ -4936,14 +4940,21 @@ function applyVideoVolume(val) {
       clearTimeout(singleTapTimer);
       singleTapTimer = null;
       lastTap = null;
+      const clockRate = window.WatchRoom?.active ? window.WatchRoom.clock()?.rate : 0;
+      const prevRate = clockRate || audio.playbackRate || vid.playbackRate || 1;
+      if (window.WatchRoom?.active) {
+        if (!window.WatchRoom.holdSpeed(true, prevRate)) return;
+        hold3x = { prevRate, roomManaged: true };
+      } else {
+        hold3x = { prevRate, roomManaged: false };
+        audio.playbackRate = vid.playbackRate = 3;
+        if (audio.paused) {
+          audio.play().catch(() => {});
+          vid.play().catch(() => {});
+        }
+      }
       g.longPressed = true;
       g.mode = "hold3x";
-      hold3x = { prevRate: audio.playbackRate || vid.playbackRate || 1 };
-      audio.playbackRate = vid.playbackRate = 3;
-      if (audio.paused) {
-        audio.play().catch(() => {});
-        vid.play().catch(() => {});
-      }
       if (navigator.vibrate) { try { navigator.vibrate(15); } catch (err) {} }
       showVideoHud("3.0× 倍速快进中", 0, "ff");
     }, 320);
@@ -5098,6 +5109,12 @@ function applyVideoVolume(val) {
     g = null;
     hideVideoHud(0);
   }, { passive: true });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && (hold3x || longPressTimer)) {
+      stopHold3x();
+      g = null;
+    }
+  });
 })();
 
 function isVideoSong(s) {
@@ -5556,9 +5573,12 @@ window.WatchRoomMedia = {
   step: playStep,
   rate(value) {
     audio.playbackRate = vid.playbackRate = value;
-    $("lo-speed").value = String(value);
-    refreshSelects();
-    syncVideoSettingsChips();
+    const sel = $("lo-speed");
+    if (sel && Array.from(sel.options || []).some((opt) => opt.value === String(value))) {
+      sel.value = String(value);
+      refreshSelects();
+      syncVideoSettingsChips();
+    }
   },
   quality(qn) {
     videoQuality = qn;
