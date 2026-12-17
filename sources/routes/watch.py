@@ -613,52 +613,6 @@ class WatchRoutes:
         ep_id_q = (qs.get("ep_id") or [""])[0]
         qn_q = (qs.get("qn") or [""])[0]
 
-        def _resolve_local_fallback(refresh=False):
-            """当房主无法给出直链时, 尝试由成员本机音源直接解析公网流."""
-            src_mod = S.SRC.get(source_q)
-            allowed_mods = (bilibili, douyin) if kind_str == "video" else (netease, qq, migu, bilibili, douyin)
-            if src_mod not in allowed_mods or not id_q:
-                return None
-            extra_local = {}
-            extra_raw = (qs.get("extra") or [""])[0]
-            if extra_raw:
-                try:
-                    parsed_extra = json.loads(extra_raw)
-                    if isinstance(parsed_extra, dict):
-                        extra_local.update(parsed_extra)
-                except Exception:
-                    pass
-            if cid_q:
-                extra_local["cid"] = int(cid_q) if cid_q.isdigit() else cid_q
-            if ep_id_q:
-                extra_local["ep_id"] = int(ep_id_q) if ep_id_q.isdigit() else ep_id_q
-            song_local = {"id": id_q, "extra": extra_local}
-            try:
-                if refresh and hasattr(src_mod, "invalidate_stream_cache"):
-                    src_mod.invalidate_stream_cache(id_q)
-                if kind_str == "video":
-                    info = src_mod.get_video(song_local, qn=qn_q or 127)
-                else:
-                    info = S._call_get_stream(src_mod, song_local)
-            except Exception:
-                return None
-            if not isinstance(info, dict) or info.get("error") or not info.get("url"):
-                return None
-            segs = [u for u in (info.get("segments") or []) if isinstance(u, str) and u and u != info["url"]]
-            cands = [info["url"]] + [u for u in (info.get("backup_urls") or [])
-                                     if isinstance(u, str) and u != info["url"]]
-            safe_urls = [u for u in cands if S._is_safe_public_url(u)]
-            safe_segs = [u for u in segs if S._is_safe_public_url(u)]
-            if not safe_urls:
-                return None
-            safe_hdrs = {"User-Agent": UA}
-            for hk in ("Referer", "User-Agent", "Origin"):
-                hv = (info.get("headers") or {}).get(hk)
-                if isinstance(hv, str) and hv and "\r" not in hv and "\n" not in hv:
-                    safe_hdrs[hk] = hv
-            return {"urls": safe_urls, "segments": safe_segs, "headers": safe_hdrs,
-                    "source": "local", "failed": False, "fails": 0}
-
         def _resolve_direct_from_host(refresh=False, force_local=False):
             allowed_srcs = ("bilibili", "douyin") if kind_str == "video" else ("netease", "qq", "migu", "bilibili", "douyin")
             if not watch_sid or not watch_key or source_q not in allowed_srcs:
@@ -673,7 +627,7 @@ class WatchRoutes:
                         return None if rec[1].get("failed") else rec[1]
             entry_val = None
             if force_local:
-                entry_val = _resolve_local_fallback(refresh)
+                entry_val = self._peer_resolve_local(qs, refresh)
             else:
                 params = {
                     "session": watch_sid,
@@ -725,7 +679,7 @@ class WatchRoutes:
                 if entry_val is None and (relayed or host_unsupported or
                                           (isinstance(info, dict) and info.get("direct") is False)):
                     # 服务器开房或旧版/安卓房主无法给出直链时, 用成员本机音源解析直连 CDN(不消耗中继流量)
-                    entry_val = _resolve_local_fallback(refresh)
+                    entry_val = self._peer_resolve_local(qs, refresh)
             if entry_val is None:
                 with S._PEER_DIRECT_LOCK:
                     S._PEER_DIRECT_CACHE[cache_key] = (now, {"failed": True, "fails": 2})
@@ -736,75 +690,6 @@ class WatchRoutes:
                     S._PEER_DIRECT_CACHE.pop(oldest, None)
                 S._PEER_DIRECT_CACHE[cache_key] = (now, entry_val)
             return entry_val
-
-        def _stream_direct_fallback(direct):
-            """直连 CDN 非分块/多分片流式转发(成员本机直连公网 CDN, 零中继服务器流量)."""
-            rng = self.headers.get("Range")
-            segs = list(direct.get("segments") or [])
-            m = re.match(r"bytes=(\d+)-", rng or "")
-            multi = bool(segs) and (not rng or (m and int(m.group(1)) == 0))
-            req_headers = dict(direct["headers"])
-            if rng and not multi:
-                req_headers["Range"] = rng
-            resp = None
-            last_exc = None
-            for u_cand in S._order_cdn_urls(direct["urls"]):
-                try:
-                    resp = urllib.request.urlopen(
-                        urllib.request.Request(u_cand, headers=req_headers), timeout=20)
-                    break
-                except Exception as e:
-                    last_exc = e
-            if resp is None:
-                return self._send(502, {"error": "直连视频源失败: %s" % last_exc})
-            S._set_stream_timeout(resp, 180)
-            code = resp.getcode()
-            self.send_response(code if not multi else 200)
-            if not multi:
-                self.send_header("Accept-Ranges", "bytes")
-                self.send_header("Cache-Control", "private, max-age=3600")
-                for h in ("Content-Type", "Content-Length", "Content-Range"):
-                    v = resp.headers.get(h)
-                    if v:
-                        self.send_header(h, v)
-            else:
-                ctype = resp.headers.get("Content-Type")
-                if ctype:
-                    self.send_header("Content-Type", ctype)
-                self.send_header("Accept-Ranges", "none")
-                self.send_header("Connection", "close")
-                self.close_connection = True
-            self.end_headers()
-
-            def _pump_direct(r):
-                try:
-                    while True:
-                        chunk = r.read(64 * 1024)
-                        if not chunk:
-                            return True
-                        self.wfile.write(chunk)
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                    self.close_connection = True
-                    return False
-                finally:
-                    try:
-                        r.close()
-                    except Exception:
-                        pass
-
-            if not _pump_direct(resp):
-                return
-            if multi:
-                seg_headers = dict(direct["headers"])
-                for u in segs:
-                    try:
-                        r2 = urllib.request.urlopen(
-                            urllib.request.Request(u, headers=seg_headers), timeout=20)
-                        S._set_stream_timeout(r2, 180)
-                    except Exception:
-                        break
-                    if not _pump_direct(r2):
-                        break
 
         def _fetch_peer_chunk(start, end):
             # 1) 优先直连公网 CDN 拉取 512KB 分块(Keep-Alive 复用, 零房主上行/零中继流量)
@@ -868,7 +753,7 @@ class WatchRoutes:
         refresh = S._new_watch_retry((qs.get("watch_retry") or [""])[0], cache_key)
         direct_meta = _resolve_direct_from_host(refresh)
         if direct_meta and direct_meta.get("segments"):
-            return _stream_direct_fallback(direct_meta)
+            return self._peer_stream_direct(direct_meta)
 
         if S.MEDIA_CACHE.serve(self, cache_key, self.headers.get("Range"),
                              _fetch_peer_chunk, cache_control="private, max-age=3600",
@@ -877,9 +762,130 @@ class WatchRoutes:
         if relayed:
             direct_meta = _resolve_direct_from_host(False) or _resolve_direct_from_host(force_local=True)
             if direct_meta:
-                return _stream_direct_fallback(direct_meta)
+                return self._peer_stream_direct(direct_meta)
             return self._send(502, {"error": "无法直连视频源（中继服务器不转发音视频流）"})
         return S._PEER_FALLTHROUGH
+
+    def _peer_resolve_local(self, qs, refresh=False):
+        kind_str = (qs.get("kind") or ["audio"])[0]
+        source_q = (qs.get("source") or [""])[0]
+        id_q = (qs.get("id") or [""])[0]
+        cid_q = (qs.get("cid") or [""])[0]
+        ep_id_q = (qs.get("ep_id") or [""])[0]
+        qn_q = (qs.get("qn") or [""])[0]
+        """当房主无法给出直链时, 尝试由成员本机音源直接解析公网流."""
+        src_mod = S.SRC.get(source_q)
+        allowed_mods = (bilibili, douyin) if kind_str == "video" else (netease, qq, migu, bilibili, douyin)
+        if src_mod not in allowed_mods or not id_q:
+            return None
+        extra_local = {}
+        extra_raw = (qs.get("extra") or [""])[0]
+        if extra_raw:
+            try:
+                parsed_extra = json.loads(extra_raw)
+                if isinstance(parsed_extra, dict):
+                    extra_local.update(parsed_extra)
+            except Exception:
+                pass
+        if cid_q:
+            extra_local["cid"] = int(cid_q) if cid_q.isdigit() else cid_q
+        if ep_id_q:
+            extra_local["ep_id"] = int(ep_id_q) if ep_id_q.isdigit() else ep_id_q
+        song_local = {"id": id_q, "extra": extra_local}
+        try:
+            if refresh and hasattr(src_mod, "invalidate_stream_cache"):
+                src_mod.invalidate_stream_cache(id_q)
+            if kind_str == "video":
+                info = src_mod.get_video(song_local, qn=qn_q or 127)
+            else:
+                info = S._call_get_stream(src_mod, song_local)
+        except Exception:
+            return None
+        if not isinstance(info, dict) or info.get("error") or not info.get("url"):
+            return None
+        segs = [u for u in (info.get("segments") or []) if isinstance(u, str) and u and u != info["url"]]
+        cands = [info["url"]] + [u for u in (info.get("backup_urls") or [])
+                                 if isinstance(u, str) and u != info["url"]]
+        safe_urls = [u for u in cands if S._is_safe_public_url(u)]
+        safe_segs = [u for u in segs if S._is_safe_public_url(u)]
+        if not safe_urls:
+            return None
+        safe_hdrs = {"User-Agent": UA}
+        for hk in ("Referer", "User-Agent", "Origin"):
+            hv = (info.get("headers") or {}).get(hk)
+            if isinstance(hv, str) and hv and "\r" not in hv and "\n" not in hv:
+                safe_hdrs[hk] = hv
+        return {"urls": safe_urls, "segments": safe_segs, "headers": safe_hdrs,
+                "source": "local", "failed": False, "fails": 0}
+
+    def _peer_stream_direct(self, direct):
+        """直连 CDN 非分块/多分片流式转发(成员本机直连公网 CDN, 零中继服务器流量)."""
+        rng = self.headers.get("Range")
+        segs = list(direct.get("segments") or [])
+        m = re.match(r"bytes=(\d+)-", rng or "")
+        multi = bool(segs) and (not rng or (m and int(m.group(1)) == 0))
+        req_headers = dict(direct["headers"])
+        if rng and not multi:
+            req_headers["Range"] = rng
+        resp = None
+        last_exc = None
+        for u_cand in S._order_cdn_urls(direct["urls"]):
+            try:
+                resp = urllib.request.urlopen(
+                    urllib.request.Request(u_cand, headers=req_headers), timeout=20)
+                break
+            except Exception as e:
+                last_exc = e
+        if resp is None:
+            return self._send(502, {"error": "直连视频源失败: %s" % last_exc})
+        S._set_stream_timeout(resp, 180)
+        code = resp.getcode()
+        self.send_response(code if not multi else 200)
+        if not multi:
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "private, max-age=3600")
+            for h in ("Content-Type", "Content-Length", "Content-Range"):
+                v = resp.headers.get(h)
+                if v:
+                    self.send_header(h, v)
+        else:
+            ctype = resp.headers.get("Content-Type")
+            if ctype:
+                self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "none")
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        self.end_headers()
+
+        def _pump_direct(r):
+            try:
+                while True:
+                    chunk = r.read(64 * 1024)
+                    if not chunk:
+                        return True
+                    self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                self.close_connection = True
+                return False
+            finally:
+                try:
+                    r.close()
+                except Exception:
+                    pass
+
+        if not _pump_direct(resp):
+            return
+        if multi:
+            seg_headers = dict(direct["headers"])
+            for u in segs:
+                try:
+                    r2 = urllib.request.urlopen(
+                        urllib.request.Request(u, headers=seg_headers), timeout=20)
+                    S._set_stream_timeout(r2, 180)
+                except Exception:
+                    break
+                if not _pump_direct(r2):
+                    break
 
     def _watch_lan_get(self):
         """一起看 LAN 只读接口: 不注入主服务 TOKEN, 不开放其他 /api 或静态资源."""
