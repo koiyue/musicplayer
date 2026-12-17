@@ -15,12 +15,21 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from sources import bilibili
+from sources.providers.bilibili.account import status as bili_status
+from sources.providers.bilibili.account import use_cookie as bili_use_cookie
 from sources import discovery
-from sources import douyin
-from sources import douyu
-from sources import netease
-from sources import qq
+from sources.providers.douyin import provider as douyin
+from sources.providers.douyu import provider as douyu
+from sources.providers.netease import provider as netease
+from sources.providers.qq import provider as qq
+from sources.providers.qq import cookie_utils as qq_cu
+
+
+def _qq_can_refresh(ck=None):
+    """当前(或给定)QQ Cookie 是否带有可用于自动续期的凭证."""
+    return qq_cu.can_refresh(ck if isinstance(ck, dict) else qq.account.load())
+
+
 from sources import secure_store
 from sources import watch_relay
 from sources.common import UA
@@ -220,8 +229,8 @@ def _probe_cookie(platform, ck):
         return False, False, ""
     try:
         if platform == "bilibili":
-            with bilibili.use_cookie(ck):
-                st = bilibili.status()
+            with bili_use_cookie(ck):
+                st = bili_status()
             if st.get("logged_in"):
                 return True, bool(st.get("vip")), str(st.get("mid") or "")
             # 有登录字段但接口报错(风控/网络)时不算失效, 避免把有效 Cookie 拦在上传之外
@@ -242,20 +251,20 @@ def _probe_cookie(platform, ck):
                 return True, False, uid
         if platform == "qq":
             refreshed_box = {}
-            with qq.use_cookie(ck, on_update=lambda u: refreshed_box.update(u)):
-                uin = str(qq._uin() or "").lstrip("0")
-                if not uin or not qq._cookie_str():
+            with qq.account.use_cookie(ck, on_update=lambda u: refreshed_box.update(u)):
+                uin = str(qq.account.uin() or "").lstrip("0")
+                if not uin or not qq.account.cookie_str():
                     return False, False, ""
-                exp = qq.check_expired(force=True)
+                exp = qq.refresher.check_expired(force=True)
                 if exp is True:
-                    if qq.can_refresh() and qq.refresh_cookie(force=True).get("ok"):
+                    if _qq_can_refresh() and qq.refresher.refresh(force=True).get("ok"):
                         if refreshed_box:
                             ck.clear()
                             ck.update(refreshed_box)
-                        uin = str(qq._uin() or uin).lstrip("0")
+                        uin = str(qq.account.uin() or uin).lstrip("0")
                     else:
                         return False, False, uin
-                out = qq.list_my_playlists()
+                out = qq.playlists.list_mine()
                 if "error" in out:
                     # 歌单接口失败多为风控/网络, 有取流密钥就当作可用
                     return None, False, uin
@@ -265,8 +274,8 @@ def _probe_cookie(platform, ck):
             has_auth = bool(ck.get("acf_auth") or ck.get("acf_ltkid") or ck.get("acf_stk"))
             if not uid or not has_auth:
                 return False, False, uid
-            with douyu.use_cookie(ck):
-                st = douyu.status()
+            with douyu.account.use_cookie(ck):
+                st = douyu.account.status()
             if st.get("logged_in"):
                 return True, False, str(st.get("uid") or uid)
             # 状态接口报错(限流/网络)不等于 Cookie 失效: 保留上传, 否则会"同步漏掉斗鱼"
@@ -274,8 +283,8 @@ def _probe_cookie(platform, ck):
         if platform == "douyin":
             if not (ck.get("sessionid") or ck.get("sessionid_ss") or ck.get("uid_tt")):
                 return False, False, ""
-            with douyin.use_cookie(ck):
-                st = douyin.status()
+            with douyin.account.use_cookie(ck):
+                st = douyin.account.status()
             return bool(st.get("logged_in")), False, str(st.get("uin") or "")
     except Exception:
         return None, False, ""
@@ -299,7 +308,7 @@ def _qq_vip_by_song():
     for song_mid in _QQ_VIP_PROBE_MIDS:
         try:
             logged = qq.hq_purl(song_mid)
-            with qq.use_cookie({}):
+            with qq.account.use_cookie({}):
                 anonymous = qq.hq_purl(song_mid)
         except Exception:
             continue
@@ -444,7 +453,7 @@ def _watch_cache_host_cookies(payload):
         return False
     if isinstance(cookies, dict) and isinstance(cookies.get("qq"), dict):
         try:
-            if qq.sync_if_newer(cookies["qq"]):
+            if qq.refresher.sync_if_newer(cookies["qq"]):
                 _watch_log("已将房间较新的同账号 QQ Cookie 同步至本机 session=%s" % session)
         except Exception:
             pass
@@ -492,10 +501,10 @@ def _on_watch_qq_cookie_refreshed(sid, updated_qq):
         if isinstance(rec, dict):
             cookies = dict(rec.get("cookies") or {})
             cur_qq = cookies.get("qq")
-            cur_uin = str(qq._uin_of(cur_qq) or "").lstrip("0") if isinstance(cur_qq, dict) else ""
-            new_uin = str(qq._uin_of(updated_qq) or "").lstrip("0")
-            cur_ts = qq.cookie_created_ts(cur_qq) if isinstance(cur_qq, dict) else 0
-            new_ts = qq.cookie_created_ts(updated_qq)
+            cur_uin = str(qq_cu.uin_of(cur_qq) or "").lstrip("0") if isinstance(cur_qq, dict) else ""
+            new_uin = str(qq_cu.uin_of(updated_qq) or "").lstrip("0")
+            cur_ts = qq_cu.cookie_created_ts(cur_qq) if isinstance(cur_qq, dict) else 0
+            new_ts = qq_cu.cookie_created_ts(updated_qq)
             if cur_uin and new_uin and cur_uin == new_uin and cur_ts > new_ts > 0:
                 return
             cookies["qq"] = dict(updated_qq)
@@ -506,7 +515,7 @@ def _on_watch_qq_cookie_refreshed(sid, updated_qq):
             if code and rid:
                 push_args = (str(sid), code, rid, rurl, dict(cookies))
     try:
-        if qq.sync_if_newer(updated_qq):
+        if qq.refresher.sync_if_newer(updated_qq):
             _watch_log("一起看续期后的同账号 QQ Cookie 已同步回本机 session=%s" % sid)
     except Exception:
         pass
@@ -519,7 +528,7 @@ def _on_local_qq_cookie_refreshed(updated_qq):
     """本机 QQ Cookie 自动续期后, 同步刷新当前所在一起看房间内同账号的 QQ Cookie."""
     if not isinstance(updated_qq, dict) or not updated_qq:
         return
-    my_uin = str(qq._uin_of(updated_qq) or "").lstrip("0")
+    my_uin = str(qq_cu.uin_of(updated_qq) or "").lstrip("0")
     if not my_uin:
         return
     pushes = []
@@ -529,10 +538,10 @@ def _on_local_qq_cookie_refreshed(updated_qq):
                 continue
             cookies = dict(rec.get("cookies") or {})
             cur_qq = cookies.get("qq")
-            cur_uin = str(qq._uin_of(cur_qq) or "").lstrip("0") if isinstance(cur_qq, dict) else ""
+            cur_uin = str(qq_cu.uin_of(cur_qq) or "").lstrip("0") if isinstance(cur_qq, dict) else ""
             if cur_uin and cur_uin == my_uin:
-                cur_ts = qq.cookie_created_ts(cur_qq) if isinstance(cur_qq, dict) else 0
-                new_ts = qq.cookie_created_ts(updated_qq)
+                cur_ts = qq_cu.cookie_created_ts(cur_qq) if isinstance(cur_qq, dict) else 0
+                new_ts = qq_cu.cookie_created_ts(updated_qq)
                 if cur_ts > 0 and new_ts <= cur_ts:
                     continue
                 cookies["qq"] = dict(updated_qq)
@@ -564,7 +573,7 @@ def _use_kook_cookies(sid):
             mod = mod_map.get(plat)
             if mod and isinstance(ck, dict) and ck:
                 if plat == "qq":
-                    stack.enter_context(qq.use_cookie(
+                    stack.enter_context(qq.account.use_cookie(
                         ck, on_update=lambda u, _s=str(sid): _on_watch_qq_cookie_refreshed(_s, u)))
                 else:
                     stack.enter_context(mod.use_cookie(ck))
@@ -759,19 +768,19 @@ def _kook_fetch_and_cache_cookies(code, sid, media_key, room_id="", relay_url=No
     if isinstance(cookies, dict) and isinstance(cookies.get("qq"), dict):
         qq_ck = cookies["qq"]
         try:
-            if qq.sync_if_newer(qq_ck):
+            if qq.refresher.sync_if_newer(qq_ck):
                 _watch_log("已将持久房较新的同账号 QQ Cookie 同步至本机 sid=%s" % sid)
         except Exception:
             pass
         try:
-            local_qq = qq.local_cookie_snapshot()
+            local_qq = qq.account.snapshot()
         except Exception:
             local_qq = {}
         if local_qq:
-            room_uin = str(qq._uin_of(qq_ck) or "").lstrip("0")
-            loc_uin = str(qq._uin_of(local_qq) or "").lstrip("0")
+            room_uin = str(qq_cu.uin_of(qq_ck) or "").lstrip("0")
+            loc_uin = str(qq_cu.uin_of(local_qq) or "").lstrip("0")
             if room_uin and loc_uin and room_uin == loc_uin:
-                if qq.cookie_created_ts(local_qq) > qq.cookie_created_ts(qq_ck):
+                if qq_cu.cookie_created_ts(local_qq) > qq_cu.cookie_created_ts(qq_ck):
                     cookies = dict(cookies)
                     cookies["qq"] = dict(local_qq)
                     push_cookies = dict(cookies)
@@ -788,9 +797,9 @@ def _kook_fetch_and_cache_cookies(code, sid, media_key, room_id="", relay_url=No
         _kook_push_cookies_bg(str(sid), str(code), str(room_id or ""), str(relay_url or ""), push_cookies)
     if isinstance(cookies, dict) and isinstance(cookies.get("qq"), dict):
         qq_ck = cookies["qq"]
-        if qq.can_refresh(qq_ck) and qq._needs_proactive_refresh(qq_ck):
+        if _qq_can_refresh(qq_ck) and qq.refresher.needs_proactive(qq_ck):
             server_may_refresh = watch_relay._qq_needs_refresh(qq_ck)
-            orig_ts = qq.cookie_created_ts(qq_ck)
+            orig_ts = qq_cu.cookie_created_ts(qq_ck)
 
             def _bg_refresh(_sid=str(sid), _wait=server_may_refresh, _orig_ts=orig_ts):
                 try:
@@ -800,10 +809,10 @@ def _kook_fetch_and_cache_cookies(code, sid, media_key, room_id="", relay_url=No
                             cur_rec = _watch_kook_cookies.get(_sid)
                             cur_qq = (cur_rec.get("cookies") or {}).get("qq") if isinstance(cur_rec, dict) else None
                         if isinstance(cur_qq, dict):
-                            if qq.cookie_created_ts(cur_qq) > _orig_ts or not qq._needs_proactive_refresh(cur_qq):
+                            if qq_cu.cookie_created_ts(cur_qq) > _orig_ts or not qq.refresher.needs_proactive(cur_qq):
                                 return
                     with _use_kook_cookies(_sid):
-                        qq.maybe_auto_refresh(force=False)
+                        qq.refresher.maybe_auto_refresh(force=False)
                 except Exception:
                     pass
 
