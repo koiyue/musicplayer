@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """斗鱼相关路由"""
-from sources import douyu
+from sources.providers.douyu import provider as douyu
+from sources.providers.douyu.parser import DouyuParser
 from sources.common import UA
 import ssl
 import urllib.error
@@ -13,20 +14,20 @@ class DouyuRoutes:
     """斗鱼相关路由(Handler 的 mixin)"""
 
     def _get_api_douyu_status(self, path, parsed, qs, g):
-        return self._send(200, douyu.status())
+        return self._send(200, douyu.account.status())
 
     def _get_api_douyu_live_history(self, path, parsed, qs, g):
-        return self._send(200, douyu.watch_history(), extra={"Cache-Control": "no-store"})
+        return self._send(200, douyu.history.watch_history(), extra={"Cache-Control": "no-store"})
 
     def _get_api_douyu_live_areas(self, path, parsed, qs, g):
         try:
-            return self._send(200, douyu.live_areas())
+            return self._send(200, douyu.catalog.live_areas())
         except Exception as e:
             return self._send(200, {"areas": [], "error": str(e)})
 
     def _get_api_douyu_live_list(self, path, parsed, qs, g):
         try:
-            return self._send(200, douyu.live_list(
+            return self._send(200, douyu.catalog.live_list(
                 area_id=int(g("area", "0") or 0),
                 page=int(g("page", "1") or 1),
                 page_size=int(g("size", "24") or 24)))
@@ -35,7 +36,7 @@ class DouyuRoutes:
 
     def _get_api_douyu_live_search(self, path, parsed, qs, g):
         try:
-            return self._send(200, douyu.live_search(
+            return self._send(200, douyu.catalog.live_search(
                 g("keyword") or "", page=int(g("page", "1") or 1)))
         except Exception as e:
             return self._send(200, {"rooms": [], "has_more": False, "error": str(e)})
@@ -50,9 +51,9 @@ class DouyuRoutes:
                     if rec:
                         kook_ck = (rec.get("cookies") or {}).get("douyu")
             if kook_ck:
-                with douyu.use_cookie(kook_ck):
-                    return self._send(200, douyu.live_room_info(g("room_id") or g("id") or ""))
-            return self._send(200, douyu.live_room_info(g("room_id") or g("id") or ""))
+                with douyu.account.use_cookie(kook_ck):
+                    return self._send(200, douyu.catalog.live_room_info(g("room_id") or g("id") or ""))
+            return self._send(200, douyu.catalog.live_room_info(g("room_id") or g("id") or ""))
         except Exception as e:
             return self._send(200, {"ok": False, "error": str(e)})
 
@@ -68,13 +69,13 @@ class DouyuRoutes:
             if ksid:
                 S._watch_log("斗鱼取流 session=%s 房间账号=%s" % (ksid, "有" if kook_ck else "无"))
             if kook_ck:
-                with douyu.use_cookie(kook_ck):
-                    res = douyu.live_stream_info(
+                with douyu.account.use_cookie(kook_ck):
+                    res = douyu.streams.stream_info(
                         g("room_id") or g("id") or "",
                         rate=int(g("qn", g("rate", "0")) or 0),
                         cdn=g("cdn") or "")
             else:
-                res = douyu.live_stream_info(
+                res = douyu.streams.stream_info(
                     g("room_id") or g("id") or "",
                     rate=int(g("qn", g("rate", "0")) or 0),
                     cdn=g("cdn") or "")
@@ -97,7 +98,7 @@ class DouyuRoutes:
                     keep(g("room_id") or g("id") or "")
                 except Exception:
                     pass
-            return self._send(200, douyu.live_danmaku_poll(
+            return self._send(200, douyu.danmaku.poll(
                 g("room_id") or g("id") or "",
                 since=int(g("since", "0") or 0)),
                 extra={"Cache-Control": "no-store"})
@@ -112,19 +113,19 @@ class DouyuRoutes:
                     release()
                 except Exception:
                     pass
-            return self._send(200, douyu.live_danmaku_close(g("room_id") or g("id") or ""))
+            return self._send(200, douyu.danmaku.close_room(g("room_id") or g("id") or ""))
         except Exception as e:
             return self._send(200, {"ok": False, "error": str(e)})
 
     def _post_api_douyu_manual(self, path, parsed, body):
-        return self._send(200, douyu.manual_cookie(body.get("cookie", "")))
+        return self._send(200, douyu.account.manual_cookie(body.get("cookie", "")))
 
     def _post_api_douyu_logout(self, path, parsed, body):
-        return self._send(200, douyu.logout())
+        return self._send(200, douyu.account.logout())
 
     def _post_api_douyu_live_history(self, path, parsed, body):
         try:
-            return self._send(200, douyu.update_live_history(body))
+            return self._send(200, douyu.history.update(body))
         except OSError:
             return self._send(500, {"ok": False, "error": "无法保存斗鱼观看历史"})
 
@@ -132,7 +133,7 @@ class DouyuRoutes:
         try:
             room = body.get("room_id") or body.get("id") or 0
             text = body.get("text") or body.get("msg") or ""
-            res = douyu.live_send_danmaku(room, text, color=body.get("color", 0))
+            res = douyu.danmaku.send(room, text, color=body.get("color", 0))
             if not res.get("ok"):
                 # ws 直连会被斗鱼按会话风控拒绝(288), 回退到官方页面内真实输入发送
                 hook = globals().get("douyu_page_sender")
@@ -143,10 +144,10 @@ class DouyuRoutes:
             if res.get("ok"):
                 # 自己发的弹幕立即本地回显, 不必等服务端广播回来
                 try:
-                    ck = douyu.export_cookie() or {}
-                    nick = douyu._decode_name(
+                    ck = douyu.account.export_cookie() or {}
+                    nick = DouyuParser.decode_name(
                         ck.get("acf_nickname") or ck.get("acf_username") or "") or "我"
-                    douyu.queue_local_danmaku(room, text, nick)
+                    douyu.danmaku.queue_local(room, text, nick)
                 except Exception:
                     pass
             return self._send(200, res)
@@ -155,7 +156,7 @@ class DouyuRoutes:
 
     def _proxy_douyu_flv(self, token):
         """流式转发斗鱼 HTTP-FLV 直播流(补齐 Referer/UA 与兼容 TLS 套件, 供前端 mpegts.js 低延迟播放)."""
-        url, hdrs, err = douyu.live_resolve_flv(token)
+        url, hdrs, err = douyu.streams.resolve_flv(token)
         if not url:
             return self._send(404 if err == "stream expired" else 400, {"error": err or "无效直播流令牌"})
         if not S._is_safe_public_url(url):
