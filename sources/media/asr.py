@@ -5,7 +5,6 @@
 单声道后送入 FunASR 流式模型; 模型从国内 ModelScope 自动下载, 无需 API Key。
 输出定稿字幕段和正在识别的半句, 由前端映射到播放进度。
 """
-import audioop
 import json
 import os
 import threading
@@ -119,6 +118,7 @@ def _recognize_block(np, model, cache, block):
 
 
 def _capture_loop(stop_ev, np, model, stream, channels, rate, chunk, utt):
+    import audioop  # Python 3.13+ 已移除, 延迟导入, 缺失时仅识别功能报错, 不影响启动
     cache = {}
     pcm = bytearray()
     while not stop_ev.is_set():
