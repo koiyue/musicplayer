@@ -283,6 +283,96 @@ def send_danmaku(s, text, mode=1, color=16777215, fontsize=25, progress=0.0, len
     return {"ok": False, "error": j.get("message") or ("code=" + str(j.get("code")))}
 
 
+def _vid_qn(v):
+    try:
+        return int(v.get('id') or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _is_avc(v):
+    return 1 if 'avc' in (v.get('codecs') or '').lower() else 0
+
+
+def _dash_room_result(vids, support, room_cap):
+    if not vids:
+        return {'error': '无可用视频流', 'qualities': support}
+    cands = [v for v in vids if _vid_qn(v) <= room_cap] or [min(vids, key=_vid_qn)]
+    pick = max(cands, key=lambda v: (_is_avc(v), _vid_qn(v), v.get('bandwidth') or 0))
+    u, backups = _pick_stream_urls(pick)
+    u = u or pick.get('baseUrl') or pick.get('base_url')
+    mime = (pick.get('mimeType') or pick.get('mime_type') or '').lower()
+    return {'url': u, 'segments': [u], 'segment_sizes': [0], 'backup_urls': backups,
+            'qualities': support, 'picked': pick.get('id'), 'room': True,
+            'codec': (pick.get('codecs') or 'avc').split('.')[0],
+            'container': mime.split('/')[-1].split(';')[0] or 'mp4',
+            'headers': {'Referer': 'https://www.bilibili.com/', 'User-Agent': UA}}
+
+
+def _dash_pick_result(vids, support, qn):
+    # qn 是用户的目标清晰度, 选不超过目标的最高档位; 同清晰度优先 H.264/AVC 降低解码占用
+    cap = int(qn) if qn is not None else max(_vid_qn(v) for v in vids)
+    cands = [v for v in vids if _vid_qn(v) <= cap]
+    if not cands:
+        cands = [min(vids, key=_vid_qn)]
+    pick = max(cands, key=lambda v: (_vid_qn(v), _is_avc(v), v.get('bandwidth') or 0))
+    u, backups = _pick_stream_urls(pick)
+    return {'url': u or pick.get('baseUrl') or pick.get('base_url'),
+            'backup_urls': backups,
+            'qualities': support, 'picked': pick.get('id'),
+            'headers': {'Referer': 'https://www.bilibili.com/', 'User-Agent': UA}}
+
+
+def _dash_result(data, room, qn, room_cap):
+    vids = (data.get('dash') or {}).get('video') or []
+    ids = {_vid_qn(v) for v in vids}
+    support = _declared_qualities(data) or [
+        {'qn': q, 'desc': d} for q, d in QUALITIES if q in ids]
+    if room:
+        return _dash_room_result(vids, support, room_cap)
+    if not vids:
+        durl = data.get('durl') or []
+        if durl:
+            info = _durl_info(durl)
+            if not info:
+                return {'error': '无可用视频流', 'qualities': support}
+            info.update({'qualities': support, 'picked': data.get('quality')})
+            return info
+        return {'error': '无可用视频流', 'qualities': support}
+    return _dash_pick_result(vids, support, qn)
+
+
+def _room_durl(data, cap):
+    info = _durl_info(data.get('durl'), with_sizes=True, with_meta=True)
+    if info:
+        info.update({'qualities': [], 'picked': data.get('quality') or cap,
+                     'room': True})
+    return info
+
+
+def _get_video_room(bvid, cid, qn, extra):
+    try:
+        cap = min(max(1, int(qn)), 32) if qn is not None else 32
+    except (TypeError, ValueError):
+        cap = 32
+    try:
+        data = _play_data({'bvid': bvid, 'cid': cid, 'fnval': 0, 'fourk': 0,
+                           'qn': cap, 'fnver': 0, 'otype': 'json', 'platform': 'html5'}, extra)
+    except Exception:
+        data = {}
+    info = _room_durl(data, cap)
+    if info:
+        return info
+    try:
+        data = _play_data({'bvid': bvid, 'cid': cid, 'fnval': 16, 'fourk': 1, 'qn': cap}, extra)
+    except Exception as e:
+        return {'error': str(e), 'qualities': []}
+    info = _room_durl(data, cap)
+    if info:
+        return info
+    return _dash_result(data, True, qn, cap)
+
+
 def get_video(s, qn=None, room=False):
     """返回视频流地址(用于歌词页显示画面); 与音频分离, 前端静音播放并跟随音频进度.
     qn: 指定分辨率档位(如 80=1080P), 取不超过该档位的最高可用流;
@@ -296,85 +386,9 @@ def get_video(s, qn=None, room=False):
         if not pages:
             return {"error": "无法解析视频分P"}
         cid = pages[0].get("cid")
-
-    def _vid_qn(v):
-        try:
-            return int(v.get("id") or 0)
-        except (TypeError, ValueError):
-            return 0
-
-    def _playurl(params):
-        return _play_data(params, extra)
-
-    def _dash_result(data, room_cap):
-        vids = (data.get("dash") or {}).get("video") or []
-        ids = {_vid_qn(v) for v in vids}
-        support = _declared_qualities(data) or [
-            {"qn": q, "desc": d} for q, d in QUALITIES if q in ids]
-        if room:
-            if vids:
-                def _avc(v):
-                    return 1 if "avc" in (v.get("codecs") or "").lower() else 0
-                cands = [v for v in vids if _vid_qn(v) <= room_cap] or [min(vids, key=_vid_qn)]
-                pick = max(cands, key=lambda v: (_avc(v), _vid_qn(v), v.get("bandwidth") or 0))
-                u, backups = _pick_stream_urls(pick)
-                u = u or pick.get("baseUrl") or pick.get("base_url")
-                mime = (pick.get("mimeType") or pick.get("mime_type") or "").lower()
-                return {"url": u, "segments": [u], "segment_sizes": [0], "backup_urls": backups,
-                        "qualities": support, "picked": pick.get("id"), "room": True,
-                        "codec": (pick.get("codecs") or "avc").split(".")[0],
-                        "container": mime.split("/")[-1].split(";")[0] or "mp4",
-                        "headers": {"Referer": "https://www.bilibili.com/", "User-Agent": UA}}
-            return {"error": "无可用视频流", "qualities": support}
-        if not vids:
-            durl = data.get("durl") or []
-            if durl:
-                info = _durl_info(durl)
-                if not info:
-                    return {"error": "无可用视频流", "qualities": support}
-                info.update({"qualities": support, "picked": data.get("quality")})
-                return info
-            return {"error": "无可用视频流", "qualities": support}
-        # qn 是用户的目标清晰度: 选不超过目标的最高档位; 同清晰度优先 H.264/AVC 降低解码占用
-        cap = int(qn) if qn is not None else max(_vid_qn(v) for v in vids)
-        cands = [v for v in vids if _vid_qn(v) <= cap]
-        if not cands:
-            cands = [min(vids, key=_vid_qn)]
-        def _is_avc(v):
-            return 1 if "avc" in (v.get("codecs") or "").lower() else 0
-        pick = max(cands, key=lambda v: (_vid_qn(v), _is_avc(v), v.get("bandwidth") or 0))
-        u, backups = _pick_stream_urls(pick)
-        return {"url": u or pick.get("baseUrl") or pick.get("base_url"),
-                "backup_urls": backups,
-                "qualities": support, "picked": pick.get("id"),
-                "headers": {"Referer": "https://www.bilibili.com/", "User-Agent": UA}}
-
     if room:
-        try:
-            cap = min(max(1, int(qn)), 32) if qn is not None else 32
-        except (TypeError, ValueError):
-            cap = 32
-        try:
-            data = _playurl({"bvid": bvid, "cid": cid, "fnval": 0, "fourk": 0,
-                             "qn": cap, "fnver": 0, "otype": "json", "platform": "html5"})
-        except Exception:
-            data = {}
-        info = _durl_info(data.get("durl"), with_sizes=True, with_meta=True)
-        if info:
-            info.update({"qualities": [], "picked": data.get("quality") or cap,
-                         "room": True})
-            return info
-        try:
-            data = _playurl({"bvid": bvid, "cid": cid, "fnval": 16, "fourk": 1, "qn": cap})
-        except Exception as e:
-            return {"error": str(e), "qualities": []}
-        info = _durl_info(data.get("durl"), with_sizes=True, with_meta=True)
-        if info:
-            info.update({"qualities": [], "picked": data.get("quality") or cap,
-                         "room": True})
-            return info
-        return _dash_result(data, cap)
-    params = {"bvid": bvid, "cid": cid, "fnval": 16, "fourk": 1}
+        return _get_video_room(bvid, cid, qn, extra)
+    params = {'bvid': bvid, 'cid': cid, 'fnval': 16, 'fourk': 1}
     if qn:
-        params["qn"] = int(qn)
-    return _dash_result(_playurl(params), None)
+        params['qn'] = int(qn)
+    return _dash_result(_play_data(params, extra), False, qn, None)
