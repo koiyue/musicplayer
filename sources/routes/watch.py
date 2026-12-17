@@ -612,159 +612,197 @@ class WatchRoutes:
         cid_q = (qs.get("cid") or [""])[0]
         ep_id_q = (qs.get("ep_id") or [""])[0]
         qn_q = (qs.get("qn") or [""])[0]
-
-        def _resolve_direct_from_host(refresh=False, force_local=False):
-            allowed_srcs = ("bilibili", "douyin") if kind_str == "video" else ("netease", "qq", "migu", "bilibili", "douyin")
-            if not watch_sid or not watch_key or source_q not in allowed_srcs:
-                return None
-            now = time.monotonic()
-            if not refresh and not force_local:
-                with S._PEER_DIRECT_LOCK:
-                    rec = S._PEER_DIRECT_CACHE.get(cache_key)
-                if rec:
-                    ttl = S._PEER_DIRECT_FAIL_TTL if rec[1].get("failed") else S._PEER_DIRECT_TTL
-                    if now - rec[0] < ttl:
-                        return None if rec[1].get("failed") else rec[1]
-            entry_val = None
-            if force_local:
-                entry_val = self._peer_resolve_local(qs, refresh)
-            else:
-                params = {
-                    "session": watch_sid,
-                    "watch_key": watch_key,
-                    "kind": meta_kind,
-                    "source": source_q,
-                    "id": id_q,
-                    "cid": cid_q,
-                    "qn": qn_q,
-                }
-                if refresh:
-                    params["refresh"] = "1"
-                info = None
-                host_unsupported = False
-                for attempt in range(2):
-                    conn = open_peer_conn(8)
-                    try:
-                        conn.request("GET", meta_route + "?" + urllib.parse.urlencode(params))
-                        resp = conn.getresponse()
-                        raw = resp.read(256 * 1024)
-                        if resp.status == 200:
-                            info = json.loads(raw.decode("utf-8", "replace"))
-                            break
-                        if resp.status in (400, 404):
-                            host_unsupported = True
-                            break
-                    except Exception:
-                        if attempt == 0:
-                            time.sleep(0.2)
-                            continue
-                    finally:
-                        conn.close()
-
-                if isinstance(info, dict) and info.get("direct") and info.get("url"):
-                    cands = [info["url"]] + [u for u in (info.get("backup_urls") or [])
-                                             if isinstance(u, str) and u != info["url"]]
-                    segs = [u for u in (info.get("segments") or [])
-                            if isinstance(u, str) and u and u != info["url"]]
-                    safe_urls = [u for u in cands if S._is_safe_public_url(u)]
-                    safe_segs = [u for u in segs if S._is_safe_public_url(u)]
-                    if safe_urls:
-                        safe_hdrs = {"User-Agent": UA}
-                        for hk in ("Referer", "User-Agent", "Origin"):
-                            hv = (info.get("headers") or {}).get(hk)
-                            if isinstance(hv, str) and hv and "\r" not in hv and "\n" not in hv:
-                                safe_hdrs[hk] = hv
-                        entry_val = {"urls": safe_urls, "segments": safe_segs, "headers": safe_hdrs,
-                                     "source": "host", "failed": False, "fails": 0}
-                if entry_val is None and (relayed or host_unsupported or
-                                          (isinstance(info, dict) and info.get("direct") is False)):
-                    # 服务器开房或旧版/安卓房主无法给出直链时, 用成员本机音源解析直连 CDN(不消耗中继流量)
-                    entry_val = self._peer_resolve_local(qs, refresh)
-            if entry_val is None:
-                with S._PEER_DIRECT_LOCK:
-                    S._PEER_DIRECT_CACHE[cache_key] = (now, {"failed": True, "fails": 2})
-                return None
-            with S._PEER_DIRECT_LOCK:
-                if len(S._PEER_DIRECT_CACHE) >= 128:
-                    oldest = min(S._PEER_DIRECT_CACHE.items(), key=lambda kv: kv[1][0])[0]
-                    S._PEER_DIRECT_CACHE.pop(oldest, None)
-                S._PEER_DIRECT_CACHE[cache_key] = (now, entry_val)
-            return entry_val
-
-        def _fetch_peer_chunk(start, end):
-            # 1) 优先直连公网 CDN 拉取 512KB 分块(Keep-Alive 复用, 零房主上行/零中继流量)
-            direct = _resolve_direct_from_host(False)
-            if direct:
-                code, hdrs, body_bytes = S._http_fetch_range(
-                    direct["urls"], direct["headers"], start, end, timeout=15)
-                if code in (200, 206) and body_bytes:
-                    return code, hdrs, body_bytes
-                if code in (403, 410):
-                    refreshed = _resolve_direct_from_host(True)
-                    if refreshed:
-                        code2, hdrs2, body2 = S._http_fetch_range(
-                            refreshed["urls"], refreshed["headers"], start, end, timeout=15)
-                        if code2 in (200, 206) and body2:
-                            return code2, hdrs2, body2
-                # 若房主直链受 IP 校验/网络限制, 在走代理前先尝试成员本机解析直连 CDN
-                if direct.get("source") != "local":
-                    local_direct = _resolve_direct_from_host(force_local=True)
-                    if local_direct:
-                        code3, hdrs3, body3 = S._http_fetch_range(
-                            local_direct["urls"], local_direct["headers"], start, end, timeout=15)
-                        if code3 in (200, 206) and body3:
-                            return code3, hdrs3, body3
-                if not relayed:
-                    with S._PEER_DIRECT_LOCK:
-                        fails = int(direct.get("fails", 0)) + 1
-                        if fails >= 2:
-                            S._PEER_DIRECT_CACHE[cache_key] = (time.monotonic(), {"failed": True, "fails": fails})
-                        else:
-                            direct["fails"] = fails
-
-            # 服务器开房严禁回退走中继服务器转发音视频流(避免产生服务器大流量)
-            if relayed:
-                return (502, {"Content-Type": "application/json; charset=utf-8"},
-                        json.dumps({"error": "直连视频源失败（中继服务器不转发音视频流）"},
-                                   ensure_ascii=False).encode("utf-8"))
-
-            # 2) 纯局域网房间才允许回退走房主内网 /proxy (零公网服务器流量)
-            peer_url_full = "%s://%s:%d%s" % (target.scheme, hostname, port, peer_path)
-            last = (502, {"Content-Type": "application/json; charset=utf-8"},
-                    json.dumps({"error": "无法连接房主，请确认在同一局域网"},
-                               ensure_ascii=False).encode("utf-8"))
-            for attempt in range(2):
-                try:
-                    code, hdrs, body_bytes = S._UPSTREAM_POOL.get_range(
-                        peer_url_full, {}, start, end, timeout=27)
-                    if code in (429, 502, 503, 504) and attempt == 0:
-                        last = (code, hdrs, body_bytes)
-                        time.sleep(0.25)
-                        continue
-                    return code, hdrs, body_bytes
-                except (OSError, http.client.HTTPException):
-                    if attempt == 0:
-                        time.sleep(0.25)
-                        continue
-                    return last
-            return last
+        from types import SimpleNamespace
+        ctx = SimpleNamespace(cache_key=cache_key, peer_path=peer_path, meta_route=meta_route, kind_str=kind_str, meta_kind=meta_kind, watch_sid=watch_sid, watch_key=watch_key, source_q=source_q, id_q=id_q, cid_q=cid_q, qn_q=qn_q, qs=qs, relayed=relayed, open_peer_conn=open_peer_conn, hostname=hostname, port=port, target=target)
 
         # 多分片旧版流直接由成员本机直连 CDN 接力, 不走磁盘分块缓存也不走中继
         refresh = S._new_watch_retry((qs.get("watch_retry") or [""])[0], cache_key)
-        direct_meta = _resolve_direct_from_host(refresh)
+        direct_meta = self._peer_resolve_direct(ctx, refresh)
         if direct_meta and direct_meta.get("segments"):
             return self._peer_stream_direct(direct_meta)
 
         if S.MEDIA_CACHE.serve(self, cache_key, self.headers.get("Range"),
-                             _fetch_peer_chunk, cache_control="private, max-age=3600",
+                             lambda s, e: self._peer_fetch_chunk(ctx, s, e), cache_control="private, max-age=3600",
                              prefetch=True):
             return
         if relayed:
-            direct_meta = _resolve_direct_from_host(False) or _resolve_direct_from_host(force_local=True)
+            direct_meta = self._peer_resolve_direct(ctx, False) or self._peer_resolve_direct(ctx, force_local=True)
             if direct_meta:
                 return self._peer_stream_direct(direct_meta)
             return self._send(502, {"error": "无法直连视频源（中继服务器不转发音视频流）"})
         return S._PEER_FALLTHROUGH
+
+    def _peer_resolve_direct(self, ctx, refresh=False, force_local=False):
+        """解析成员侧可直连的公网流地址(房主直链或本机解析), 带短期缓存."""
+        cache_key = ctx.cache_key
+        peer_path = ctx.peer_path
+        meta_route = ctx.meta_route
+        kind_str = ctx.kind_str
+        meta_kind = ctx.meta_kind
+        watch_sid = ctx.watch_sid
+        watch_key = ctx.watch_key
+        source_q = ctx.source_q
+        id_q = ctx.id_q
+        cid_q = ctx.cid_q
+        qn_q = ctx.qn_q
+        qs = ctx.qs
+        relayed = ctx.relayed
+        open_peer_conn = ctx.open_peer_conn
+        hostname = ctx.hostname
+        port = ctx.port
+        target = ctx.target
+        allowed_srcs = ("bilibili", "douyin") if kind_str == "video" else ("netease", "qq", "migu", "bilibili", "douyin")
+        if not watch_sid or not watch_key or source_q not in allowed_srcs:
+            return None
+        now = time.monotonic()
+        if not refresh and not force_local:
+            with S._PEER_DIRECT_LOCK:
+                rec = S._PEER_DIRECT_CACHE.get(cache_key)
+            if rec:
+                ttl = S._PEER_DIRECT_FAIL_TTL if rec[1].get("failed") else S._PEER_DIRECT_TTL
+                if now - rec[0] < ttl:
+                    return None if rec[1].get("failed") else rec[1]
+        entry_val = None
+        if force_local:
+            entry_val = self._peer_resolve_local(qs, refresh)
+        else:
+            params = {
+                "session": watch_sid,
+                "watch_key": watch_key,
+                "kind": meta_kind,
+                "source": source_q,
+                "id": id_q,
+                "cid": cid_q,
+                "qn": qn_q,
+            }
+            if refresh:
+                params["refresh"] = "1"
+            info = None
+            host_unsupported = False
+            for attempt in range(2):
+                conn = open_peer_conn(8)
+                try:
+                    conn.request("GET", meta_route + "?" + urllib.parse.urlencode(params))
+                    resp = conn.getresponse()
+                    raw = resp.read(256 * 1024)
+                    if resp.status == 200:
+                        info = json.loads(raw.decode("utf-8", "replace"))
+                        break
+                    if resp.status in (400, 404):
+                        host_unsupported = True
+                        break
+                except Exception:
+                    if attempt == 0:
+                        time.sleep(0.2)
+                        continue
+                finally:
+                    conn.close()
+
+            if isinstance(info, dict) and info.get("direct") and info.get("url"):
+                cands = [info["url"]] + [u for u in (info.get("backup_urls") or [])
+                                         if isinstance(u, str) and u != info["url"]]
+                segs = [u for u in (info.get("segments") or [])
+                        if isinstance(u, str) and u and u != info["url"]]
+                safe_urls = [u for u in cands if S._is_safe_public_url(u)]
+                safe_segs = [u for u in segs if S._is_safe_public_url(u)]
+                if safe_urls:
+                    safe_hdrs = {"User-Agent": UA}
+                    for hk in ("Referer", "User-Agent", "Origin"):
+                        hv = (info.get("headers") or {}).get(hk)
+                        if isinstance(hv, str) and hv and "\r" not in hv and "\n" not in hv:
+                            safe_hdrs[hk] = hv
+                    entry_val = {"urls": safe_urls, "segments": safe_segs, "headers": safe_hdrs,
+                                 "source": "host", "failed": False, "fails": 0}
+            if entry_val is None and (relayed or host_unsupported or
+                                      (isinstance(info, dict) and info.get("direct") is False)):
+                # 服务器开房或旧版/安卓房主无法给出直链时, 用成员本机音源解析直连 CDN(不消耗中继流量)
+                entry_val = self._peer_resolve_local(qs, refresh)
+        if entry_val is None:
+            with S._PEER_DIRECT_LOCK:
+                S._PEER_DIRECT_CACHE[cache_key] = (now, {"failed": True, "fails": 2})
+            return None
+        with S._PEER_DIRECT_LOCK:
+            if len(S._PEER_DIRECT_CACHE) >= 128:
+                oldest = min(S._PEER_DIRECT_CACHE.items(), key=lambda kv: kv[1][0])[0]
+                S._PEER_DIRECT_CACHE.pop(oldest, None)
+            S._PEER_DIRECT_CACHE[cache_key] = (now, entry_val)
+        return entry_val
+
+    def _peer_fetch_chunk(self, ctx, start, end):
+        """分块缓存的回源函数: 优先直连 CDN, 失败再按房间类型回退."""
+        cache_key = ctx.cache_key
+        peer_path = ctx.peer_path
+        meta_route = ctx.meta_route
+        kind_str = ctx.kind_str
+        meta_kind = ctx.meta_kind
+        watch_sid = ctx.watch_sid
+        watch_key = ctx.watch_key
+        source_q = ctx.source_q
+        id_q = ctx.id_q
+        cid_q = ctx.cid_q
+        qn_q = ctx.qn_q
+        qs = ctx.qs
+        relayed = ctx.relayed
+        open_peer_conn = ctx.open_peer_conn
+        hostname = ctx.hostname
+        port = ctx.port
+        target = ctx.target
+        # 1) 优先直连公网 CDN 拉取 512KB 分块(Keep-Alive 复用, 零房主上行/零中继流量)
+        direct = self._peer_resolve_direct(ctx, False)
+        if direct:
+            code, hdrs, body_bytes = S._http_fetch_range(
+                direct["urls"], direct["headers"], start, end, timeout=15)
+            if code in (200, 206) and body_bytes:
+                return code, hdrs, body_bytes
+            if code in (403, 410):
+                refreshed = self._peer_resolve_direct(ctx, True)
+                if refreshed:
+                    code2, hdrs2, body2 = S._http_fetch_range(
+                        refreshed["urls"], refreshed["headers"], start, end, timeout=15)
+                    if code2 in (200, 206) and body2:
+                        return code2, hdrs2, body2
+            # 若房主直链受 IP 校验/网络限制, 在走代理前先尝试成员本机解析直连 CDN
+            if direct.get("source") != "local":
+                local_direct = self._peer_resolve_direct(ctx, force_local=True)
+                if local_direct:
+                    code3, hdrs3, body3 = S._http_fetch_range(
+                        local_direct["urls"], local_direct["headers"], start, end, timeout=15)
+                    if code3 in (200, 206) and body3:
+                        return code3, hdrs3, body3
+            if not relayed:
+                with S._PEER_DIRECT_LOCK:
+                    fails = int(direct.get("fails", 0)) + 1
+                    if fails >= 2:
+                        S._PEER_DIRECT_CACHE[cache_key] = (time.monotonic(), {"failed": True, "fails": fails})
+                    else:
+                        direct["fails"] = fails
+
+        # 服务器开房严禁回退走中继服务器转发音视频流(避免产生服务器大流量)
+        if relayed:
+            return (502, {"Content-Type": "application/json; charset=utf-8"},
+                    json.dumps({"error": "直连视频源失败（中继服务器不转发音视频流）"},
+                               ensure_ascii=False).encode("utf-8"))
+
+        # 2) 纯局域网房间才允许回退走房主内网 /proxy (零公网服务器流量)
+        peer_url_full = "%s://%s:%d%s" % (target.scheme, hostname, port, peer_path)
+        last = (502, {"Content-Type": "application/json; charset=utf-8"},
+                json.dumps({"error": "无法连接房主，请确认在同一局域网"},
+                           ensure_ascii=False).encode("utf-8"))
+        for attempt in range(2):
+            try:
+                code, hdrs, body_bytes = S._UPSTREAM_POOL.get_range(
+                    peer_url_full, {}, start, end, timeout=27)
+                if code in (429, 502, 503, 504) and attempt == 0:
+                    last = (code, hdrs, body_bytes)
+                    time.sleep(0.25)
+                    continue
+                return code, hdrs, body_bytes
+            except (OSError, http.client.HTTPException):
+                if attempt == 0:
+                    time.sleep(0.25)
+                    continue
+                return last
+        return last
 
     def _peer_resolve_local(self, qs, refresh=False):
         kind_str = (qs.get("kind") or ["audio"])[0]
