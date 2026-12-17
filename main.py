@@ -53,7 +53,8 @@ import ctypes.wintypes as wt
 
 import webview
 
-from sources import desktop_glass, server, smtc
+from sources import server
+from sources.desktop import glass as desktop_glass, smtc
 smtc.set_log_dir(server.DATA_DIR)
 
 try:
@@ -64,7 +65,7 @@ except Exception:
     pass
 
 try:
-    from sources.desktop_lyrics import DesktopLyrics
+    from sources.desktop.lyrics import DesktopLyrics
 except Exception as _desktop_lyrics_import_error:
     # The browser fallback and headless API mode must remain usable even when
     # the optional native desktop-lyrics window cannot be imported.

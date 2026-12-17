@@ -270,7 +270,7 @@ def _set_window_app_id(hwnd):
                            _PROPERTYKEY, _PROPVARIANT))
     commit = ctypes.cast(ptr.contents.v.contents.Commit,
                          ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p))
-    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     main_py = os.path.join(base, "main.py")
     ico = os.path.join(base, "assets", "app.ico")
     vals = {
@@ -484,7 +484,7 @@ def _write_shortcut(lnk, use_load):
     set_workdir = _vfn(link, 9, _HRESULT, wt.LPCWSTR)
     set_desc = _vfn(link, 7, _HRESULT, wt.LPCWSTR)
     set_icon = _vfn(link, 17, _HRESULT, wt.LPCWSTR, ctypes.c_int)
-    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     main_py = os.path.join(base, "main.py")
     ico = os.path.join(base, "assets", "app.ico")
     pythonw = sys.executable.replace("python.exe", "pythonw.exe")
@@ -583,7 +583,7 @@ def _register_activator(winreg):
     再按 CLSID\\InprocServer32/LocalServer32 拉起 COM 服务器完成激活。
     激活器进程(sources/com_activator.py)被拉起后唤醒主窗口并自行退出。
     """
-    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     activator = os.path.join(base, "sources", "com_activator.py")
     pythonw = sys.executable.replace("python.exe", "pythonw.exe")
     local_server = '"%s" "%s" %s' % (pythonw, activator, ACTIVATOR_CLSID)
@@ -623,7 +623,7 @@ def register_app_identity():
         return False
     try:
         import winreg
-        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         ico = os.path.join(base, "assets", "app.ico")
         icon_dir = os.path.join(os.environ.get("LOCALAPPDATA", base), "Galaxveil")
         os.makedirs(icon_dir, exist_ok=True)
