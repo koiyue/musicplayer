@@ -5,7 +5,9 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-from sources import douyu, watch_relay
+from sources import watch_relay
+from sources.providers.douyu.parser import DouyuParser
+from sources.providers.douyu.danmaku_sender import DouyuDanmakuSender
 from sources.providers.douyu import provider as P
 from sources.providers.douyu import history as hist_mod
 from sources.providers.douyu import stream as stream_mod
@@ -22,26 +24,26 @@ class History(unittest.TestCase):
     def test_recent_rooms_are_unique_and_bounded(self):
         with patch.object(P.history, "limit", 2):
             for rid in [12, 13, 12, 15]:
-                douyu.update_live_history({"room_id": rid, "cookie": "private", "live_status": 1})
-        rows = douyu.watch_history()["rooms"]
+                P.history.update({"room_id": rid, "cookie": "private", "live_status": 1})
+        rows = P.history.watch_history()["rooms"]
         self.assertEqual([r["room_id"] for r in rows], [15, 12])
         self.assertNotIn("cookie", rows[0])
         self.assertNotIn("live_status", rows[0])
-        self.assertFalse(douyu.update_live_history({"room_id": "bad"})["ok"])
-        douyu.update_live_history({"clear": True})
-        self.assertEqual(douyu.live_history(), [])
+        self.assertFalse(P.history.update({"room_id": "bad"})["ok"])
+        P.history.update({"clear": True})
+        self.assertEqual(P.history.live_history(), [])
 
     def test_merge_own_account_without_saving_remote_data(self):
-        douyu.update_live_history({"room_id": 1})
-        douyu._save_cookie({"acf_uid": "local", "acf_auth": "test"})
+        P.history.update({"room_id": 1})
+        P.account.save({"acf_uid": "local", "acf_auth": "test"})
         response = {"error": 0, "data": [{"rid": 1}, "bad", json.dumps({"rid": 2, "nickName": "abc"})]}
-        with douyu.use_cookie({"acf_uid": "shared"}), patch.object(hist_mod, "http_get", return_value=response) as get:
-            result = douyu.watch_history()
+        with P.account.use_cookie({"acf_uid": "shared"}), patch.object(hist_mod, "http_get", return_value=response) as get:
+            result = P.history.watch_history()
             self.assertIn("acf_uid=local", get.call_args.kwargs["headers"]["Cookie"])
         self.assertEqual([r["room_id"] for r in result["rooms"]], [1, 2])
         self.assertEqual(result["local_count"], 1)
         with patch.object(hist_mod, "http_get", side_effect=TimeoutError):
-            failed = douyu.watch_history()
+            failed = P.history.watch_history()
         self.assertEqual([r["room_id"] for r in failed["rooms"]], [1])
         self.assertIn("warning", failed)
 
@@ -49,19 +51,19 @@ class History(unittest.TestCase):
 class Danmaku(unittest.TestCase):
     def test_restrictions_and_unknown_code(self):
         for n, hint in [(6, "仅粉丝"), (290, "发言过快"), (381, "未接受")]:
-            result = douyu._danmaku_reply("type@=chatres/res@=%d/cd@=3/" % n)
+            result = DouyuParser.danmaku_reply("type@=chatres/res@=%d/cd@=3/" % n)
             self.assertFalse(result["ok"])
             self.assertIn(hint, result["error"])
             self.assertIn(str(n), result["error"])
             self.assertEqual(result["cooldown"], 3)
-        self.assertEqual(douyu._danmaku_reply("type@=chatres/res@=0/")["ok"], True)
-        self.assertFalse(douyu._danmaku_reply("type@=chatres/code@=6/")["ok"])
-        self.assertIsNone(douyu._danmaku_reply("type@=chatres/"))
-        self.assertIsNone(douyu._danmaku_reply("type@=chatmsg/txt@=禁言/"))
-        self.assertIn("a/b", douyu._danmaku_reply("type@=error/code@=381/msg@=a@Sb/")["error"])
+        self.assertEqual(DouyuParser.danmaku_reply("type@=chatres/res@=0/")["ok"], True)
+        self.assertFalse(DouyuParser.danmaku_reply("type@=chatres/code@=6/")["ok"])
+        self.assertIsNone(DouyuParser.danmaku_reply("type@=chatres/"))
+        self.assertIsNone(DouyuParser.danmaku_reply("type@=chatmsg/txt@=禁言/"))
+        self.assertIn("a/b", DouyuParser.danmaku_reply("type@=error/code@=381/msg@=a@Sb/")["error"])
 
     def test_timeout_never_resends_or_claims_success(self):
-        sender = douyu._DouyuDanmakuSender(1, "fake")
+        sender = DouyuDanmakuSender(1, "fake")
         sender.sock = MagicMock()
         with patch.object(sender, "_ensure_connected", return_value=(True, "")), \
                 patch.object(sender, "_recv_frame", side_effect=socket.timeout), \
@@ -72,7 +74,7 @@ class Danmaku(unittest.TestCase):
         send.assert_called_once()
 
     def test_restriction_is_not_lost_in_a_combined_frame(self):
-        sender = douyu._DouyuDanmakuSender(1, "fake")
+        sender = DouyuDanmakuSender(1, "fake")
         sender.sock = MagicMock()
         pack = WsCodec.pack_stt
         payload = pack("type@=chatres/res@=0/") + pack("type@=error/code@=290/")
@@ -84,9 +86,9 @@ class Danmaku(unittest.TestCase):
 
     def test_shared_login_cannot_send(self):
         with patch.object(P.account, "export_cookie", return_value={}), \
-                douyu.use_cookie({"acf_uid": "shared", "acf_ltkid": "a", "acf_stk": "b"}), \
-                patch.object(douyu._DouyuDanmakuSender, "send") as send:
-            self.assertFalse(douyu.live_send_danmaku(1, "test")["ok"])
+                P.account.use_cookie({"acf_uid": "shared", "acf_ltkid": "a", "acf_stk": "b"}), \
+                patch.object(DouyuDanmakuSender, "send") as send:
+            self.assertFalse(P.danmaku.send(1, "test")["ok"])
             send.assert_not_called()
 
 
@@ -102,23 +104,23 @@ class Playback(unittest.TestCase):
 
     def test_room_cookie_and_device_reach_official_calls_only(self):
         for uid in ("alice", "bob"):
-            with douyu.use_cookie({"acf_uid": uid, "dy_did": "device"}):
-                out = douyu.live_stream_info(123, 0)
+            with P.account.use_cookie({"acf_uid": uid, "dy_did": "device"}):
+                out = P.streams.stream_info(123, 0)
             self.assertEqual(out["account_source"], "房间账号")
             self.assertEqual(out["current_qn"], 0)
             self.assertNotIn(uid, json.dumps(out))
             for call in (self.get.call_args, self.post.call_args):
                 self.assertIn("acf_uid=" + uid, call.kwargs["headers"]["Cookie"])
             self.assertEqual(self.post.call_args.kwargs["data"]["did"], "device")
-            _, headers, _ = douyu.live_resolve_flv(out["stream_token"])
+            _, headers, _ = P.streams.resolve_flv(out["stream_token"])
             self.assertNotIn("Cookie", headers)
         self.assertEqual(self.get.call_count, 2)
 
     def test_guest_fallback_is_visible(self):
         self.result["data"]["rate"] = 4
         self.post.side_effect = [{"error": 403}, self.result]
-        with douyu.use_cookie({"acf_uid": "a"}):
-            out = douyu.live_stream_info(1)
+        with P.account.use_cookie({"acf_uid": "a"}):
+            out = P.streams.stream_info(1)
         self.assertNotIn("Cookie", self.post.call_args.kwargs["headers"])
         self.assertEqual(out["current_qn"], 4)
         self.assertIn("游客", out["quality_notice"])
@@ -126,16 +128,16 @@ class Playback(unittest.TestCase):
 
     def test_expired_login_on_first_request_is_reported(self):
         self.get.side_effect = [{"error": 403, "msg": "验证失败"}, {"error": 0, "data": {}}]
-        with douyu.use_cookie({"acf_uid": "a"}):
-            out = douyu.live_stream_info(1)
+        with P.account.use_cookie({"acf_uid": "a"}):
+            out = P.streams.stream_info(1)
         self.assertTrue(out["ok"])
         self.assertIn("未通过斗鱼验证", out["quality_notice"])
         self.assertNotIn("Cookie", self.post.call_args.kwargs["headers"])
 
     def test_bad_line_reselects_without_downgrading_first(self):
         self.post.side_effect = [{"error": 0, "data": {}}, self.result]
-        with douyu.use_cookie({}):
-            out = douyu.live_stream_info(1, 4, "bad-line")
+        with P.account.use_cookie({}):
+            out = P.streams.stream_info(1, 4, "bad-line")
         self.assertTrue(out["ok"])
         self.assertEqual(self.post.call_args.kwargs["data"]["rate"], "4")
         self.assertEqual(self.post.call_args.kwargs["data"]["cdn"], "")

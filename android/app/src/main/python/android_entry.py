@@ -84,13 +84,23 @@ def save_cookie(source, cookie):
     cookie = (cookie or "").strip()
     if not cookie:
         return False
-    from sources import bilibili, douyin, douyu, netease, qq
+    from sources.providers.bilibili.account import manual_cookie as bili_manual
+    from sources.providers.registry import registry
+    import sources.server  # noqa: F401  (确保各音源已注册)
 
-    mod = {"netease": netease, "bilibili": bilibili, "qq": qq, "douyin": douyin, "douyu": douyu}.get(source)
-    if mod is None:
+    prov = registry.get(source)
+    if source == "bilibili":
+        fn = bili_manual
+    elif source in ("netease", "qq"):
+        fn = prov.auth.manual_cookie if prov else None
+    elif source in ("douyin", "douyu"):
+        fn = prov.account.manual_cookie if prov else None
+    else:
+        fn = None
+    if fn is None:
         return False
     try:
-        r = mod.manual_cookie(cookie)
+        r = fn(cookie)
     except Exception:
         return False
     return bool(isinstance(r, dict) and (r.get("logged_in") or r.get("ok")))
