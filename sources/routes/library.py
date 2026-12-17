@@ -68,7 +68,7 @@ class LibraryRoutes:
             for l in d["lists"]]})
 
     def _get_api_dl_tasks(self, path, parsed, qs, g):
-        return self._send(200, {"tasks": S._dl_tasks()})
+        return self._send(200, {"tasks": S.DOWNLOADS.tasks()})
 
     def _post_api_search_history(self, path, parsed, body):
         items = body.get("items") if isinstance(body, dict) else []
@@ -172,19 +172,19 @@ class LibraryRoutes:
         if not song.get("source") or not song.get("id"):
             return self._send(200, {"error": "歌曲信息无效"})
         req_q = body.get("quality") or None
-        tid = S._dl_enqueue(song, quality=req_q)
+        tid = S.DOWNLOADS.enqueue(song, quality=req_q)
         return self._send(200, {"ok": True, "task_id": tid})
 
     def _post_api_dl_clear(self, path, parsed, body):
-        S._dl_clear_finished()
+        S.DOWNLOADS.clear_finished()
         return self._send(200, {"ok": True})
 
     def _post_api_dl_retry(self, path, parsed, body):
-        ok = S._dl_retry(body.get("task_id") or "")
+        ok = S.DOWNLOADS.retry(body.get("task_id") or "")
         return self._send(200, {"ok": True} if ok else {"error": "任务不存在或无需重试"})
 
     def _post_api_dl_cancel(self, path, parsed, body):
-        ok = S._dl_cancel(body.get("task_id") or "")
+        ok = S.DOWNLOADS.cancel(body.get("task_id") or "")
         return self._send(200, {"ok": True} if ok else {"error": "任务不存在或已结束"})
 
     def _post_api_dl_delete(self, path, parsed, body):
@@ -193,10 +193,10 @@ class LibraryRoutes:
             return self._send(200, {"error": "参数无效"})
         fp = os.path.join(S.DL_DIR, fname)
         try:
-            with S._dl_lock:
+            with S.DOWNLOADS.lock:
                 if os.path.isfile(fp):
                     os.remove(fp)
-                S._dl_save([it for it in S._dl_load() if it.get("file") != fname])
+                S.DOWNLOADS.save_index([it for it in S.DOWNLOADS.load_index() if it.get("file") != fname])
         except Exception as e:
             return self._send(200, {"error": "删除失败: %s" % e})
         return self._send(200, {"ok": True})
