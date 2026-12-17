@@ -54,6 +54,10 @@ import ctypes.wintypes as wt
 import webview
 
 from sources import server
+from sources.providers.douyin.parser import DouyinParser
+from sources.providers.douyin import provider as douyin_provider
+from sources.providers.douyu.parser import DouyuParser
+from sources.providers.douyu import provider as douyu_provider
 from sources.desktop import glass as desktop_glass, smtc
 smtc.set_log_dir(server.DATA_DIR)
 
@@ -1085,7 +1089,7 @@ def _douyin_favorites_from_payload(payloads, limit):
         except Exception:
             continue
         _douyin_collected_awemes(j, awemes, seen)
-    return server.douyin.songs_from_awemes(awemes, limit)
+    return DouyinParser.songs_from_awemes(awemes, limit)
 
 
 def _douyin_search_submit_script(keyword):
@@ -1505,7 +1509,7 @@ def _parse_douyu_dm(frame):
                 fields[k] = v
         if fields.get("type") != "chatmsg":
             return None
-        un = server.douyu._stt_unescape
+        un = DouyuParser.stt_unescape
         col = str(fields.get("col") or "0")
         return {"type": "dm",
                 "text": un(fields.get("txt") or ""),
@@ -1610,7 +1614,7 @@ def _douyu_page_ensure(rid):
     # 先掐掉页面自己的播放能力(流请求 + play()), 再补 Cookie 与 reload
     _cdp_silence_media(win)
     try:
-        cookies = server.douyu.export_cookie() or {}
+        cookies = douyu_provider.account.export_cookie() or {}
     except Exception:
         cookies = {}
     if _cdp_set_cookies(win, cookies):
@@ -2700,7 +2704,7 @@ class Api:
 
     def douyin_qr_status(self):
         try:
-            logged_in = bool(server.douyin.status().get("logged_in"))
+            logged_in = bool(douyin_provider.account.status().get("logged_in"))
         except Exception:
             logged_in = False
         with _douyin_qr_lock:
@@ -2783,9 +2787,9 @@ class Api:
                         win.evaluate_js(_douyin_search_submit_script(keyword))
                     except Exception:
                         pass
-            songs = server.douyin.songs_from_awemes(_douyin_search_items(payloads), limit)
+            songs = DouyinParser.songs_from_awemes(_douyin_search_items(payloads), limit)
             if len(songs) < limit:
-                songs += server.douyin.songs_from_music_tracks(
+                songs += DouyinParser.songs_from_music_tracks(
                     _douyin_search_tracks(payloads), limit - len(songs))
             if not songs:
                 return dict(empty, error="抖音搜索被风控拦截，请稍后重试或粘贴分享链接")
@@ -2801,7 +2805,7 @@ class Api:
 
     def douyin_favorites(self, limit=60):
         try:
-            if not server.douyin.status().get("logged_in"):
+            if not douyin_provider.account.status().get("logged_in"):
                 return {"songs": [], "error": "请先在应用内登录抖音"}
         except Exception:
             return {"songs": [], "error": "无法读取抖音登录态"}
@@ -2859,8 +2863,8 @@ class Api:
                     k = str(aid or "")
                     if not k.isdigit() or any(str(x.get("id")) == k for x in songs):
                         continue
-                    detail = server.douyin._fetch_detail(k)
-                    s = server.douyin._aweme_to_song(detail)
+                    detail = douyin_provider.client.fetch_detail(k)
+                    s = DouyinParser.aweme_to_song(detail)
                     if s:
                         songs.append(s)
             if songs:
@@ -2879,7 +2883,7 @@ class Api:
             import clr  # noqa: F401
             from System import Func, Type
             form = win.native
-            cookies = server.douyin.login_cookies()
+            cookies = douyin_provider.account.login_cookies()
 
             def _prep():
                 cm = form.webview.CoreWebView2.CookieManager
