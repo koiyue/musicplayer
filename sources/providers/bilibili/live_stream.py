@@ -29,6 +29,44 @@ def _register_live_seg(url, is_init=False):
         return tok
 
 
+def _live_collect_candidates(streams):
+    candidates = []
+    for st in streams:
+        if st.get("protocol_name") != "http_hls":
+            continue
+        for fm in st.get("format") or []:
+            fname = fm.get("format_name") or ""
+            if fname != "fmp4":
+                continue
+            for cd in fm.get("codec") or []:
+                cname = cd.get("codec_name") or ""
+                base_url = cd.get("base_url") or ""
+                url_infos = cd.get("url_info") or []
+                if not base_url or not url_infos:
+                    continue
+                urls = []
+                for ui in url_infos:
+                    host = ui.get("host") or ""
+                    extra = ui.get("extra") or ""
+                    if host:
+                        urls.append(host + base_url + extra)
+                if not urls:
+                    continue
+                # 优先非 pcdn/mcdn 稳定节点
+                urls.sort(key=lambda u: -_cdn_rank(u))
+                pref = 2 if cname == "avc" else 1
+                candidates.append((pref, fname, cname, cd, urls))
+    return candidates
+
+
+def _live_cache_stream(key, now, info):
+    with _LIVE_LOCK:
+        if len(_LIVE_STREAM_CACHE) > 64:
+            oldest = min(_LIVE_STREAM_CACHE.items(), key=lambda kv: kv[1][0])[0]
+            _LIVE_STREAM_CACHE.pop(oldest, None)
+        _LIVE_STREAM_CACHE[key] = (now, copy.deepcopy(info))
+
+
 def _live_get_stream_info(room_id, qn=10000, force_refresh=False):
     rid = int(room_id)
     qn_i = int(qn or 10000)
@@ -69,32 +107,7 @@ def _live_get_stream_info(room_id, qn=10000, force_refresh=False):
     streams = pu.get("stream") or []
 
     # 优先挑选 http_hls -> fmp4 -> avc (零依赖 MSE 原生播放), 其次 fmp4 -> hevc
-    candidates = []
-    for st in streams:
-        if st.get("protocol_name") != "http_hls":
-            continue
-        for fm in st.get("format") or []:
-            fname = fm.get("format_name") or ""
-            if fname != "fmp4":
-                continue
-            for cd in fm.get("codec") or []:
-                cname = cd.get("codec_name") or ""
-                base_url = cd.get("base_url") or ""
-                url_infos = cd.get("url_info") or []
-                if not base_url or not url_infos:
-                    continue
-                urls = []
-                for ui in url_infos:
-                    host = ui.get("host") or ""
-                    extra = ui.get("extra") or ""
-                    if host:
-                        urls.append(host + base_url + extra)
-                if not urls:
-                    continue
-                # 优先非 pcdn/mcdn 稳定节点
-                urls.sort(key=lambda u: -_cdn_rank(u))
-                pref = 2 if cname == "avc" else 1
-                candidates.append((pref, fname, cname, cd, urls))
+    candidates = _live_collect_candidates(streams)
     if not candidates:
         return {"ok": False, "room_id": real_id, "live_status": live_status,
                 "error": "该直播间暂无可用的 fMP4 直播流"}
@@ -113,12 +126,45 @@ def _live_get_stream_info(room_id, qn=10000, force_refresh=False):
         "qualities": qualities,
         "urls": urls,
     }
-    with _LIVE_LOCK:
-        if len(_LIVE_STREAM_CACHE) > 64:
-            oldest = min(_LIVE_STREAM_CACHE.items(), key=lambda kv: kv[1][0])[0]
-            _LIVE_STREAM_CACHE.pop(oldest, None)
-        _LIVE_STREAM_CACHE[key] = (now, copy.deepcopy(info))
+    _live_cache_stream(key, now, info)
     return info
+
+
+def _live_init_token(init_abs, hdr, codec):
+    mime = _sniff_fmp4_mime(b"", codec)
+    init_tok = ""
+    if init_abs:
+        now = time.monotonic()
+        with _LIVE_LOCK:
+            cached_init = _LIVE_INIT_CACHE.get(init_abs)
+        if cached_init and now - cached_init[0] < 120.0:
+            mime = cached_init[2]
+        else:
+            try:
+                ib = http_get(init_abs, headers=hdr, timeout=6, attempts=1, raw=True)
+                mime = _sniff_fmp4_mime(ib, codec)
+                with _LIVE_LOCK:
+                    if len(_LIVE_INIT_CACHE) > 48:
+                        oldest = min(_LIVE_INIT_CACHE.items(), key=lambda kv: kv[1][0])[0]
+                        _LIVE_INIT_CACHE.pop(oldest, None)
+                    _LIVE_INIT_CACHE[init_abs] = (now, ib, mime)
+            except Exception:
+                pass
+        init_tok = _register_live_seg(init_abs, is_init=True)
+    return init_tok, mime
+
+
+def _live_register_segments(parsed):
+    segs_out = []
+    for seg in parsed.get("segments") or []:
+        tok = _register_live_seg(seg["abs_url"], is_init=False)
+        segs_out.append({
+            "seq": seg["seq"],
+            "duration": seg["duration"],
+            "keyframe": seg["keyframe"],
+            "token": tok,
+        })
+    return segs_out
 
 
 def live_play_manifest(room_id, qn=10000, line=0, force_refresh=False):
@@ -175,36 +221,9 @@ def live_play_manifest(room_id, qn=10000, line=0, force_refresh=False):
 
     parsed = _parse_fmp4_m3u8(used_url, m3u8_txt)
     init_abs = parsed.get("init_abs") or ""
-    mime = _sniff_fmp4_mime(b"", info.get("codec") or "avc")
-    init_tok = ""
-    if init_abs:
-        now = time.monotonic()
-        with _LIVE_LOCK:
-            cached_init = _LIVE_INIT_CACHE.get(init_abs)
-        if cached_init and now - cached_init[0] < 120.0:
-            mime = cached_init[2]
-        else:
-            try:
-                ib = http_get(init_abs, headers=hdr, timeout=6, attempts=1, raw=True)
-                mime = _sniff_fmp4_mime(ib, info.get("codec") or "avc")
-                with _LIVE_LOCK:
-                    if len(_LIVE_INIT_CACHE) > 48:
-                        oldest = min(_LIVE_INIT_CACHE.items(), key=lambda kv: kv[1][0])[0]
-                        _LIVE_INIT_CACHE.pop(oldest, None)
-                    _LIVE_INIT_CACHE[init_abs] = (now, ib, mime)
-            except Exception:
-                pass
-        init_tok = _register_live_seg(init_abs, is_init=True)
+    init_tok, mime = _live_init_token(init_abs, hdr, info.get("codec") or "avc")
 
-    segs_out = []
-    for seg in parsed.get("segments") or []:
-        tok = _register_live_seg(seg["abs_url"], is_init=False)
-        segs_out.append({
-            "seq": seg["seq"],
-            "duration": seg["duration"],
-            "keyframe": seg["keyframe"],
-            "token": tok,
-        })
+    segs_out = _live_register_segments(parsed)
 
     return {
         "ok": True,
