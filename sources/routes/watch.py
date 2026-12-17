@@ -417,33 +417,7 @@ class WatchRoutes:
         if endpoint not in allowed:
             return self._send(404, {"error": "不支持的一起看请求"})
         try:
-            raw_host = (qs.get("host") or [""])[0].strip()
-            parsed_opaque = watch_relay.parse_opaque_relay(raw_host)
-            if parsed_opaque:
-                # 不透明中继地址由后端内部按加密白名单映射为真实中继, 前端与网络面板不暴露服务器 IP
-                node = S._find_relay_node(parsed_opaque[0])
-                if not node:
-                    raise ValueError
-                configured = urllib.parse.urlsplit(node["url"])
-                target = urllib.parse.urlsplit("%s://%s/w/%s" % (configured.scheme, configured.netloc, parsed_opaque[1]))
-                relayed = True
-                hostname = target.hostname
-                port = target.port or (443 if target.scheme == "https" else 80)
-            else:
-                target = urllib.parse.urlsplit(raw_host)
-                relayed = bool(re.fullmatch(r"/w/[A-Za-z0-9_-]{32}", target.path))
-                hostname = target.hostname
-                port = target.port or (443 if target.scheme == "https" else 80)
-                if (target.scheme not in ("http", "https") or not hostname or target.username is not None or
-                        target.query or target.fragment or (target.path and not relayed)):
-                    raise ValueError
-                if not relayed:
-                    ip = ipaddress.IPv4Address(hostname)
-                    if not target.port or not any(ip in network for network in S._ROOM_RFC1918):
-                        raise ValueError
-                else:
-                    if not S._is_allowed_relay_origin(target.scheme, target.netloc):
-                        raise ValueError
+            target, relayed, hostname, port = self._peer_parse_target(qs)
         except (TypeError, ValueError):
             return self._send(400, {"error": "请填写房主分享的完整地址"})
         query = urllib.parse.urlencode({key: value for key, value in qs.items() if key not in ("host", "t")},
@@ -518,43 +492,7 @@ class WatchRoutes:
                     S._kook_del_member_token(post_body.get("roomId"))
                 return self._send(403, raw_error)
             if relayed and endpoint in ("join", "resume", "delete") and response.status == 200:
-                raw_resp = response.read(watch_relay.MAX_BODY)
-                try:
-                    parsed_resp = json.loads(raw_resp.decode("utf-8", "replace"))
-                except Exception:
-                    parsed_resp = None
-                if isinstance(parsed_resp, dict):
-                    if endpoint in ("join", "resume") and parsed_resp.get("persistent"):
-                        ksid = str(parsed_resp.get("sessionId") or "")
-                        if endpoint == "resume" and ksid and ksid != post_body.get("session"):
-                            S._kook_clear_session(post_body.get("session"))
-                        mkey = str(parsed_resp.get("mediaKey") or "")
-                        rcode = target.path.removeprefix("/w/")
-                        rid = str(parsed_resp.get("roomId") or "")
-                        member_tok = parsed_resp.pop("memberToken", "")
-                        if member_tok and rid:
-                            S._kook_save_member_token(rid, member_tok)
-                            raw_resp = json.dumps(parsed_resp, ensure_ascii=False).encode("utf-8")
-                        if ksid and mkey and rcode:
-                            if parsed_resp.get("hasCookie"):
-                                S._kook_fetch_and_cache_cookies(
-                                    rcode, ksid, mkey, rid,
-                                    relay_url="%s://%s" % (target.scheme, target.netloc))
-                            else:
-                                with S._watch_kook_lock:
-                                    S._watch_kook_cookies[ksid] = {
-                                        "code": rcode,
-                                        "roomId": rid,
-                                        "relayUrl": "%s://%s" % (target.scheme, target.netloc),
-                                        "cookies": {},
-                                    }
-                    elif endpoint in ("join", "resume"):
-                        # 即时服务器房间(非持久): 房主把账号信封随入房响应带回来, 解开后本机取流
-                        S._watch_cache_host_cookies(parsed_resp)
-                        raw_resp = json.dumps(parsed_resp, ensure_ascii=False).encode("utf-8")
-                    elif endpoint == "delete" and parsed_resp.get("ok") and isinstance(post_body, dict):
-                        S._kook_del_owner_token(post_body.get("roomId"))
-                        S._kook_del_member_token(post_body.get("roomId"))
+                raw_resp = self._peer_relay_ok(endpoint, response, post_body, target)
                 return self._send(200, raw_resp, response.getheader("Content-Type") or "application/json",
                                   {"Cache-Control": "no-store"})
             if endpoint == "proxy":
@@ -576,6 +514,78 @@ class WatchRoutes:
                 self.close_connection = True
         finally:
             connection.close()
+
+    def _peer_parse_target(self, qs):
+        """解析并校验 host 参数, 返回 (target, relayed, hostname, port); 非法时抛 ValueError/TypeError."""
+        raw_host = (qs.get("host") or [""])[0].strip()
+        parsed_opaque = watch_relay.parse_opaque_relay(raw_host)
+        if parsed_opaque:
+            # 不透明中继地址由后端内部按加密白名单映射为真实中继, 前端与网络面板不暴露服务器 IP
+            node = S._find_relay_node(parsed_opaque[0])
+            if not node:
+                raise ValueError
+            configured = urllib.parse.urlsplit(node["url"])
+            target = urllib.parse.urlsplit("%s://%s/w/%s" % (configured.scheme, configured.netloc, parsed_opaque[1]))
+            relayed = True
+            hostname = target.hostname
+            port = target.port or (443 if target.scheme == "https" else 80)
+        else:
+            target = urllib.parse.urlsplit(raw_host)
+            relayed = bool(re.fullmatch(r"/w/[A-Za-z0-9_-]{32}", target.path))
+            hostname = target.hostname
+            port = target.port or (443 if target.scheme == "https" else 80)
+            if (target.scheme not in ("http", "https") or not hostname or target.username is not None or
+                    target.query or target.fragment or (target.path and not relayed)):
+                raise ValueError
+            if not relayed:
+                ip = ipaddress.IPv4Address(hostname)
+                if not target.port or not any(ip in network for network in S._ROOM_RFC1918):
+                    raise ValueError
+            else:
+                if not S._is_allowed_relay_origin(target.scheme, target.netloc):
+                    raise ValueError
+        return target, relayed, hostname, port
+
+    def _peer_relay_ok(self, endpoint, response, post_body, target):
+        """中继返回 200 的入房/续连/删除响应: 缓存令牌与 cookie, 返回(可能改写过的)响应体字节."""
+        raw_resp = response.read(watch_relay.MAX_BODY)
+        try:
+            parsed_resp = json.loads(raw_resp.decode("utf-8", "replace"))
+        except Exception:
+            parsed_resp = None
+        if isinstance(parsed_resp, dict):
+            if endpoint in ("join", "resume") and parsed_resp.get("persistent"):
+                ksid = str(parsed_resp.get("sessionId") or "")
+                if endpoint == "resume" and ksid and ksid != post_body.get("session"):
+                    S._kook_clear_session(post_body.get("session"))
+                mkey = str(parsed_resp.get("mediaKey") or "")
+                rcode = target.path.removeprefix("/w/")
+                rid = str(parsed_resp.get("roomId") or "")
+                member_tok = parsed_resp.pop("memberToken", "")
+                if member_tok and rid:
+                    S._kook_save_member_token(rid, member_tok)
+                    raw_resp = json.dumps(parsed_resp, ensure_ascii=False).encode("utf-8")
+                if ksid and mkey and rcode:
+                    if parsed_resp.get("hasCookie"):
+                        S._kook_fetch_and_cache_cookies(
+                            rcode, ksid, mkey, rid,
+                            relay_url="%s://%s" % (target.scheme, target.netloc))
+                    else:
+                        with S._watch_kook_lock:
+                            S._watch_kook_cookies[ksid] = {
+                                "code": rcode,
+                                "roomId": rid,
+                                "relayUrl": "%s://%s" % (target.scheme, target.netloc),
+                                "cookies": {},
+                            }
+            elif endpoint in ("join", "resume"):
+                # 即时服务器房间(非持久): 房主把账号信封随入房响应带回来, 解开后本机取流
+                S._watch_cache_host_cookies(parsed_resp)
+                raw_resp = json.dumps(parsed_resp, ensure_ascii=False).encode("utf-8")
+            elif endpoint == "delete" and parsed_resp.get("ok") and isinstance(post_body, dict):
+                S._kook_del_owner_token(post_body.get("roomId"))
+                S._kook_del_member_token(post_body.get("roomId"))
+        return raw_resp
 
     def _watch_peer_proxy(self, hostname, open_peer_conn, port, qs, query, relayed, route, target):
         """一起看成员侧媒体流: 优先直连公网 CDN, 其次本机解析, 仅局域网房间才回退房主 /proxy.
