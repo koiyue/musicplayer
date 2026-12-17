@@ -232,7 +232,7 @@ class _LiveDanmakuRoom:
         elif cmd == "LIVE":
             self.live_ended = False
 
-    def _connect_once(self):
+    def _danmu_endpoint(self):
         _ensure_buvid()
         hdr = _live_headers(with_cookie=True)
         dm = http_get(LIVE_API + "/xlive/web-room/v1/index/getDanmuInfo?" + _wbi_sign({"id": self.room_id, "type": 0}),
@@ -243,52 +243,76 @@ class _LiveDanmakuRoom:
         hinfo = hosts[0]
         host = str(hinfo.get("host") or "broadcastlv.chat.bilibili.com")
         port = int(hinfo.get("wss_port") or 443)
+        return token, host, port
+
+    def _ws_handshake(self, sock, host, port):
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            "GET /sub HTTP/1.1\r\n"
+            "Host: %s:%d\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Key: %s\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            "Origin: https://live.bilibili.com\r\n"
+            "User-Agent: %s\r\n\r\n" % (host, port, ws_key, UA)
+        ).encode("utf-8")
+        sock.sendall(req)
+        rbuf = b""
+        while b"\r\n\r\n" not in rbuf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise EOFError("handshake closed")
+            rbuf += chunk
+            if len(rbuf) > 65536:
+                raise ValueError("handshake overflow")
+        head, rbuf = rbuf.split(b"\r\n\r\n", 1)
+        if b"101" not in head.split(b"\r\n", 1)[0]:
+            raise ValueError("ws upgrade rejected")
+        return rbuf
+
+    def _auth_packet(self, token):
+        ck = _load_cookie()
+        try:
+            uid = int(ck.get("DedeUserID") or 0)
+        except (TypeError, ValueError):
+            uid = 0
+        buvid = str(ck.get("buvid3") or _client._buvid or "")
+        auth = json.dumps({
+            "uid": uid,
+            "roomid": self.room_id,
+            "protover": 2,
+            "buvid": buvid,
+            "platform": "web",
+            "type": 2,
+            "key": token,
+        }, separators=(",", ":")).encode("utf-8")
+        return auth
+
+    def _ws_frame_body(self, recv_exact, b1, b2):
+        op = b1 & 0x0F
+        ln = b2 & 0x7F
+        if ln == 126:
+            ln = struct.unpack(">H", recv_exact(2))[0]
+        elif ln == 127:
+            ln = struct.unpack(">Q", recv_exact(8))[0]
+        mask = recv_exact(4) if (b2 & 0x80) else None
+        payload = recv_exact(ln) if ln else b""
+        if mask:
+            payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        return op, payload
+
+    def _connect_once(self):
+        token, host, port = self._danmu_endpoint()
 
         raw = open_tcp(host, port, timeout=8, scheme="https")
         ctx = ssl.create_default_context()
         sock = ctx.wrap_socket(raw, server_hostname=host)
         self.sock = sock
         try:
-            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
-            req = (
-                "GET /sub HTTP/1.1\r\n"
-                "Host: %s:%d\r\n"
-                "Upgrade: websocket\r\n"
-                "Connection: Upgrade\r\n"
-                "Sec-WebSocket-Key: %s\r\n"
-                "Sec-WebSocket-Version: 13\r\n"
-                "Origin: https://live.bilibili.com\r\n"
-                "User-Agent: %s\r\n\r\n" % (host, port, ws_key, UA)
-            ).encode("utf-8")
-            sock.sendall(req)
-            rbuf = b""
-            while b"\r\n\r\n" not in rbuf:
-                chunk = sock.recv(4096)
-                if not chunk:
-                    raise EOFError("handshake closed")
-                rbuf += chunk
-                if len(rbuf) > 65536:
-                    raise ValueError("handshake overflow")
-            head, rbuf = rbuf.split(b"\r\n\r\n", 1)
-            if b"101" not in head.split(b"\r\n", 1)[0]:
-                raise ValueError("ws upgrade rejected")
+            rbuf = self._ws_handshake(sock, host, port)
 
-            ck = _load_cookie()
-            try:
-                uid = int(ck.get("DedeUserID") or 0)
-            except (TypeError, ValueError):
-                uid = 0
-            buvid = str(ck.get("buvid3") or _client._buvid or "")
-            auth = json.dumps({
-                "uid": uid,
-                "roomid": self.room_id,
-                "protover": 2,
-                "buvid": buvid,
-                "platform": "web",
-                "type": 2,
-                "key": token,
-            }, separators=(",", ":")).encode("utf-8")
-            self._ws_send(sock, 0x2, self._pack_bili(7, auth))
+            self._ws_send(sock, 0x2, self._pack_bili(7, self._auth_packet(token)))
             last_hb = time.monotonic()
             sock.settimeout(2.0)
 
@@ -314,16 +338,7 @@ class _LiveDanmakuRoom:
                     b1, b2 = recv_exact(2)
                 except socket.timeout:
                     continue
-                op = b1 & 0x0F
-                ln = b2 & 0x7F
-                if ln == 126:
-                    ln = struct.unpack(">H", recv_exact(2))[0]
-                elif ln == 127:
-                    ln = struct.unpack(">Q", recv_exact(8))[0]
-                mask = recv_exact(4) if (b2 & 0x80) else None
-                payload = recv_exact(ln) if ln else b""
-                if mask:
-                    payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+                op, payload = self._ws_frame_body(recv_exact, b1, b2)
                 if op == 0x8:
                     break
                 if op == 0x9:
