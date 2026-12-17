@@ -405,28 +405,15 @@ class WatchRoutes:
             out["sessionId"] = S._watch_public_id(sid, create=True)
         return self._send(200, out)
 
-    def _watch_peer(self, path, qs):
-        endpoint = path.removeprefix("/api/watch/peer/")
-        allowed = ({"events", "media-grant", "metadata", "proxy", "search", "chat-history"} if self.command == "GET"
-                   else {"join", "resume", "chat", "leave", "command", "permissions", "delete"})
-        if endpoint not in allowed:
-            return self._send(404, {"error": "不支持的一起看请求"})
-        try:
-            target, relayed, hostname, port = self._peer_parse_target(qs)
-        except (TypeError, ValueError):
-            return self._send(400, {"error": "请填写房主分享的完整地址"})
-        query = urllib.parse.urlencode({key: value for key, value in qs.items() if key not in ("host", "t")},
-                                       doseq=True)
-        route = "/proxy" if endpoint == "proxy" else "/api/watch/" + endpoint
-        if relayed:
-            route = target.path + route
+    def _peer_prepare_request(self, endpoint, relayed):
+        """组装转发给房主/中继的请求头与请求体; 返回 (headers, data, post_body), 请求体无效返回 None."""
         headers = {}
         data = None
         post_body = None
         if self.command == "POST":
             body = self._json_body()
             if body is None:
-                return self._send(400, {"error": "请求体无效"})
+                return None
             post_body = body
             uses_identity = endpoint in ("join", "delete") or (endpoint == "resume" and body.get("persistent") is True)
             if relayed and uses_identity and body.get("roomId"):
@@ -444,6 +431,79 @@ class WatchRoutes:
             headers["Content-Type"] = "application/json"
         elif endpoint == "proxy" and self.headers.get("Range"):
             headers["Range"] = self.headers["Range"]
+        return headers, data, post_body
+
+    def _peer_relay_response(self, connection, response, endpoint, relayed, post_body, target):
+        """把房主/中继的响应转发给本地客户端(入房响应做凭证处理, 其余原样流式转发)."""
+        if not relayed and endpoint in ("join", "resume") and response.status == 200:
+            # 局域网房间: 直接从房主入房响应里取账号信封, 无需额外监听服务
+            raw_resp = response.read(watch_relay.MAX_BODY)
+            try:
+                parsed_resp = json.loads(raw_resp.decode("utf-8", "replace"))
+            except Exception:
+                parsed_resp = None
+            if isinstance(parsed_resp, dict):
+                S._watch_cache_host_cookies(parsed_resp)
+                raw_resp = json.dumps(parsed_resp, ensure_ascii=False).encode("utf-8")
+            connection.close()
+            return self._send(200, raw_resp, response.getheader("Content-Type") or "application/json",
+                              {"Cache-Control": "no-store"})
+        if relayed and endpoint in ("join", "resume") and response.status == 403:
+            raw_error = response.read(watch_relay.MAX_BODY)
+            try:
+                error = json.loads(raw_error)
+            except ValueError:
+                error = {}
+            if endpoint == "resume":
+                S._kook_clear_session(post_body.get("session"))
+            # 满员不影响成员身份，不能清除下一次重连所需的凭证。
+            if isinstance(error, dict) and (error.get("code") == "watch-session-ended" or
+                    (not post_body.get("password") and "密码" in str(error.get("error") or ""))):
+                S._kook_del_member_token(post_body.get("roomId"))
+            return self._send(403, raw_error)
+        if relayed and endpoint in ("join", "resume", "delete") and response.status == 200:
+            raw_resp = self._peer_relay_ok(endpoint, response, post_body, target)
+            return self._send(200, raw_resp, response.getheader("Content-Type") or "application/json",
+                              {"Cache-Control": "no-store"})
+        if endpoint == "proxy":
+            S._set_stream_timeout(connection, 180)
+        self.send_response(response.status)
+        for name in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+            value = response.getheader(name)
+            if value:
+                self.send_header(name, value)
+        if endpoint == "proxy" and response.status in (200, 206):
+            self.send_header("Cache-Control", "private, max-age=3600")
+        else:
+            self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            while chunk := response.read1(64 * 1024):
+                self.wfile.write(chunk)
+        except (OSError, http.client.HTTPException):
+            self.close_connection = True
+        return None
+
+    def _watch_peer(self, path, qs):
+        endpoint = path.removeprefix("/api/watch/peer/")
+        allowed = ({"events", "media-grant", "metadata", "proxy", "search", "chat-history"} if self.command == "GET"
+                   else {"join", "resume", "chat", "leave", "command", "permissions", "delete"})
+        if endpoint not in allowed:
+            return self._send(404, {"error": "不支持的一起看请求"})
+        try:
+            target, relayed, hostname, port = self._peer_parse_target(qs)
+        except (TypeError, ValueError):
+            return self._send(400, {"error": "请填写房主分享的完整地址"})
+        query = urllib.parse.urlencode({key: value for key, value in qs.items() if key not in ("host", "t")},
+                                       doseq=True)
+        route = "/proxy" if endpoint == "proxy" else "/api/watch/" + endpoint
+        if relayed:
+            route = target.path + route
+        prepared = self._peer_prepare_request(endpoint, relayed)
+        if prepared is None:
+            return self._send(400, {"error": "请求体无效"})
+        headers, data, post_body = prepared
+
         def open_peer_conn(conn_timeout):
             return common.open_http_connection(target.scheme, hostname, port,
                                                timeout=conn_timeout, use_proxy=relayed)
@@ -460,53 +520,7 @@ class WatchRoutes:
                 response = connection.getresponse()
             except (OSError, http.client.HTTPException):
                 return self._send(502, {"error": "无法连接中继服务器" if relayed else "无法连接房主，请确认在同一局域网"})
-            if not relayed and endpoint in ("join", "resume") and response.status == 200:
-                # 局域网房间: 直接从房主入房响应里取账号信封, 无需额外监听服务
-                raw_resp = response.read(watch_relay.MAX_BODY)
-                try:
-                    parsed_resp = json.loads(raw_resp.decode("utf-8", "replace"))
-                except Exception:
-                    parsed_resp = None
-                if isinstance(parsed_resp, dict):
-                    S._watch_cache_host_cookies(parsed_resp)
-                    raw_resp = json.dumps(parsed_resp, ensure_ascii=False).encode("utf-8")
-                connection.close()
-                return self._send(200, raw_resp, response.getheader("Content-Type") or "application/json",
-                                  {"Cache-Control": "no-store"})
-            if relayed and endpoint in ("join", "resume") and response.status == 403:
-                raw_error = response.read(watch_relay.MAX_BODY)
-                try:
-                    error = json.loads(raw_error)
-                except ValueError:
-                    error = {}
-                if endpoint == "resume":
-                    S._kook_clear_session(post_body.get("session"))
-                # 满员不影响成员身份，不能清除下一次重连所需的凭证。
-                if isinstance(error, dict) and (error.get("code") == "watch-session-ended" or
-                        (not post_body.get("password") and "密码" in str(error.get("error") or ""))):
-                    S._kook_del_member_token(post_body.get("roomId"))
-                return self._send(403, raw_error)
-            if relayed and endpoint in ("join", "resume", "delete") and response.status == 200:
-                raw_resp = self._peer_relay_ok(endpoint, response, post_body, target)
-                return self._send(200, raw_resp, response.getheader("Content-Type") or "application/json",
-                                  {"Cache-Control": "no-store"})
-            if endpoint == "proxy":
-                S._set_stream_timeout(connection, 180)
-            self.send_response(response.status)
-            for name in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
-                value = response.getheader(name)
-                if value:
-                    self.send_header(name, value)
-            if endpoint == "proxy" and response.status in (200, 206):
-                self.send_header("Cache-Control", "private, max-age=3600")
-            else:
-                self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            try:
-                while chunk := response.read1(64 * 1024):
-                    self.wfile.write(chunk)
-            except (OSError, http.client.HTTPException):
-                self.close_connection = True
+            return self._peer_relay_response(connection, response, endpoint, relayed, post_body, target)
         finally:
             connection.close()
 
