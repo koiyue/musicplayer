@@ -6,17 +6,21 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from sources import douyu, watch_relay
+from sources.providers.douyu import provider as P
+from sources.providers.douyu import history as hist_mod
+from sources.providers.douyu import stream as stream_mod
+from sources.providers.douyu.ws import WsCodec
 
 
 class History(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.enterContext(patch.object(douyu, "HISTORY_FILE", os.path.join(tmp.name, "history.json")))
-        self.enterContext(patch.object(douyu, "COOKIE_FILE", os.path.join(tmp.name, "cookie.json")))
+        self.enterContext(patch.object(P.history, "history_file", os.path.join(tmp.name, "history.json")))
+        self.enterContext(patch.object(P.account, "cookie_file", os.path.join(tmp.name, "cookie.json")))
 
     def test_recent_rooms_are_unique_and_bounded(self):
-        with patch.object(douyu, "_HISTORY_LIMIT", 2):
+        with patch.object(P.history, "limit", 2):
             for rid in [12, 13, 12, 15]:
                 douyu.update_live_history({"room_id": rid, "cookie": "private", "live_status": 1})
         rows = douyu.watch_history()["rooms"]
@@ -31,12 +35,12 @@ class History(unittest.TestCase):
         douyu.update_live_history({"room_id": 1})
         douyu._save_cookie({"acf_uid": "local", "acf_auth": "test"})
         response = {"error": 0, "data": [{"rid": 1}, "bad", json.dumps({"rid": 2, "nickName": "abc"})]}
-        with douyu.use_cookie({"acf_uid": "shared"}), patch.object(douyu, "http_get", return_value=response) as get:
+        with douyu.use_cookie({"acf_uid": "shared"}), patch.object(hist_mod, "http_get", return_value=response) as get:
             result = douyu.watch_history()
             self.assertIn("acf_uid=local", get.call_args.kwargs["headers"]["Cookie"])
         self.assertEqual([r["room_id"] for r in result["rooms"]], [1, 2])
         self.assertEqual(result["local_count"], 1)
-        with patch.object(douyu, "http_get", side_effect=TimeoutError):
+        with patch.object(hist_mod, "http_get", side_effect=TimeoutError):
             failed = douyu.watch_history()
         self.assertEqual([r["room_id"] for r in failed["rooms"]], [1])
         self.assertIn("warning", failed)
@@ -61,7 +65,7 @@ class Danmaku(unittest.TestCase):
         sender.sock = MagicMock()
         with patch.object(sender, "_ensure_connected", return_value=(True, "")), \
                 patch.object(sender, "_recv_frame", side_effect=socket.timeout), \
-                patch.object(douyu._DouyuDanmakuRoom, "_ws_send") as send:
+                patch.object(WsCodec, "send_frame") as send:
             result = sender.send({}, "test")
         self.assertTrue(result["unconfirmed"])
         self.assertFalse(result["ok"])
@@ -70,7 +74,7 @@ class Danmaku(unittest.TestCase):
     def test_restriction_is_not_lost_in_a_combined_frame(self):
         sender = douyu._DouyuDanmakuSender(1, "fake")
         sender.sock = MagicMock()
-        pack = douyu._DouyuDanmakuRoom._pack_stt
+        pack = WsCodec.pack_stt
         payload = pack("type@=chatres/res@=0/") + pack("type@=error/code@=290/")
         with patch.object(sender, "_ensure_connected", return_value=(True, "")), \
                 patch.object(sender, "_recv_frame", side_effect=[socket.timeout, (2, payload)]):
@@ -79,7 +83,7 @@ class Danmaku(unittest.TestCase):
         self.assertEqual(reply["code"], 290)
 
     def test_shared_login_cannot_send(self):
-        with patch.object(douyu, "export_cookie", return_value={}), \
+        with patch.object(P.account, "export_cookie", return_value={}), \
                 douyu.use_cookie({"acf_uid": "shared", "acf_ltkid": "a", "acf_stk": "b"}), \
                 patch.object(douyu._DouyuDanmakuSender, "send") as send:
             self.assertFalse(douyu.live_send_danmaku(1, "test")["ok"])
@@ -88,13 +92,13 @@ class Danmaku(unittest.TestCase):
 
 class Playback(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.object(douyu, "_ENC_CACHE", {}))
-        self.enterContext(patch.object(douyu, "_FLV_TOKENS", {}))
-        self.get = self.enterContext(patch.object(douyu, "http_get", return_value={"error": 0, "data": {}}))
+        self.enterContext(patch.object(P.streams, "enc_cache", {}))
+        self.enterContext(patch.object(P.streams, "flv_tokens", {}))
+        self.get = self.enterContext(patch.object(stream_mod, "http_get", return_value={"error": 0, "data": {}}))
         self.result = {"error": 0, "data": {
             "rtmp_url": "https://cdn.invalid", "rtmp_live": "stream.flv", "rate": 0,
             "multirates": [{"rate": 0, "name": "原画"}, {"rate": 4, "name": "蓝光4M"}]}}
-        self.post = self.enterContext(patch.object(douyu, "http_post", return_value=self.result))
+        self.post = self.enterContext(patch.object(stream_mod, "http_post", return_value=self.result))
 
     def test_room_cookie_and_device_reach_official_calls_only(self):
         for uid in ("alice", "bob"):
