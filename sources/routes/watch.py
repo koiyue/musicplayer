@@ -282,65 +282,7 @@ class WatchRoutes:
     def _post_api_watch_create(self, path, parsed, body):
         scope = body.get("scope")
         if scope == "kook":
-            # KOOK 持久房间: 仅在注册时选择延迟最低的允许节点创建并持久化
-            payload = {
-                "nickname": body.get("nickname") or "",
-                "roomName": body.get("roomName") or body.get("nickname") or "",
-                "roomCode": body.get("roomCode") or "",
-                "password": body.get("password") or "",
-                "memberLimit": body.get("memberLimit", 0),
-                "mediaMode": body.get("mediaMode") or "all",
-            }
-            dev_owner_tok = S._device_kook_owner_token()
-            if dev_owner_tok:
-                payload["ownerToken"] = dev_owner_tok
-            cookies = S._collect_shareable_cookies()
-            cookies, cookie_meta = S._select_room_cookies(cookies, {})
-            if cookies:
-                nonce = secrets.token_urlsafe(16)
-                try:
-                    payload["cookieEnvelope"] = watch_relay.seal_wire("create|" + nonce, cookies)
-                    payload["cookieNonce"] = nonce
-                except ValueError:
-                    cookies = {}
-            try:
-                node, latency_ms = S._select_register_relay(body.get("nodeId"))
-                status, out = S._relay_json_request(
-                    "POST", "/api/watch/kook/create", payload, timeout=10, relay_url=node["url"])
-            except (ConnectionResetError, http.client.RemoteDisconnected) as e:
-                return self._send(502, {
-                    "ok": False,
-                    "error": "服务器断开了持久房间创建连接（请确认已将最新 watch_relay.py 上传到服务器并重启）：" + str(e),
-                })
-            except (OSError, http.client.HTTPException, ValueError) as e:
-                return self._send(502, {"ok": False, "error": "无法连接持久房间服务器：" + str(e)})
-            if status == 404:
-                return self._send(502, {
-                    "ok": False,
-                    "error": "服务器暂不支持 KOOK 持久房间接口，请将最新版 watch_relay.py 上传到服务器并重启",
-                })
-            if status != 200 or not out.get("ok"):
-                return self._send(status if status >= 400 else 400, out)
-            owner_token = out.pop("ownerToken", "")
-            if owner_token and out.get("roomId"):
-                S._kook_save_owner_token(out["roomId"], owner_token)
-            code = out.get("code") or ""
-            ksid = out.get("sessionId") or ""
-            if code and ksid:
-                cookies = S._kook_confirmed_cookies(out, cookies)
-                with S._watch_kook_lock:
-                    S._watch_kook_cookies[ksid] = {
-                        "code": code,
-                        "roomId": str(out.get("roomId") or ""),
-                        "relayUrl": str(node.get("url") or ""),
-                        "cookies": cookies,
-                    }
-                out["relayUrl"] = "relay://%s/%s" % (node["id"], code)
-                out["nodeId"] = node["id"]
-                out["nodeName"] = node["name"]
-                out["latencyMs"] = latency_ms
-                S._watch_cookie_meta_save(out.get("roomId"), cookie_meta)
-            return self._send(200, out)
+            return self._create_kook_room(body)
         native_ips = body.get("lanIps") if S.MOBILE_UI else None
         server_room = scope == "server"
         if isinstance(native_ips, list):
@@ -377,6 +319,68 @@ class WatchRoutes:
                 return self._send(503, {"error": "无法在手机的 Wi-Fi 地址上启动房间，请重新连接 Wi-Fi 后重试"})
             out["sessionId"] = S._watch_public_id(sid, create=True)
             out["lanUrls"] = urls
+        return self._send(200, out)
+
+    def _create_kook_room(self, body):
+        """注册持久 KOOK 房间: 选延迟最低的中继节点创建并保存房主令牌与 cookie."""
+        # KOOK 持久房间: 仅在注册时选择延迟最低的允许节点创建并持久化
+        payload = {
+            "nickname": body.get("nickname") or "",
+            "roomName": body.get("roomName") or body.get("nickname") or "",
+            "roomCode": body.get("roomCode") or "",
+            "password": body.get("password") or "",
+            "memberLimit": body.get("memberLimit", 0),
+            "mediaMode": body.get("mediaMode") or "all",
+        }
+        dev_owner_tok = S._device_kook_owner_token()
+        if dev_owner_tok:
+            payload["ownerToken"] = dev_owner_tok
+        cookies = S._collect_shareable_cookies()
+        cookies, cookie_meta = S._select_room_cookies(cookies, {})
+        if cookies:
+            nonce = secrets.token_urlsafe(16)
+            try:
+                payload["cookieEnvelope"] = watch_relay.seal_wire("create|" + nonce, cookies)
+                payload["cookieNonce"] = nonce
+            except ValueError:
+                cookies = {}
+        try:
+            node, latency_ms = S._select_register_relay(body.get("nodeId"))
+            status, out = S._relay_json_request(
+                "POST", "/api/watch/kook/create", payload, timeout=10, relay_url=node["url"])
+        except (ConnectionResetError, http.client.RemoteDisconnected) as e:
+            return self._send(502, {
+                "ok": False,
+                "error": "服务器断开了持久房间创建连接（请确认已将最新 watch_relay.py 上传到服务器并重启）：" + str(e),
+            })
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            return self._send(502, {"ok": False, "error": "无法连接持久房间服务器：" + str(e)})
+        if status == 404:
+            return self._send(502, {
+                "ok": False,
+                "error": "服务器暂不支持 KOOK 持久房间接口，请将最新版 watch_relay.py 上传到服务器并重启",
+            })
+        if status != 200 or not out.get("ok"):
+            return self._send(status if status >= 400 else 400, out)
+        owner_token = out.pop("ownerToken", "")
+        if owner_token and out.get("roomId"):
+            S._kook_save_owner_token(out["roomId"], owner_token)
+        code = out.get("code") or ""
+        ksid = out.get("sessionId") or ""
+        if code and ksid:
+            cookies = S._kook_confirmed_cookies(out, cookies)
+            with S._watch_kook_lock:
+                S._watch_kook_cookies[ksid] = {
+                    "code": code,
+                    "roomId": str(out.get("roomId") or ""),
+                    "relayUrl": str(node.get("url") or ""),
+                    "cookies": cookies,
+                }
+            out["relayUrl"] = "relay://%s/%s" % (node["id"], code)
+            out["nodeId"] = node["id"]
+            out["nodeName"] = node["name"]
+            out["latencyMs"] = latency_ms
+            S._watch_cookie_meta_save(out.get("roomId"), cookie_meta)
         return self._send(200, out)
 
     def _post_api_watch_host_restore(self, path, parsed, body):
