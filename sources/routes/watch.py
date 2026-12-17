@@ -1,11 +1,6 @@
 # -*- coding: utf-8 -*-
 """一起看相关路由"""
-from sources import bilibili
 from sources import common
-from sources import douyin
-from sources import migu
-from sources import netease
-from sources import qq
 from sources import secure_store
 from sources import watch
 from sources import watch_relay
@@ -131,7 +126,7 @@ class WatchRoutes:
         song = (state.get("state") or {}).get("song") if state.get("ok") else None
         if not song or song.get("source") != "bilibili" or str(song.get("id")) != g("id"):
             return self._send(403, {"error": "资源不属于当前一起看房间"})
-        return self._send(200, bilibili.get_playlist(g("id")))
+        return self._send(200, S.SRC["bilibili"].get_playlist(g("id")))
 
     def _get_api_watch_relays_status(self, path, parsed, qs, g):
         if g("reload") == "1":
@@ -813,8 +808,8 @@ class WatchRoutes:
         qn_q = (qs.get("qn") or [""])[0]
         """当房主无法给出直链时, 尝试由成员本机音源直接解析公网流."""
         src_mod = S.SRC.get(source_q)
-        allowed_mods = (bilibili, douyin) if kind_str == "video" else (netease, qq, migu, bilibili, douyin)
-        if src_mod not in allowed_mods or not id_q:
+        allowed_names = ("bilibili", "douyin") if kind_str == "video" else ("netease", "qq", "migu", "bilibili", "douyin")
+        if src_mod is None or getattr(src_mod, "name", "") not in allowed_names or not id_q:
             return None
         extra_local = {}
         extra_raw = (qs.get("extra") or [""])[0]

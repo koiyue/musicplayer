@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """搜索 / 设置 / 外观 / 队列 / 下载 / 本地与云歌单路由"""
 from concurrent.futures import ThreadPoolExecutor
-from sources import bilibili
+from sources.providers.bilibili.discover import hot_search, search_discover
 from sources import common
 from sources import updater
 from sources.providers.registry import registry
@@ -243,8 +243,8 @@ class LibraryRoutes:
         try:
             if source == "bilibili":
                 with ThreadPoolExecutor(max_workers=2) as pool:
-                    f_hot = pool.submit(bilibili.hot_search, 20, force)
-                    f_disc = pool.submit(bilibili.search_discover, 12, force)
+                    f_hot = pool.submit(hot_search, 20, force)
+                    f_disc = pool.submit(search_discover, 12, force)
                     try:
                         items = (f_hot.result(timeout=8) or {}).get("items") or []
                     except Exception:
