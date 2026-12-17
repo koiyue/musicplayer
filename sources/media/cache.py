@@ -276,86 +276,103 @@ class MediaDiskCache:
                 else:
                     owner = False
             if not owner:
-                ev.wait(timeout=35)
-                with entry.lock:
-                    if idx in entry.chunks and os.path.isfile(entry.chunk_path(idx)):
-                        entry.last_used = time.monotonic()
-                        return True, None
-                    err = entry.errors.get(idx)
-                    if err is not None:
-                        return False, err
-                    if entry.non_rangeable:
-                        return False, None
+                res = self._await_chunk(entry, idx, ev)
+                if res is not None:
+                    return res
                 # 极罕见: 前驱已退出但未落盘也无错误, 重新尝试一次
                 continue
 
             # 本线程负责向上游拉取 [start, end]
-            err_result = None
             try:
-                start = idx * CHUNK_SIZE
-                end = start + CHUNK_SIZE - 1
-                with entry.lock:
-                    if entry.total_size is not None:
-                        if start >= entry.total_size:
-                            err_result = (416, {"Content-Range": "bytes */%d" % entry.total_size}, b"")
-                            return False, err_result
-                        end = min(end, entry.total_size - 1)
-                status, headers, data = fetcher(start, end)
-                ctype = (headers.get("Content-Type") or "").strip()
-                if idx == 0 and data:
-                    ctype = sniff_media_type(ctype, data)
-                if status == 206:
-                    cr = parse_content_range(headers.get("Content-Range"))
-                    if not cr or cr[0] != start or not data:
-                        with entry.lock:
-                            entry.non_rangeable = True
-                        return False, None
-                    _, _, total = cr
-                    n = self._write_chunk_file(entry, idx, data)
-                    with entry.lock:
-                        if entry.total_size is None:
-                            entry.total_size = total
-                        if ctype and (not entry.content_type or ctype.lower().startswith(("audio/", "video/"))):
-                            entry.content_type = ctype
-                        entry.chunks[idx] = n
-                        entry.errors.pop(idx, None)
-                        entry.last_used = time.monotonic()
-                    self._maybe_prune(entry.key_hash)
-                    return True, None
-                if status == 200 and idx == 0 and data and len(data) <= SMALL_FULL_LIMIT:
-                    # 某些小音频上游忽略 Range 直接返回 200 全文: 直接切块落盘
-                    total = len(data)
-                    written = {}
-                    for off in range(0, total, CHUNK_SIZE):
-                        c_idx = off // CHUNK_SIZE
-                        written[c_idx] = self._write_chunk_file(entry, c_idx, data[off:off + CHUNK_SIZE])
-                    with entry.lock:
-                        entry.total_size = total
-                        if ctype:
-                            entry.content_type = ctype
-                        entry.chunks.update(written)
-                        entry.last_used = time.monotonic()
-                    self._maybe_prune(entry.key_hash)
-                    return True, None
-                if status == 200:
-                    # 大文件不支持 206 Range: 标记回退直通流
-                    with entry.lock:
-                        entry.non_rangeable = True
-                    return False, None
-                err_result = (status, headers, data or b"")
-                with entry.lock:
-                    entry.errors[idx] = err_result
-                return False, err_result
-            except Exception as exc:
-                err_result = (502, {"Content-Type": "application/json; charset=utf-8"},
-                              ('{"error":"上游分块拉取失败: %s"}' % str(exc).replace('"', "'")).encode("utf-8"))
-                with entry.lock:
-                    entry.errors[idx] = err_result
-                return False, err_result
+                return self._fetch_chunk(entry, idx, fetcher)
             finally:
                 with entry.lock:
                     entry.inflight.pop(idx, None)
                     ev.set()
+
+    def _await_chunk(self, entry, idx, ev):
+        """等待他线程拉取第 idx 块; 返回 (ok, err) 或 None(需重试)."""
+        ev.wait(timeout=35)
+        with entry.lock:
+            if idx in entry.chunks and os.path.isfile(entry.chunk_path(idx)):
+                entry.last_used = time.monotonic()
+                return True, None
+            err = entry.errors.get(idx)
+            if err is not None:
+                return False, err
+            if entry.non_rangeable:
+                return False, None
+        return None
+
+    def _fetch_chunk(self, entry, idx, fetcher):
+        """向上游拉取第 idx 块并落盘, 返回 (ok, err_tuple_or_None)."""
+        try:
+            start = idx * CHUNK_SIZE
+            end = start + CHUNK_SIZE - 1
+            with entry.lock:
+                if entry.total_size is not None:
+                    if start >= entry.total_size:
+                        return False, (416, {"Content-Range": "bytes */%d" % entry.total_size}, b"")
+                    end = min(end, entry.total_size - 1)
+            status, headers, data = fetcher(start, end)
+            ctype = (headers.get("Content-Type") or "").strip()
+            if idx == 0 and data:
+                ctype = sniff_media_type(ctype, data)
+            if status == 206:
+                return self._store_partial(entry, idx, start, headers, data, ctype)
+            if status == 200 and idx == 0 and data and len(data) <= SMALL_FULL_LIMIT:
+                return self._store_full_small(entry, data, ctype)
+            if status == 200:
+                # 大文件不支持 206 Range: 标记回退直通流
+                with entry.lock:
+                    entry.non_rangeable = True
+                return False, None
+            err_result = (status, headers, data or b"")
+            with entry.lock:
+                entry.errors[idx] = err_result
+            return False, err_result
+        except Exception as exc:
+            err_result = (502, {"Content-Type": "application/json; charset=utf-8"},
+                          ('{"error":"上游分块拉取失败: %s"}' % str(exc).replace('"', "'")).encode("utf-8"))
+            with entry.lock:
+                entry.errors[idx] = err_result
+            return False, err_result
+
+    def _store_partial(self, entry, idx, start, headers, data, ctype):
+        """处理 206 响应: 校验 Content-Range 后落盘."""
+        cr = parse_content_range(headers.get("Content-Range"))
+        if not cr or cr[0] != start or not data:
+            with entry.lock:
+                entry.non_rangeable = True
+            return False, None
+        _, _, total = cr
+        n = self._write_chunk_file(entry, idx, data)
+        with entry.lock:
+            if entry.total_size is None:
+                entry.total_size = total
+            if ctype and (not entry.content_type or ctype.lower().startswith(("audio/", "video/"))):
+                entry.content_type = ctype
+            entry.chunks[idx] = n
+            entry.errors.pop(idx, None)
+            entry.last_used = time.monotonic()
+        self._maybe_prune(entry.key_hash)
+        return True, None
+
+    def _store_full_small(self, entry, data, ctype):
+        """某些小音频上游忽略 Range 直接返回 200 全文: 直接切块落盘."""
+        total = len(data)
+        written = {}
+        for off in range(0, total, CHUNK_SIZE):
+            c_idx = off // CHUNK_SIZE
+            written[c_idx] = self._write_chunk_file(entry, c_idx, data[off:off + CHUNK_SIZE])
+        with entry.lock:
+            entry.total_size = total
+            if ctype:
+                entry.content_type = ctype
+            entry.chunks.update(written)
+            entry.last_used = time.monotonic()
+        self._maybe_prune(entry.key_hash)
+        return True, None
 
     def _schedule_prefetch(self, entry, start_idx, fetcher):
         if entry.evicted or entry.non_rangeable or entry.total_size is None:
@@ -408,17 +425,9 @@ class MediaDiskCache:
 
         # 1) 首次访问时先探测目标分块获取 total_size 与 content_type
         if entry.total_size is None:
-            probe_idx = 0
-            if range_header:
-                m = _RANGE_RE.match(range_header.strip())
-                if m and m.group(1):
-                    probe_idx = int(m.group(1)) // CHUNK_SIZE
-            ok, err = self._ensure_chunk(entry, probe_idx, fetcher)
-            if not ok:
-                if entry.non_rangeable or err is None:
-                    return False
-                self._send_error(handler, err)
-                return True
+            done = self._probe_total(handler, entry, range_header, fetcher)
+            if done is not None:
+                return done
 
         total = entry.total_size
         if not total or total <= 0:
@@ -452,20 +461,7 @@ class MediaDiskCache:
             self._send_error(handler, err)
             return True
 
-        ctype = entry.content_type or ""
-        if not ctype.lower().startswith(("audio/", "video/")):
-            with entry.lock:
-                has_c0 = 0 in entry.chunks
-            if has_c0:
-                try:
-                    with open(entry.chunk_path(0), "rb") as f0:
-                        sniffed = sniff_media_type(ctype, f0.read(16))
-                    if sniffed:
-                        ctype = sniffed
-                        with entry.lock:
-                            entry.content_type = sniffed
-                except OSError:
-                    pass
+        ctype = self._sniff_ctype(entry)
         length = end - start + 1
         handler.send_response(code)
         handler.send_header("Content-Type", ctype or "application/octet-stream")
@@ -478,6 +474,64 @@ class MediaDiskCache:
         handler.end_headers()
 
         # 3) 按分块顺序从本地磁盘输出, 并持续推进预取窗口
+        self._stream_chunks(handler, entry, (start, end, first_idx, last_idx, length), fetcher, prefetch)
+        return True
+
+    def _probe_total(self, handler, entry, range_header, fetcher):
+        """探测目标分块以获取 total_size; 返回 None 表示可继续, 否则为 serve 应直接返回的值."""
+        probe_idx = 0
+        if range_header:
+            m = _RANGE_RE.match(range_header.strip())
+            if m and m.group(1):
+                probe_idx = int(m.group(1)) // CHUNK_SIZE
+        ok, err = self._ensure_chunk(entry, probe_idx, fetcher)
+        if ok:
+            return None
+        if entry.non_rangeable or err is None:
+            return False
+        self._send_error(handler, err)
+        return True
+
+    @staticmethod
+    def _sniff_ctype(entry):
+        """上游 Content-Type 不是音视频时, 用首块魔数纠正."""
+        ctype = entry.content_type or ""
+        if ctype.lower().startswith(("audio/", "video/")):
+            return ctype
+        with entry.lock:
+            has_c0 = 0 in entry.chunks
+        if has_c0:
+            try:
+                with open(entry.chunk_path(0), "rb") as f0:
+                    sniffed = sniff_media_type(ctype, f0.read(16))
+                if sniffed:
+                    ctype = sniffed
+                    with entry.lock:
+                        entry.content_type = sniffed
+            except OSError:
+                pass
+        return ctype
+
+    @staticmethod
+    def _copy_slice(handler, path, slice_start, want):
+        """把分块文件的一段写给客户端, 返回已写字节数."""
+        written = 0
+        with open(path, "rb") as f:
+            if slice_start:
+                f.seek(slice_start)
+            remain = want
+            while remain > 0:
+                buf = f.read(min(64 * 1024, remain))
+                if not buf:
+                    break
+                handler.wfile.write(buf)
+                remain -= len(buf)
+                written += len(buf)
+        return written
+
+    def _stream_chunks(self, handler, entry, span, fetcher, prefetch):
+        """按序输出 [start, end] 覆盖的分块; 中途失败则标记连接关闭."""
+        start, end, first_idx, last_idx, length = span
         written = 0
         try:
             for idx in range(first_idx, last_idx + 1):
@@ -488,33 +542,21 @@ class MediaDiskCache:
                     ok, _ = self._ensure_chunk(entry, idx, fetcher)
                     if not ok:
                         handler.close_connection = True
-                        return True
+                        return
                 chunk_start = idx * CHUNK_SIZE
                 slice_start = max(0, start - chunk_start)
                 slice_end = min(CHUNK_SIZE - 1, end - chunk_start)
-                want = slice_end - slice_start + 1
-                path = entry.chunk_path(idx)
                 try:
-                    with open(path, "rb") as f:
-                        if slice_start:
-                            f.seek(slice_start)
-                        remain = want
-                        while remain > 0:
-                            buf = f.read(min(64 * 1024, remain))
-                            if not buf:
-                                break
-                            handler.wfile.write(buf)
-                            remain -= len(buf)
-                            written += len(buf)
+                    written += self._copy_slice(handler, entry.chunk_path(idx), slice_start,
+                                                slice_end - slice_start + 1)
                 except FileNotFoundError:
                     handler.close_connection = True
-                    return True
+                    return
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             handler.close_connection = True
         else:
             if written < length:
                 handler.close_connection = True
-        return True
 
     @staticmethod
     def _send_error(handler, err):
