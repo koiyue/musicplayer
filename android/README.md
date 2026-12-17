@@ -78,7 +78,6 @@ sdk.dir=C\:\\Users\\<name>\\AppData\\Local\\Android\\Sdk
 | 抖音视频 | 支持 |
 | 系统媒体卡片 / 托盘 / 桌面歌词 | 不支持（依赖 Windows 原生 API） |
 | 原生扫码登录窗口 | 不支持（桌面版专属流程） |
-| 系统音频回环 ASR | 未启用（需要 pyaudiowpatch/torch，未打包） |
 | 后台/锁屏播放 | 目前跟随 Activity 生命周期，未实现前台服务 |
 
 ## 数据目录

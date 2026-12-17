@@ -523,7 +523,6 @@ window.MusicHubPlayer = {
     $("t-cur").textContent = "0:00";
     $("t-dur").textContent = "0:00";
     setPlayIcon(false, true);
-    stopAsr();
     desktopReset();
     mediaReset();
   },
@@ -4029,7 +4028,6 @@ function resetPlayerBar() {
   $("t-dur").textContent = "0:00";
   setPlayIcon(false);
   settings.pos = null;
-  stopAsr();
   desktopReset();
   mediaReset();
   saveSettings();
@@ -4381,7 +4379,6 @@ audio.addEventListener("timeupdate", () => {
   }
 });
 audio.addEventListener("seeked", () => {
-  if (asr.active) { asr.lines = []; asr.partial = ""; }  // 跳转后旧识别行时间轴失效, 从新位置重新积累
   desktopPush(true);
   mediaUpdatePosition();
   reportBiliHistory({ force: true });
@@ -7114,7 +7111,6 @@ async function loadLyrics(s) {
   const inner = $("lo-lyric-inner");
   const seq = ++lyricLoadSeq;
   const key = s ? songKey(s) : "";
-  if (asr.active && asr.key !== key) stopAsr();  // 切歌即停实时识别
   if (desktopLyrics.enabled && s && desktopLyrics.key !== key) desktopBeginSong(s);
   if (desktopLyrics.enabled && s && desktopLyrics.key === key) {
     desktopLyrics.status = desktopStatusFor(s);
@@ -7127,7 +7123,7 @@ async function loadLyrics(s) {
     return;
   }
   if (s.source === "bilibili") {
-    // B站视频: 官方/AI字幕优先, 无字幕时系统音频回环实时识别兜底
+    // B站视频: 仅官方/AI 字幕, 无字幕显示「无字幕」
     loadVideoSubtitle(s, seq);
     return;
   }
@@ -7168,68 +7164,8 @@ async function loadLyrics(s) {
 }
 
 // ---------------- B站视频字幕: 仅官方/AI 字幕, 无字幕显示「无字幕」 ----------------
-const asr = { active: false, key: "", seq: 0, lines: [], partial: "", timer: null };
-
-// 服务端识别段带墙钟时间戳: 距识别 N 秒前的句子 ≈ 播放进度 currentTime - N
-function asrMapTime(segT) {
-  return Math.max(0, (audio.currentTime || 0) - Math.max(0, Date.now() / 1000 - segT));
-}
-function asrApply() {
-  const s = curSong();
-  if (!asr.active || !s || songKey(s) !== asr.key) return;
-  const lines = asr.lines.slice();
-  // 连续讲话时 Vosk 迟迟不定稿, 必须把 partial 作为当前行, 否则桌面歌词长期空白
-  if (asr.partial) lines.push({ t: Math.max(0, (audio.currentTime || 0) - 0.1), text: asr.partial });
-  lines.sort((a, b) => a.t - b.t);
-  if (desktopLyrics.enabled) desktopSetLines(s, lines, "ready");
-  if (lyricOpen) renderLyric(lines);
-}
-async function asrTick() {
-  const s = curSong();
-  if (!asr.active || !s || songKey(s) !== asr.key) return;
-  if (!desktopLyrics.enabled && !lyricOpen) { stopAsr(); return; }  // 无人消费即停
-  try {
-    const j = await api("/api/asr/poll?after=" + asr.seq);
-    if (!asr.active || curSong() !== s) return;
-    asr.seq = j.seq || asr.seq;
-    const newPartial = audio.paused ? "" : (j.partial || "");
-    let changed = newPartial !== asr.partial;
-    asr.partial = newPartial;
-    if (!audio.paused && (j.segments || []).length) {
-      for (const seg of j.segments) asr.lines.push({ t: asrMapTime(seg.t), text: seg.text });
-      if (asr.lines.length > 300) asr.lines = asr.lines.slice(-300);
-      changed = true;
-    }
-    if (changed) asrApply();
-    if (j.error) { stopAsr(); toast("实时识别失败: " + j.error, 3000); }
-    else if (j.running === false) { stopAsr(); }
-  } catch (e) {}
-}
-async function startAsr(s) {
-  stopAsr();
-  try {
-    const r = await fetch("/api/asr/start", { method: "POST",
-      headers: { "Content-Type": "application/json" }, body: "{}" });
-    const j = await r.json();
-    if (j.error) { toast("实时字幕不可用: " + j.error, 3200); return; }
-  } catch (e) { return; }
-  asr.active = true; asr.key = songKey(s); asr.seq = 0; asr.lines = [];
-  asr.timer = setInterval(asrTick, 1200);
-  toast("该视频无字幕, 已开启语音实时识别", 2600);
-}
-function stopAsr() {
-  if (asr.timer) { clearInterval(asr.timer); asr.timer = null; }
-  if (asr.active) {
-    asr.active = false;
-    fetch("/api/asr/stop", { method: "POST",
-      headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
-  }
-  asr.lines = []; asr.seq = 0; asr.key = ""; asr.partial = "";
-}
 async function loadVideoSubtitle(s, seq) {
   const key = songKey(s);
-  // 已放弃 ASR/系统实时字幕: 无官方字幕时只显示「无字幕」
-  stopAsr();
   if (lyricCache.has(key)) {
     const cached = lyricCache.get(key) || [];
     if (seq !== lyricLoadSeq || curSong() !== s) return;

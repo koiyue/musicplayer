@@ -27,7 +27,6 @@ from .providers import netease as _reg_netease, qq as _reg_qq, migu as _reg_migu
 from .core import common, secure_store
 from . import watch_relay
 from .room import watch_state as watch
-from .media import asr
 from .room import discovery
 from .media import cache as media_cache
 from .update import updater
@@ -547,7 +546,6 @@ class Handler(AccountRoutes, BilibiliRoutes, DouyinRoutes, DouyuRoutes, LibraryR
         '/api/stream': '_get_api_stream',
         '/api/lyrics': '_get_api_lyrics',
         '/api/subtitle': '_get_api_subtitle',
-        '/api/asr/poll': '_get_api_asr_poll',
         '/api/queue': '_get_api_queue',
         '/api/settings': '_get_api_settings',
         '/api/appearance': '_get_api_appearance',
@@ -629,9 +627,6 @@ class Handler(AccountRoutes, BilibiliRoutes, DouyinRoutes, DouyuRoutes, LibraryR
 
     def _get_api_subtitle(self, path, parsed, qs, g):
         return self._subtitle_api(g)
-
-    def _get_api_asr_poll(self, path, parsed, qs, g):
-        return self._send(200, asr.poll(g("after")))
 
     def _get_api_localplaylist(self, path, parsed, qs, g):
         with _pl_lock:
@@ -744,11 +739,6 @@ class Handler(AccountRoutes, BilibiliRoutes, DouyinRoutes, DouyuRoutes, LibraryR
             return self._send(404, b"", "text/plain")
         if path.startswith("/api/watch/peer/"):
             return self._watch_peer(path, urllib.parse.parse_qs(parsed.query))
-        # ASR 控制接口无请求体, 放在 JSON 体校验之前
-        if path == "/api/asr/start":
-            return self._send(200, asr.start())
-        if path == "/api/asr/stop":
-            return self._send(200, asr.stop())
         if path == "/api/room/close":
             return self._send(200, _room_close())
         # 自定义皮肤以原始二进制上传，避免把视频编码成巨大的 JSON/Data URL。

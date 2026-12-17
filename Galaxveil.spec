@@ -10,7 +10,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['torch', 'torchaudio', 'torchvision', 'funasr', 'pandas', 'scipy', 'matplotlib', 'sklearn', 'sympy', 'numba', 'llvmlite', 'PyQt5', 'PyQt6', 'gi', 'tkinter', 'pygame', 'IPython', 'jupyter', 'notebook', 'pytest', 'yaml', 'sphinx', 'cryptography', 'setuptools', 'charset_normalizer', 'markupsafe'],
+    excludes=['torch', 'torchaudio', 'torchvision', 'pandas', 'scipy', 'matplotlib', 'sklearn', 'sympy', 'numba', 'llvmlite', 'PyQt5', 'PyQt6', 'gi', 'tkinter', 'pygame', 'IPython', 'jupyter', 'notebook', 'pytest', 'yaml', 'sphinx', 'cryptography', 'setuptools', 'charset_normalizer', 'markupsafe'],
     noarchive=False,
     optimize=0,
 )
