@@ -3870,6 +3870,778 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     # ---------- 路由 ----------
+    _GET_ROUTES = {
+        '/api/room/local': '_get_api_room_local',
+        '/api/room/status': '_get_api_room_status',
+        '/api/room/grant': '_get_api_room_grant',
+        '/api/room/proposals': '_get_api_room_proposals',
+        '/api/room/state': '_get_api_room_state',
+        '/api/watch/session': '_get_api_watch_session',
+        '/api/watch/nickname': '_get_api_watch_nickname',
+        '/api/watch/last-room': '_get_api_watch_last_room',
+        '/api/watch/rooms': '_get_api_watch_rooms',
+        '/api/watch/events': '_get_api_watch_events',
+        '/api/watch/kook/metadata': '_get_api_watch_kook_metadata',
+        '/api/watch/media-grant': '_get_api_watch_media_grant',
+        '/api/watch/search': '_get_api_watch_search',
+        '/api/watch/metadata': '_get_api_watch_metadata',
+        '/api/watch/parts': '_get_api_watch_parts',
+        '/api/douyin/resolve': '_get_api_douyin_resolve',
+        '/api/douyin/status': '_get_api_douyin_status',
+        '/api/douyin/history': '_get_api_douyin_history',
+        '/api/douyin/feed': '_get_api_douyin_feed',
+        '/api/douyin/comments': '_get_api_douyin_comments',
+        '/api/douyin/qr': '_get_api_douyin_qr',
+        '/api/douyin/poll': '_get_api_douyin_poll',
+        '/api/sources': '_get_api_sources',
+        '/api/version': '_get_api_version',
+        '/api/watch/relays/status': '_get_api_watch_relays_status',
+        '/api/update/check': '_get_api_update_check',
+        '/api/update/progress': '_get_api_update_progress',
+        '/api/room/discovery': '_get_api_room_discovery',
+        '/api/room/discovery/status': '_get_api_room_discovery_status',
+        '/api/fonts': '_get_api_fonts',
+        '/api/search/history': '_get_api_search_history',
+        '/api/search/hot': '_get_api_search_hot',
+        '/api/search': '_get_api_search',
+        '/api/recommend': '_get_api_recommend',
+        '/api/home': '_get_api_home',
+        '/api/playlist': '_get_api_playlist',
+        '/api/mylists': '_get_api_mylists',
+        '/api/stream': '_get_api_stream',
+        '/api/lyrics': '_get_api_lyrics',
+        '/api/subtitle': '_get_api_subtitle',
+        '/api/asr/poll': '_get_api_asr_poll',
+        '/api/queue': '_get_api_queue',
+        '/api/settings': '_get_api_settings',
+        '/api/appearance': '_get_api_appearance',
+        '/api/locallists': '_get_api_locallists',
+        '/api/localplaylist': '_get_api_localplaylist',
+        '/api/downloads': '_get_api_downloads',
+        '/api/dl/tasks': '_get_api_dl_tasks',
+        '/file': '_get_file',
+        '/proxy': '_get_proxy',
+        '/imgproxy': '_get_imgproxy',
+        '/skin': '_get_skin',
+        '/api/netease/status': '_get_api_netease_status',
+        '/api/netease/qr': '_get_api_netease_qr',
+        '/api/netease/poll': '_get_api_netease_poll',
+        '/api/qq/status': '_get_api_qq_status',
+        '/api/bili/status': '_get_api_bili_status',
+        '/api/bili/history': '_get_api_bili_history',
+        '/api/bili/history/shadow': '_get_api_bili_history_shadow',
+        '/api/bili/qr': '_get_api_bili_qr',
+        '/api/bili/poll': '_get_api_bili_poll',
+        '/api/bili/emotes': '_get_api_bili_emotes',
+        '/api/bili/emotes/resolve': '_get_api_bili_emotes_resolve',
+        '/api/bili/bangumi/list': '_get_api_bili_bangumi_list',
+        '/api/bili/bangumi/search': '_get_api_bili_bangumi_list',
+        '/api/bili/bangumi/episodes': '_get_api_bili_bangumi_list',
+        '/api/bili/playinfo': '_get_api_bili_playinfo',
+        '/api/bili/danmaku': '_get_api_bili_danmaku',
+        '/api/bili/recommend': '_get_api_bili_recommend',
+        '/api/bili/stats': '_get_api_bili_stats',
+        '/api/bili/comments': '_get_api_bili_comments',
+        '/api/bili/cmt_replies': '_get_api_bili_cmt_replies',
+        '/api/bili/up_profile': '_get_api_bili_up_profile',
+        '/api/bili/up_videos': '_get_api_bili_up_videos',
+        '/api/bili/live/areas': '_get_api_bili_live_areas',
+        '/api/bili/live/list': '_get_api_bili_live_list',
+        '/api/bili/live/search': '_get_api_bili_live_search',
+        '/api/bili/live/info': '_get_api_bili_live_info',
+        '/api/bili/live/manifest': '_get_api_bili_live_manifest',
+        '/api/bili/live/seg': '_get_api_bili_live_seg',
+        '/api/bili/live/danmaku': '_get_api_bili_live_danmaku',
+        '/api/bili/live/danmaku/close': '_get_api_bili_live_danmaku_close',
+        '/api/douyu/status': '_get_api_douyu_status',
+        '/api/douyu/live/history': '_get_api_douyu_live_history',
+        '/api/douyu/live/areas': '_get_api_douyu_live_areas',
+        '/api/douyu/live/list': '_get_api_douyu_live_list',
+        '/api/douyu/live/search': '_get_api_douyu_live_search',
+        '/api/douyu/live/info': '_get_api_douyu_live_info',
+        '/api/douyu/live/stream': '_get_api_douyu_live_stream',
+        '/api/douyu/live/flv': '_get_api_douyu_live_flv',
+        '/api/douyu/live/danmaku': '_get_api_douyu_live_danmaku',
+        '/api/douyu/live/danmaku/close': '_get_api_douyu_live_danmaku_close',
+    }
+
+    def _get_api_room_local(self, path, parsed, qs, g):
+        try:
+            out = _room_local(g("reset", "0") == "1")
+        except Exception as e:
+            return self._send(500, {"ok": False, "error": str(e)})
+        return self._send(200 if out.get("ok") else 500, out)
+
+    def _get_api_room_status(self, path, parsed, qs, g):
+        return self._send(200, _room_status())
+
+    def _get_api_room_grant(self, path, parsed, qs, g):
+        try:
+            slot = int(g("slot", "1") or 1)
+        except ValueError:
+            slot = 0
+        out = _room_grant_slot(slot)
+        return self._send(200 if out.get("ok") else 400, out)
+
+    def _get_api_room_proposals(self, path, parsed, qs, g):
+        try:
+            since = int(g("since", "0") or 0)
+        except ValueError:
+            since = 0
+        return self._send(200, _room_proposals(since, g("wait", "0")))
+
+    def _get_api_room_state(self, path, parsed, qs, g):
+        return self._send(200, _room_debug_state())
+
+    def _get_api_watch_session(self, path, parsed, qs, g):
+        sid = g("session")
+        return self._send(200, WATCH.status(_watch_private_id(sid)))
+
+    def _get_api_watch_nickname(self, path, parsed, qs, g):
+        try:
+            return self._send(200, {"nickname": _watch_client_nickname()}, extra={"Cache-Control": "no-store"})
+        except OSError:
+            return self._send(500, {"error": "无法读取本地昵称"})
+
+    def _get_api_watch_last_room(self, path, parsed, qs, g):
+        saved = secure_store.load_json(WATCH_LAST_ROOM_FILE)
+        return self._send(200, {"room": saved or None}, extra={"Cache-Control": "no-store"})
+
+    def _get_api_watch_rooms(self, path, parsed, qs, g):
+        source = g("source")
+        if source not in ("lan", "server"):
+            return self._send(400, {"error": "房间来源无效"})
+        return self._send(200, _watch_directory(source))
+
+    def _get_api_watch_events(self, path, parsed, qs, g):
+        sid = g("session")
+        try:
+            since = int(g("since", "0") or 0)
+        except ValueError:
+            since = 0
+        try:
+            wait = float(g("wait", "0") or 0)
+        except ValueError:
+            wait = 0.0
+        return self._send(200, WATCH.poll(_watch_private_id(sid), since, wait, keepalive=g("keepalive") == "1"))
+
+    def _get_api_watch_kook_metadata(self, path, parsed, qs, g):
+        ksid = g("session")
+        with _watch_kook_lock:
+            has_kook = ksid in _watch_kook_cookies
+        if not has_kook:
+            return self._send(403, {"ok": False, "error": "持久房间会话无效"})
+        source = SRC.get(g("source"))
+        if not source:
+            return self._send(400, {"ok": False, "error": "不支持的音源"})
+        extra_m = {}
+        if g("cid"):
+            extra_m["cid"] = int(g("cid")) if g("cid").isdigit() else g("cid")
+        if g("ep_id"):
+            extra_m["ep_id"] = int(g("ep_id")) if g("ep_id").isdigit() else g("ep_id")
+        song_m = {"source": g("source"), "id": g("id"), "extra": extra_m}
+        try:
+            with _use_kook_cookies(ksid):
+                kind = g("kind")
+                r = _watch_meta_basic(source, kind, song_m, g, kook=True)
+                if r:
+                    return self._send(*r)
+        except Exception as e:
+            return self._send(502, {"ok": False, "error": str(e)})
+        return self._send(400, {"ok": False, "error": "不支持的元数据"})
+
+    def _get_api_watch_media_grant(self, path, parsed, qs, g):
+        sid = g("session")
+        out = _watch_grant(sid)
+        if out.get("ok"):
+            _watch_public_media_key(sid, out["mediaKey"])
+        return self._send(200, out)
+
+    def _get_api_watch_search(self, path, parsed, qs, g):
+        state = WATCH.status(_watch_private_id(g("session")))
+        if not state.get("ok"):
+            return self._send(403, {"ok": False, "error": "会话无效"})
+        source = SRC.get(g("source"))
+        if _sname(source) not in ("bilibili", "douyin"):
+            return self._send(400, {"ok": False, "error": "不支持的音源"})
+        try:
+            out = source.search(g("keyword"), limit=min(30, int(g("limit", "20") or 20)), page=1)
+            out["songs"] = [watch.public_song(s) for s in out.get("songs") or []]
+            return self._send(200, out)
+        except Exception as e:
+            return self._send(502, {"ok": False, "error": str(e)})
+
+    def _get_api_watch_metadata(self, path, parsed, qs, g):
+        out = WATCH.media_song(_watch_private_id(g("session")), g("source"), g("id"), g("cid"))
+        if not out:
+            return self._send(403, {"ok": False, "error": "资源不属于当前一起看房间"})
+        source = SRC.get(g("source"))
+        try:
+            kind = g("kind")
+            r = _watch_meta_basic(source, kind, out, g)
+            if r:
+                return self._send(*r)
+            if _watch_meta_is_stream(kind, source):
+                return self._send(*_watch_meta_stream(source, kind, out, g))
+        except Exception as e:
+            return self._send(502, {"ok": False, "error": str(e)})
+        return self._send(400, {"ok": False, "error": "不支持的元数据"})
+
+    def _get_api_watch_parts(self, path, parsed, qs, g):
+        state = WATCH.status(_watch_private_id(g("session")))
+        song = (state.get("state") or {}).get("song") if state.get("ok") else None
+        if not song or song.get("source") != "bilibili" or str(song.get("id")) != g("id"):
+            return self._send(403, {"error": "资源不属于当前一起看房间"})
+        return self._send(200, bilibili.get_playlist(g("id")))
+
+    def _get_api_douyin_resolve(self, path, parsed, qs, g):
+        return self._send(200, douyin.resolve_share(g("text") or g("url") or ""))
+
+    def _get_api_douyin_status(self, path, parsed, qs, g):
+        return self._send(200, douyin.status())
+
+    def _get_api_douyin_history(self, path, parsed, qs, g):
+        try:
+            return self._send(200, douyin.history(int(g("limit", "30") or 30)))
+        except Exception as e:
+            return self._send(200, {"songs": [], "error": str(e)})
+
+    def _get_api_douyin_feed(self, path, parsed, qs, g):
+        try:
+            return self._send(200, douyin.feed_page(
+                int(g("limit", "20") or 20), int(g("index", "1") or 1)))
+        except Exception as e:
+            return self._send(200, {"songs": [], "has_more": False, "error": str(e)})
+
+    def _get_api_douyin_comments(self, path, parsed, qs, g):
+        try:
+            return self._send(200, douyin.comments(
+                g("id") or "", g("cursor") or 0, g("count") or 20))
+        except Exception as e:
+            return self._send(200, {"comments": [], "cursor": 0,
+                                    "has_more": False, "total": 0, "error": str(e)})
+
+    def _get_api_douyin_qr(self, path, parsed, qs, g):
+        return self._send(200, {"code": 0, "message": "扫码登录在桌面客户端内运行；浏览器模式请使用应用内登录或粘贴 Cookie"})
+
+    def _get_api_douyin_poll(self, path, parsed, qs, g):
+        return self._send(200, {"code": 0, "message": "扫码状态由桌面客户端监控"})
+
+    def _get_api_sources(self, path, parsed, qs, g):
+        return self._send(200, {"sources": list(SRC.keys())})
+
+    def _get_api_version(self, path, parsed, qs, g):
+        from .version import VERSION
+        return self._send(200, {"version": VERSION, "platform": "android" if MOBILE_UI else "desktop"})
+
+    def _get_api_watch_relays_status(self, path, parsed, qs, g):
+        if g("reload") == "1":
+            _reload_relays()
+        return self._send(200, _get_relays_status(probe=(g("probe") == "1")))
+
+    def _get_api_update_check(self, path, parsed, qs, g):
+        from .version import VERSION
+        plat = "android" if MOBILE_UI else "desktop"
+        return self._send(200, updater.check_update(VERSION, platform_name=plat, force=(g("force") == "1")))
+
+    def _get_api_update_progress(self, path, parsed, qs, g):
+        return self._send(200, updater.get_download_progress())
+
+    def _get_api_room_discovery(self, path, parsed, qs, g):
+        try:
+            since = int(g("since", "0") or 0)
+        except ValueError:
+            since = 0
+        return self._send(200, discovery.events(since))
+
+    def _get_api_room_discovery_status(self, path, parsed, qs, g):
+        return self._send(200, discovery.status())
+
+    def _get_api_fonts(self, path, parsed, qs, g):
+        return self._send(200, {"families": list(FONT_FAMILIES),
+                                "lyrics_min": 16, "lyrics_max": 72})
+
+    def _get_api_search_history(self, path, parsed, qs, g):
+        return self._send(200, {"items": _load_search_history()})
+
+    def _get_api_search_hot(self, path, parsed, qs, g):
+        return self._hot_search(g)
+
+    def _get_api_search(self, path, parsed, qs, g):
+        return self._search(g)
+
+    def _get_api_recommend(self, path, parsed, qs, g):
+        return self._recommend(g)
+
+    def _get_api_home(self, path, parsed, qs, g):
+        return self._home(g)
+
+    def _get_api_playlist(self, path, parsed, qs, g):
+        return self._playlist(g)
+
+    def _get_api_mylists(self, path, parsed, qs, g):
+        return self._mylists(g)
+
+    def _get_api_stream(self, path, parsed, qs, g):
+        return self._stream_api(g)
+
+    def _get_api_lyrics(self, path, parsed, qs, g):
+        return self._lyrics_api(g)
+
+    def _get_api_subtitle(self, path, parsed, qs, g):
+        return self._subtitle_api(g)
+
+    def _get_api_asr_poll(self, path, parsed, qs, g):
+        return self._send(200, asr.poll(g("after")))
+
+    def _get_api_queue(self, path, parsed, qs, g):
+        with _queue_lock:
+            return self._send(200, _load_queue())
+
+    def _get_api_settings(self, path, parsed, qs, g):
+        st = _load_settings()
+        st = dict(st)
+        if "appearance" in st:
+            st["appearance"] = _normalize_appearance(st.get("appearance"))
+        st["audioQuality"] = _normalize_audio_quality(st.get("audioQuality"))
+        return self._send(200, st)
+
+    def _get_api_appearance(self, path, parsed, qs, g):
+        st = _load_settings()
+        cols = st.get("biliFeedCols")
+        if not isinstance(cols, int) or isinstance(cols, bool) or cols not in (1, 2, 3, 4, 5):
+            cols = 2
+        return self._send(200, {
+            "appearance": _normalize_appearance(st.get("appearance", "classic")),
+            "audioQuality": _normalize_audio_quality(st.get("audioQuality")),
+            "biliAnonymous": bool(st.get("biliAnonymous", False)),
+            "biliFeedCols": cols,
+            "proxy": _normalize_proxy_out(st.get("proxy")),
+            "githubAccel": _normalize_github_accel_out(st.get("githubAccel")),
+            "skin": st.get("skin") if isinstance(st.get("skin"), dict) else {
+                "enabled": False, "type": "", "url": "", "data": "", "fit": "cover", "name": "", "size": 0
+            },
+        })
+
+    def _get_api_locallists(self, path, parsed, qs, g):
+        with _pl_lock:
+            d = _load_pls()
+        return self._send(200, {"lists": [
+            {"id": l.get("id"), "name": l.get("name"),
+             "icon": l.get("icon") or "",
+             # 未自定义封面时, 默认取第一首歌的封面
+             "cover": (l.get("icon") or
+                       ((l.get("songs") or [{}])[0].get("cover") or "")),
+             "count": len(l.get("songs") or [])}
+            for l in d["lists"]]})
+
+    def _get_api_localplaylist(self, path, parsed, qs, g):
+        with _pl_lock:
+            d = _load_pls()
+        pl = next((l for l in d["lists"] if l.get("id") == g("pid")), None)
+        if not pl and g("pid") == DY_FAVORITES_PID:
+            pl = {"id": DY_FAVORITES_PID, "name": "抖音收藏",
+                  "created": 0, "songs": []}
+        if not pl:
+            return self._send(200, {"error": "歌单不存在"})
+        return self._send(200, {"id": pl.get("id"), "name": pl.get("name"),
+                                "icon": pl.get("icon") or "",
+                                "songs": pl.get("songs") or []})
+
+    def _get_api_downloads(self, path, parsed, qs, g):
+        with _dl_lock:
+            items = _dl_load()
+            known = {it.get("file") for it in items}
+            # 收编目录中未登记的音频(如旧版直接下载的文件); 下载中的 .part 不会被收编
+            if os.path.isdir(DL_DIR):
+                for fn in os.listdir(DL_DIR):
+                    stem, ext = os.path.splitext(fn)
+                    if ext.lower() not in AUDIO_EXTS or fn in known:
+                        continue
+                    fp = os.path.join(DL_DIR, fn)
+                    if not os.path.isfile(fp):
+                        continue
+                    if " - " in stem:
+                        title, artist = stem.split(" - ", 1)
+                    else:
+                        title, artist = stem, ""
+                    items.append({"id": fn, "file": fn, "title": title, "artist": artist,
+                                  "source": "", "size": os.path.getsize(fp),
+                                  "time": os.path.getmtime(fp)})
+            out = []
+            for it in items:
+                fp = os.path.join(DL_DIR, it.get("file") or "")
+                if it.get("file") and os.path.isfile(fp):
+                    it = dict(it)
+                    it["size"] = os.path.getsize(fp)
+                    out.append(it)
+            out.sort(key=lambda x: x.get("time") or 0, reverse=True)
+            _dl_save(out)  # 清理已被手动删除的文件记录
+        return self._send(200, {"items": out})
+
+    def _get_api_dl_tasks(self, path, parsed, qs, g):
+        return self._send(200, {"tasks": _dl_tasks()})
+
+    def _get_file(self, path, parsed, qs, g):
+        return self._local_file(g("name"))
+
+    def _get_proxy(self, path, parsed, qs, g):
+        if g("watch_session"):
+            headers = {}
+            if g("watch_key"):
+                code, info = _watch_proxy(g, headers)
+                if code != 200:
+                    return self._send(code, info)
+                return self._proxy(g, resolved=info)
+        return self._proxy(g)
+
+    def _get_imgproxy(self, path, parsed, qs, g):
+        return self._imgproxy(g)
+
+    def _get_skin(self, path, parsed, qs, g):
+        return self._skin_file(g("name"))
+
+    def _get_api_netease_status(self, path, parsed, qs, g):
+        return self._send(200, netease.status())
+
+    def _get_api_netease_qr(self, path, parsed, qs, g):
+        try:
+            png, link = netease.new_qr()
+            if png:
+                return self._send(200, png, "image/png", {"X-QR-Link": link})
+            return self._send(200, {"image_error": True, "link": link})
+        except Exception as e:
+            return self._send(200, {"error": str(e)})
+
+    def _get_api_netease_poll(self, path, parsed, qs, g):
+        try:
+            return self._send(200, netease.poll())
+        except Exception as e:
+            return self._send(200, {"error": str(e)})
+
+    def _get_api_qq_status(self, path, parsed, qs, g):
+        return self._send(200, qq.status())
+
+    def _get_api_bili_status(self, path, parsed, qs, g):
+        return self._send(200, bilibili.status())
+
+    def _get_api_bili_history(self, path, parsed, qs, g):
+        try:
+            return self._send(200, bilibili.history(
+                int(g("limit", "30") or 30),
+                max_id=int(g("max", "0") or 0),
+                view_at=int(g("view_at", "0") or 0),
+                business=g("business") or ""))
+        except Exception as e:
+            return self._send(200, {"songs": [], "has_more": False, "cursor": {}, "error": str(e)})
+
+    def _get_api_bili_history_shadow(self, path, parsed, qs, g):
+        try:
+            return self._send(200, bilibili.history_shadow_status())
+        except Exception as e:
+            return self._send(200, {"ok": False, "paused": False, "error": str(e)})
+
+    def _get_api_bili_qr(self, path, parsed, qs, g):
+        try:
+            png, link = bilibili.new_qr()
+            if png:
+                return self._send(200, png, "image/png", {"X-QR-Link": link})
+            return self._send(200, {"image_error": True, "link": link})
+        except Exception as e:
+            return self._send(200, {"error": str(e)})
+
+    def _get_api_bili_poll(self, path, parsed, qs, g):
+        try:
+            return self._send(200, bilibili.poll_qr())
+        except Exception as e:
+            return self._send(200, {"error": str(e)})
+
+    def _get_api_bili_emotes(self, path, parsed, qs, g):
+        out = bilibili.emote_packages()
+        return self._send(200 if "packages" in out else 502, out)
+
+    def _get_api_bili_emotes_resolve(self, path, parsed, qs, g):
+        raw_ids = [x.strip() for x in g("ids").split(",") if x.strip()]
+        return self._send(200, bilibili.resolve_emotes(raw_ids))
+
+    def _get_api_bili_bangumi_list(self, path, parsed, qs, g):
+        try:
+            if path.endswith("/list"):
+                page = max(1, min(int(g("page") or 1), 100))
+                ps = max(1, min(int(g("pagesize") or 20), 30))
+                return self._send(200, bilibili.bangumi_list(page, ps))
+            if path.endswith("/search"):
+                page = max(1, min(int(g("page") or 1), 100))
+                return self._send(200, bilibili.search_bangumi(g("keyword"), page))
+            season_id = int(g("season") or 0)
+            ep_id = int(g("ep_id") or 0)
+            if season_id <= 0 and ep_id <= 0:
+                return self._send(400, {"error": "番剧编号无效"})
+            return self._send(200, bilibili.bangumi_episodes(
+                season_id=season_id if season_id > 0 else None,
+                ep_id=ep_id if ep_id > 0 else None))
+        except (ValueError, OSError) as error:
+            return self._send(200, {"error": str(error)})
+
+    def _get_api_bili_playinfo(self, path, parsed, qs, g):
+        try:
+            s = {"id": g("id"), "extra": json.loads(g("extra", "{}") or "{}")}
+            info = bilibili.get_video(s, qn=g("qn") or None)
+            return self._send(200, {"qualities": info.get("qualities") or [],
+                                    "picked": info.get("picked"),
+                                    "error": info.get("error")})
+        except Exception as e:
+            return self._send(200, {"error": str(e)})
+
+    def _get_api_bili_danmaku(self, path, parsed, qs, g):
+        try:
+            s = {"id": g("id"), "extra": json.loads(g("extra", "{}") or "{}")}
+            return self._send(200, bilibili.get_danmaku(s))
+        except Exception as e:
+            return self._send(200, {"danmaku": [], "error": str(e)})
+
+    def _get_api_bili_recommend(self, path, parsed, qs, g):
+        try:
+            return self._send(200, bilibili.recommend(
+                g("bvid") or None, int(g("limit", "30") or 30),
+                int(g("pn", "1") or 1), mode=g("mode") or None))
+        except Exception as e:
+            return self._send(200, {"songs": [], "error": str(e)})
+
+    def _get_api_bili_stats(self, path, parsed, qs, g):
+        try:
+            s = {"id": g("id"), "extra": json.loads(g("extra", "{}") or "{}")}
+            return self._send(200, bilibili.get_stats(s))
+        except Exception as e:
+            return self._send(200, {"error": str(e)})
+
+    def _get_api_bili_comments(self, path, parsed, qs, g):
+        try:
+            s = {"id": g("id"), "extra": json.loads(g("extra", "{}") or "{}")}
+            return self._send(200, bilibili.get_comments(
+                s, page=int(g("page", "1") or 1), size=int(g("size", "20") or 20),
+                sort=int(g("sort", "2") or 2), next_cursor=g("next") or None))
+        except Exception as e:
+            return self._send(200, {"comments": [], "error": str(e)})
+
+    def _get_api_bili_cmt_replies(self, path, parsed, qs, g):
+        try:
+            s = {"id": g("id"), "extra": json.loads(g("extra", "{}") or "{}")}
+            return self._send(200, bilibili.get_comment_replies(
+                s, root=int(g("root", "0") or 0),
+                page=int(g("page", "1") or 1), size=int(g("size", "10") or 10)))
+        except Exception as e:
+            return self._send(200, {"replies": [], "total": 0, "has_more": False, "error": str(e)})
+
+    def _get_api_bili_up_profile(self, path, parsed, qs, g):
+        try:
+            return self._send(200, bilibili.up_profile(
+                bvid=g("bvid") or None,
+                mid=g("mid") or None))
+        except Exception as e:
+            return self._send(200, {"error": str(e)})
+
+    def _get_api_bili_up_videos(self, path, parsed, qs, g):
+        try:
+            return self._send(200, bilibili.up_videos(
+                bvid=g("bvid") or None,
+                mid=g("mid") or None,
+                page=int(g("page", "1") or 1),
+                size=int(g("size", "20") or 20),
+                order=g("order") or "pubdate"))
+        except Exception as e:
+            return self._send(200, {"songs": [], "error": str(e)})
+
+    def _get_api_bili_live_areas(self, path, parsed, qs, g):
+        try:
+            return self._send(200, bilibili.live_areas())
+        except Exception as e:
+            return self._send(200, {"areas": [], "error": str(e)})
+
+    def _get_api_bili_live_list(self, path, parsed, qs, g):
+        try:
+            return self._send(200, bilibili.live_list(
+                area_id=int(g("area", "0") or 0),
+                page=int(g("page", "1") or 1),
+                page_size=int(g("size", "24") or 24)))
+        except Exception as e:
+            return self._send(200, {"rooms": [], "has_more": False, "error": str(e)})
+
+    def _get_api_bili_live_search(self, path, parsed, qs, g):
+        try:
+            return self._send(200, bilibili.live_search(
+                g("keyword") or "", page=int(g("page", "1") or 1)))
+        except Exception as e:
+            return self._send(200, {"rooms": [], "has_more": False, "error": str(e)})
+
+    def _get_api_bili_live_info(self, path, parsed, qs, g):
+        try:
+            kook_ck = None
+            ksid = g("watch_room_session")
+            if ksid:
+                with _watch_kook_lock:
+                    rec = _watch_kook_cookies.get(ksid)
+                    if rec:
+                        kook_ck = (rec.get("cookies") or {}).get("bilibili")
+            if kook_ck:
+                with bilibili.use_cookie(kook_ck):
+                    return self._send(200, bilibili.live_room_info(g("room_id") or g("id") or ""))
+            return self._send(200, bilibili.live_room_info(g("room_id") or g("id") or ""))
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+    def _get_api_bili_live_manifest(self, path, parsed, qs, g):
+        try:
+            kook_ck = None
+            ksid = g("watch_room_session")
+            if ksid:
+                with _watch_kook_lock:
+                    rec = _watch_kook_cookies.get(ksid)
+                    if rec:
+                        kook_ck = (rec.get("cookies") or {}).get("bilibili")
+            if kook_ck:
+                with bilibili.use_cookie(kook_ck):
+                    res = bilibili.live_play_manifest(
+                        g("room_id") or g("id") or "",
+                        qn=int(g("qn", "10000") or 10000),
+                        line=int(g("line", "0") or 0),
+                        force_refresh=g("refresh") == "1")
+            else:
+                res = bilibili.live_play_manifest(
+                    g("room_id") or g("id") or "",
+                    qn=int(g("qn", "10000") or 10000),
+                    line=int(g("line", "0") or 0),
+                    force_refresh=g("refresh") == "1")
+            return self._send(200, res, extra={"Cache-Control": "no-store"})
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+    def _get_api_bili_live_seg(self, path, parsed, qs, g):
+        data, err = bilibili.live_fetch_segment(g("k") or g("token") or "")
+        if data is None:
+            return self._send(404 if err == "segment expired" else 502,
+                              {"error": err or "分片拉取失败"})
+        return self._send(200, data, "video/mp4", {"Cache-Control": "no-store"})
+
+    def _get_api_bili_live_danmaku(self, path, parsed, qs, g):
+        try:
+            return self._send(200, bilibili.live_danmaku_poll(
+                g("room_id") or g("id") or "",
+                since=int(g("since", "0") or 0)),
+                extra={"Cache-Control": "no-store"})
+        except Exception as e:
+            return self._send(200, {"ok": False, "items": [], "seq": 0, "error": str(e)})
+
+    def _get_api_bili_live_danmaku_close(self, path, parsed, qs, g):
+        try:
+            return self._send(200, bilibili.live_danmaku_close(g("room_id") or g("id") or ""))
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+    def _get_api_douyu_status(self, path, parsed, qs, g):
+        return self._send(200, douyu.status())
+
+    def _get_api_douyu_live_history(self, path, parsed, qs, g):
+        return self._send(200, douyu.watch_history(), extra={"Cache-Control": "no-store"})
+
+    def _get_api_douyu_live_areas(self, path, parsed, qs, g):
+        try:
+            return self._send(200, douyu.live_areas())
+        except Exception as e:
+            return self._send(200, {"areas": [], "error": str(e)})
+
+    def _get_api_douyu_live_list(self, path, parsed, qs, g):
+        try:
+            return self._send(200, douyu.live_list(
+                area_id=int(g("area", "0") or 0),
+                page=int(g("page", "1") or 1),
+                page_size=int(g("size", "24") or 24)))
+        except Exception as e:
+            return self._send(200, {"rooms": [], "has_more": False, "error": str(e)})
+
+    def _get_api_douyu_live_search(self, path, parsed, qs, g):
+        try:
+            return self._send(200, douyu.live_search(
+                g("keyword") or "", page=int(g("page", "1") or 1)))
+        except Exception as e:
+            return self._send(200, {"rooms": [], "has_more": False, "error": str(e)})
+
+    def _get_api_douyu_live_info(self, path, parsed, qs, g):
+        try:
+            kook_ck = None
+            ksid = g("watch_room_session")
+            if ksid:
+                with _watch_kook_lock:
+                    rec = _watch_kook_cookies.get(ksid)
+                    if rec:
+                        kook_ck = (rec.get("cookies") or {}).get("douyu")
+            if kook_ck:
+                with douyu.use_cookie(kook_ck):
+                    return self._send(200, douyu.live_room_info(g("room_id") or g("id") or ""))
+            return self._send(200, douyu.live_room_info(g("room_id") or g("id") or ""))
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+    def _get_api_douyu_live_stream(self, path, parsed, qs, g):
+        try:
+            kook_ck = None
+            ksid = g("watch_room_session")
+            if ksid:
+                with _watch_kook_lock:
+                    rec = _watch_kook_cookies.get(ksid)
+                    if rec:
+                        kook_ck = (rec.get("cookies") or {}).get("douyu")
+            if ksid:
+                _watch_log("斗鱼取流 session=%s 房间账号=%s" % (ksid, "有" if kook_ck else "无"))
+            if kook_ck:
+                with douyu.use_cookie(kook_ck):
+                    res = douyu.live_stream_info(
+                        g("room_id") or g("id") or "",
+                        rate=int(g("qn", g("rate", "0")) or 0),
+                        cdn=g("cdn") or "")
+            else:
+                res = douyu.live_stream_info(
+                    g("room_id") or g("id") or "",
+                    rate=int(g("qn", g("rate", "0")) or 0),
+                    cdn=g("cdn") or "")
+                if ksid and res.get("ok") and res.get("quality_notice"):
+                    res["quality_notice"] = ("未取到房间的斗鱼登录信息，当前使用%s。%s" %
+                                             (res["account_source"], res["quality_notice"]))
+            return self._send(200, res, extra={"Cache-Control": "no-store"})
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+    def _get_api_douyu_live_flv(self, path, parsed, qs, g):
+        return self._proxy_douyu_flv(g("k") or g("token") or "")
+
+    def _get_api_douyu_live_danmaku(self, path, parsed, qs, g):
+        try:
+            # 打开直播间期间保活发送用页面(切房间会重建)
+            keep = globals().get("douyu_page_keep")
+            if keep:
+                try:
+                    keep(g("room_id") or g("id") or "")
+                except Exception:
+                    pass
+            return self._send(200, douyu.live_danmaku_poll(
+                g("room_id") or g("id") or "",
+                since=int(g("since", "0") or 0)),
+                extra={"Cache-Control": "no-store"})
+        except Exception as e:
+            return self._send(200, {"ok": False, "items": [], "seq": 0, "error": str(e)})
+
+    def _get_api_douyu_live_danmaku_close(self, path, parsed, qs, g):
+        try:
+            release = globals().get("douyu_page_release")
+            if release:
+                try:
+                    release()
+                except Exception:
+                    pass
+            return self._send(200, douyu.live_danmaku_close(g("room_id") or g("id") or ""))
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
     def do_GET(self):
         if self.server.server_address[0] not in ("127.0.0.1", "localhost", "::1"):
             return self._watch_lan_get()
@@ -3895,597 +4667,684 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, b"", "text/plain")
         if path.startswith("/api/watch/peer/"):
             return self._watch_peer(path, qs)
-        if path == "/api/room/local":
-            try:
-                out = _room_local(g("reset", "0") == "1")
-            except Exception as e:
-                return self._send(500, {"ok": False, "error": str(e)})
-            return self._send(200 if out.get("ok") else 500, out)
-        if path == "/api/room/status":
-            return self._send(200, _room_status())
-        if path == "/api/room/grant":
-            try:
-                slot = int(g("slot", "1") or 1)
-            except ValueError:
-                slot = 0
-            out = _room_grant_slot(slot)
-            return self._send(200 if out.get("ok") else 400, out)
-        if path == "/api/room/proposals":
-            try:
-                since = int(g("since", "0") or 0)
-            except ValueError:
-                since = 0
-            return self._send(200, _room_proposals(since, g("wait", "0")))
-        if path == "/api/room/state":
-            return self._send(200, _room_debug_state())
-        if path == "/api/watch/session":
-            sid = g("session")
-            return self._send(200, WATCH.status(_watch_private_id(sid)))
-        if path == "/api/watch/nickname":
-            try:
-                return self._send(200, {"nickname": _watch_client_nickname()}, extra={"Cache-Control": "no-store"})
-            except OSError:
-                return self._send(500, {"error": "无法读取本地昵称"})
-        if path == "/api/watch/last-room":
-            saved = secure_store.load_json(WATCH_LAST_ROOM_FILE)
-            return self._send(200, {"room": saved or None}, extra={"Cache-Control": "no-store"})
-        if path == "/api/watch/rooms":
-            source = g("source")
-            if source not in ("lan", "server"):
-                return self._send(400, {"error": "房间来源无效"})
-            return self._send(200, _watch_directory(source))
-        if path == "/api/watch/events":
-            sid = g("session")
-            try:
-                since = int(g("since", "0") or 0)
-            except ValueError:
-                since = 0
-            try:
-                wait = float(g("wait", "0") or 0)
-            except ValueError:
-                wait = 0.0
-            return self._send(200, WATCH.poll(_watch_private_id(sid), since, wait, keepalive=g("keepalive") == "1"))
-        if path == "/api/watch/kook/metadata":
-            ksid = g("session")
-            with _watch_kook_lock:
-                has_kook = ksid in _watch_kook_cookies
-            if not has_kook:
-                return self._send(403, {"ok": False, "error": "持久房间会话无效"})
-            source = SRC.get(g("source"))
-            if not source:
-                return self._send(400, {"ok": False, "error": "不支持的音源"})
-            extra_m = {}
-            if g("cid"):
-                extra_m["cid"] = int(g("cid")) if g("cid").isdigit() else g("cid")
-            if g("ep_id"):
-                extra_m["ep_id"] = int(g("ep_id")) if g("ep_id").isdigit() else g("ep_id")
-            song_m = {"source": g("source"), "id": g("id"), "extra": extra_m}
-            try:
-                with _use_kook_cookies(ksid):
-                    kind = g("kind")
-                    r = _watch_meta_basic(source, kind, song_m, g, kook=True)
-                    if r:
-                        return self._send(*r)
-            except Exception as e:
-                return self._send(502, {"ok": False, "error": str(e)})
-            return self._send(400, {"ok": False, "error": "不支持的元数据"})
-        if path == "/api/watch/media-grant":
-            sid = g("session")
-            out = _watch_grant(sid)
-            if out.get("ok"):
-                _watch_public_media_key(sid, out["mediaKey"])
-            return self._send(200, out)
-        if path == "/api/watch/search":
-            state = WATCH.status(_watch_private_id(g("session")))
-            if not state.get("ok"):
-                return self._send(403, {"ok": False, "error": "会话无效"})
-            source = SRC.get(g("source"))
-            if _sname(source) not in ("bilibili", "douyin"):
-                return self._send(400, {"ok": False, "error": "不支持的音源"})
-            try:
-                out = source.search(g("keyword"), limit=min(30, int(g("limit", "20") or 20)), page=1)
-                out["songs"] = [watch.public_song(s) for s in out.get("songs") or []]
-                return self._send(200, out)
-            except Exception as e:
-                return self._send(502, {"ok": False, "error": str(e)})
-        if path == "/api/watch/metadata":
-            out = WATCH.media_song(_watch_private_id(g("session")), g("source"), g("id"), g("cid"))
-            if not out:
-                return self._send(403, {"ok": False, "error": "资源不属于当前一起看房间"})
-            source = SRC.get(g("source"))
-            try:
-                kind = g("kind")
-                r = _watch_meta_basic(source, kind, out, g)
-                if r:
-                    return self._send(*r)
-                if _watch_meta_is_stream(kind, source):
-                    return self._send(*_watch_meta_stream(source, kind, out, g))
-            except Exception as e:
-                return self._send(502, {"ok": False, "error": str(e)})
-            return self._send(400, {"ok": False, "error": "不支持的元数据"})
-        if path == "/api/watch/parts":
-            state = WATCH.status(_watch_private_id(g("session")))
-            song = (state.get("state") or {}).get("song") if state.get("ok") else None
-            if not song or song.get("source") != "bilibili" or str(song.get("id")) != g("id"):
-                return self._send(403, {"error": "资源不属于当前一起看房间"})
-            return self._send(200, bilibili.get_playlist(g("id")))
-        if path == "/api/douyin/resolve":
-            return self._send(200, douyin.resolve_share(g("text") or g("url") or ""))
-        if path == "/api/douyin/status":
-            return self._send(200, douyin.status())
-        if path == "/api/douyin/history":
-            try:
-                return self._send(200, douyin.history(int(g("limit", "30") or 30)))
-            except Exception as e:
-                return self._send(200, {"songs": [], "error": str(e)})
-        if path == "/api/douyin/feed":
-            try:
-                return self._send(200, douyin.feed_page(
-                    int(g("limit", "20") or 20), int(g("index", "1") or 1)))
-            except Exception as e:
-                return self._send(200, {"songs": [], "has_more": False, "error": str(e)})
-        if path == "/api/douyin/comments":
-            try:
-                return self._send(200, douyin.comments(
-                    g("id") or "", g("cursor") or 0, g("count") or 20))
-            except Exception as e:
-                return self._send(200, {"comments": [], "cursor": 0,
-                                        "has_more": False, "total": 0, "error": str(e)})
-        if path == "/api/douyin/qr":
-            return self._send(200, {"code": 0, "message": "扫码登录在桌面客户端内运行；浏览器模式请使用应用内登录或粘贴 Cookie"})
-        if path == "/api/douyin/poll":
-            return self._send(200, {"code": 0, "message": "扫码状态由桌面客户端监控"})
-        if path == "/api/sources":
-            return self._send(200, {"sources": list(SRC.keys())})
-        if path == "/api/version":
-            from .version import VERSION
-            return self._send(200, {"version": VERSION, "platform": "android" if MOBILE_UI else "desktop"})
-        if path == "/api/watch/relays/status":
-            if g("reload") == "1":
-                _reload_relays()
-            return self._send(200, _get_relays_status(probe=(g("probe") == "1")))
-        if path == "/api/update/check":
-            from .version import VERSION
-            plat = "android" if MOBILE_UI else "desktop"
-            return self._send(200, updater.check_update(VERSION, platform_name=plat, force=(g("force") == "1")))
-        if path == "/api/update/progress":
-            return self._send(200, updater.get_download_progress())
-        if path == "/api/room/discovery":
-            try:
-                since = int(g("since", "0") or 0)
-            except ValueError:
-                since = 0
-            return self._send(200, discovery.events(since))
-        if path == "/api/room/discovery/status":
-            return self._send(200, discovery.status())
-        if path == "/api/fonts":
-            return self._send(200, {"families": list(FONT_FAMILIES),
-                                    "lyrics_min": 16, "lyrics_max": 72})
-        if path == "/api/search/history":
-            return self._send(200, {"items": _load_search_history()})
-        if path == "/api/search/hot":
-            return self._hot_search(g)
-        if path == "/api/search":
-            return self._search(g)
-        if path == "/api/recommend":
-            return self._recommend(g)
-        if path == "/api/home":
-            return self._home(g)
-        if path == "/api/playlist":
-            return self._playlist(g)
-        if path == "/api/mylists":
-            return self._mylists(g)
-        if path == "/api/stream":
-            return self._stream_api(g)
-        if path == "/api/lyrics":
-            return self._lyrics_api(g)
-        if path == "/api/subtitle":
-            return self._subtitle_api(g)
-        if path == "/api/asr/poll":
-            return self._send(200, asr.poll(g("after")))
-        if path == "/api/queue":
-            with _queue_lock:
-                return self._send(200, _load_queue())
-        if path == "/api/settings":
-            st = _load_settings()
-            st = dict(st)
-            if "appearance" in st:
-                st["appearance"] = _normalize_appearance(st.get("appearance"))
-            st["audioQuality"] = _normalize_audio_quality(st.get("audioQuality"))
-            return self._send(200, st)
-        if path == "/api/appearance":
-            st = _load_settings()
-            cols = st.get("biliFeedCols")
-            if not isinstance(cols, int) or isinstance(cols, bool) or cols not in (1, 2, 3, 4, 5):
-                cols = 2
-            return self._send(200, {
-                "appearance": _normalize_appearance(st.get("appearance", "classic")),
-                "audioQuality": _normalize_audio_quality(st.get("audioQuality")),
-                "biliAnonymous": bool(st.get("biliAnonymous", False)),
-                "biliFeedCols": cols,
-                "proxy": _normalize_proxy_out(st.get("proxy")),
-                "githubAccel": _normalize_github_accel_out(st.get("githubAccel")),
-                "skin": st.get("skin") if isinstance(st.get("skin"), dict) else {
-                    "enabled": False, "type": "", "url": "", "data": "", "fit": "cover", "name": "", "size": 0
-                },
-            })
-        if path == "/api/locallists":
-            with _pl_lock:
-                d = _load_pls()
-            return self._send(200, {"lists": [
-                {"id": l.get("id"), "name": l.get("name"),
-                 "icon": l.get("icon") or "",
-                 # 未自定义封面时, 默认取第一首歌的封面
-                 "cover": (l.get("icon") or
-                           ((l.get("songs") or [{}])[0].get("cover") or "")),
-                 "count": len(l.get("songs") or [])}
-                for l in d["lists"]]})
-        if path == "/api/localplaylist":
-            with _pl_lock:
-                d = _load_pls()
-            pl = next((l for l in d["lists"] if l.get("id") == g("pid")), None)
-            if not pl and g("pid") == DY_FAVORITES_PID:
-                pl = {"id": DY_FAVORITES_PID, "name": "抖音收藏",
-                      "created": 0, "songs": []}
-            if not pl:
-                return self._send(200, {"error": "歌单不存在"})
-            return self._send(200, {"id": pl.get("id"), "name": pl.get("name"),
-                                    "icon": pl.get("icon") or "",
-                                    "songs": pl.get("songs") or []})
-        if path == "/api/downloads":
-            with _dl_lock:
-                items = _dl_load()
-                known = {it.get("file") for it in items}
-                # 收编目录中未登记的音频(如旧版直接下载的文件); 下载中的 .part 不会被收编
-                if os.path.isdir(DL_DIR):
-                    for fn in os.listdir(DL_DIR):
-                        stem, ext = os.path.splitext(fn)
-                        if ext.lower() not in AUDIO_EXTS or fn in known:
-                            continue
-                        fp = os.path.join(DL_DIR, fn)
-                        if not os.path.isfile(fp):
-                            continue
-                        if " - " in stem:
-                            title, artist = stem.split(" - ", 1)
-                        else:
-                            title, artist = stem, ""
-                        items.append({"id": fn, "file": fn, "title": title, "artist": artist,
-                                      "source": "", "size": os.path.getsize(fp),
-                                      "time": os.path.getmtime(fp)})
-                out = []
-                for it in items:
-                    fp = os.path.join(DL_DIR, it.get("file") or "")
-                    if it.get("file") and os.path.isfile(fp):
-                        it = dict(it)
-                        it["size"] = os.path.getsize(fp)
-                        out.append(it)
-                out.sort(key=lambda x: x.get("time") or 0, reverse=True)
-                _dl_save(out)  # 清理已被手动删除的文件记录
-            return self._send(200, {"items": out})
-        if path == "/api/dl/tasks":
-            return self._send(200, {"tasks": _dl_tasks()})
-        if path == "/file":
-            return self._local_file(g("name"))
-        if path == "/proxy":
-            if g("watch_session"):
-                headers = {}
-                if g("watch_key"):
-                    code, info = _watch_proxy(g, headers)
-                    if code != 200:
-                        return self._send(code, info)
-                    return self._proxy(g, resolved=info)
-            return self._proxy(g)
-        if path == "/imgproxy":
-            return self._imgproxy(g)
-        if path == "/skin":
-            return self._skin_file(g("name"))
+        _route = self._GET_ROUTES.get(path)
+        if _route:
+            return getattr(self, _route)(path, parsed, qs, g)
         # 网易云登录
-        if path == "/api/netease/status":
-            return self._send(200, netease.status())
-        if path == "/api/netease/qr":
-            try:
-                png, link = netease.new_qr()
-                if png:
-                    return self._send(200, png, "image/png", {"X-QR-Link": link})
-                return self._send(200, {"image_error": True, "link": link})
-            except Exception as e:
-                return self._send(200, {"error": str(e)})
-        if path == "/api/netease/poll":
-            try:
-                return self._send(200, netease.poll())
-            except Exception as e:
-                return self._send(200, {"error": str(e)})
         # QQ音乐登录
-        if path == "/api/qq/status":
-            return self._send(200, qq.status())
         # B站登录 + 视频清晰度
-        if path == "/api/bili/status":
-            return self._send(200, bilibili.status())
-        if path == "/api/bili/history":
-            try:
-                return self._send(200, bilibili.history(
-                    int(g("limit", "30") or 30),
-                    max_id=int(g("max", "0") or 0),
-                    view_at=int(g("view_at", "0") or 0),
-                    business=g("business") or ""))
-            except Exception as e:
-                return self._send(200, {"songs": [], "has_more": False, "cursor": {}, "error": str(e)})
-        if path == "/api/bili/history/shadow":
-            try:
-                return self._send(200, bilibili.history_shadow_status())
-            except Exception as e:
-                return self._send(200, {"ok": False, "paused": False, "error": str(e)})
-        if path == "/api/bili/qr":
-            try:
-                png, link = bilibili.new_qr()
-                if png:
-                    return self._send(200, png, "image/png", {"X-QR-Link": link})
-                return self._send(200, {"image_error": True, "link": link})
-            except Exception as e:
-                return self._send(200, {"error": str(e)})
-        if path == "/api/bili/poll":
-            try:
-                return self._send(200, bilibili.poll_qr())
-            except Exception as e:
-                return self._send(200, {"error": str(e)})
-        if path == "/api/bili/emotes":
-            out = bilibili.emote_packages()
-            return self._send(200 if "packages" in out else 502, out)
-        if path == "/api/bili/emotes/resolve":
-            raw_ids = [x.strip() for x in g("ids").split(",") if x.strip()]
-            return self._send(200, bilibili.resolve_emotes(raw_ids))
-        if path in ("/api/bili/bangumi/list", "/api/bili/bangumi/search", "/api/bili/bangumi/episodes"):
-            try:
-                if path.endswith("/list"):
-                    page = max(1, min(int(g("page") or 1), 100))
-                    ps = max(1, min(int(g("pagesize") or 20), 30))
-                    return self._send(200, bilibili.bangumi_list(page, ps))
-                if path.endswith("/search"):
-                    page = max(1, min(int(g("page") or 1), 100))
-                    return self._send(200, bilibili.search_bangumi(g("keyword"), page))
-                season_id = int(g("season") or 0)
-                ep_id = int(g("ep_id") or 0)
-                if season_id <= 0 and ep_id <= 0:
-                    return self._send(400, {"error": "番剧编号无效"})
-                return self._send(200, bilibili.bangumi_episodes(
-                    season_id=season_id if season_id > 0 else None,
-                    ep_id=ep_id if ep_id > 0 else None))
-            except (ValueError, OSError) as error:
-                return self._send(200, {"error": str(error)})
-        if path == "/api/bili/playinfo":
-            try:
-                s = {"id": g("id"), "extra": json.loads(g("extra", "{}") or "{}")}
-                info = bilibili.get_video(s, qn=g("qn") or None)
-                return self._send(200, {"qualities": info.get("qualities") or [],
-                                        "picked": info.get("picked"),
-                                        "error": info.get("error")})
-            except Exception as e:
-                return self._send(200, {"error": str(e)})
-        if path == "/api/bili/danmaku":
-            try:
-                s = {"id": g("id"), "extra": json.loads(g("extra", "{}") or "{}")}
-                return self._send(200, bilibili.get_danmaku(s))
-            except Exception as e:
-                return self._send(200, {"danmaku": [], "error": str(e)})
-        if path == "/api/bili/recommend":
-            try:
-                return self._send(200, bilibili.recommend(
-                    g("bvid") or None, int(g("limit", "30") or 30),
-                    int(g("pn", "1") or 1), mode=g("mode") or None))
-            except Exception as e:
-                return self._send(200, {"songs": [], "error": str(e)})
-        if path == "/api/bili/stats":
-            try:
-                s = {"id": g("id"), "extra": json.loads(g("extra", "{}") or "{}")}
-                return self._send(200, bilibili.get_stats(s))
-            except Exception as e:
-                return self._send(200, {"error": str(e)})
-        if path == "/api/bili/comments":
-            try:
-                s = {"id": g("id"), "extra": json.loads(g("extra", "{}") or "{}")}
-                return self._send(200, bilibili.get_comments(
-                    s, page=int(g("page", "1") or 1), size=int(g("size", "20") or 20),
-                    sort=int(g("sort", "2") or 2), next_cursor=g("next") or None))
-            except Exception as e:
-                return self._send(200, {"comments": [], "error": str(e)})
-        if path == "/api/bili/cmt_replies":
-            try:
-                s = {"id": g("id"), "extra": json.loads(g("extra", "{}") or "{}")}
-                return self._send(200, bilibili.get_comment_replies(
-                    s, root=int(g("root", "0") or 0),
-                    page=int(g("page", "1") or 1), size=int(g("size", "10") or 10)))
-            except Exception as e:
-                return self._send(200, {"replies": [], "total": 0, "has_more": False, "error": str(e)})
-        if path == "/api/bili/up_profile":
-            try:
-                return self._send(200, bilibili.up_profile(
-                    bvid=g("bvid") or None,
-                    mid=g("mid") or None))
-            except Exception as e:
-                return self._send(200, {"error": str(e)})
-        if path == "/api/bili/up_videos":
-            try:
-                return self._send(200, bilibili.up_videos(
-                    bvid=g("bvid") or None,
-                    mid=g("mid") or None,
-                    page=int(g("page", "1") or 1),
-                    size=int(g("size", "20") or 20),
-                    order=g("order") or "pubdate"))
-            except Exception as e:
-                return self._send(200, {"songs": [], "error": str(e)})
-        if path == "/api/bili/live/areas":
-            try:
-                return self._send(200, bilibili.live_areas())
-            except Exception as e:
-                return self._send(200, {"areas": [], "error": str(e)})
-        if path == "/api/bili/live/list":
-            try:
-                return self._send(200, bilibili.live_list(
-                    area_id=int(g("area", "0") or 0),
-                    page=int(g("page", "1") or 1),
-                    page_size=int(g("size", "24") or 24)))
-            except Exception as e:
-                return self._send(200, {"rooms": [], "has_more": False, "error": str(e)})
-        if path == "/api/bili/live/search":
-            try:
-                return self._send(200, bilibili.live_search(
-                    g("keyword") or "", page=int(g("page", "1") or 1)))
-            except Exception as e:
-                return self._send(200, {"rooms": [], "has_more": False, "error": str(e)})
-        if path == "/api/bili/live/info":
-            try:
-                kook_ck = None
-                ksid = g("watch_room_session")
-                if ksid:
-                    with _watch_kook_lock:
-                        rec = _watch_kook_cookies.get(ksid)
-                        if rec:
-                            kook_ck = (rec.get("cookies") or {}).get("bilibili")
-                if kook_ck:
-                    with bilibili.use_cookie(kook_ck):
-                        return self._send(200, bilibili.live_room_info(g("room_id") or g("id") or ""))
-                return self._send(200, bilibili.live_room_info(g("room_id") or g("id") or ""))
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
-        if path == "/api/bili/live/manifest":
-            try:
-                kook_ck = None
-                ksid = g("watch_room_session")
-                if ksid:
-                    with _watch_kook_lock:
-                        rec = _watch_kook_cookies.get(ksid)
-                        if rec:
-                            kook_ck = (rec.get("cookies") or {}).get("bilibili")
-                if kook_ck:
-                    with bilibili.use_cookie(kook_ck):
-                        res = bilibili.live_play_manifest(
-                            g("room_id") or g("id") or "",
-                            qn=int(g("qn", "10000") or 10000),
-                            line=int(g("line", "0") or 0),
-                            force_refresh=g("refresh") == "1")
-                else:
-                    res = bilibili.live_play_manifest(
-                        g("room_id") or g("id") or "",
-                        qn=int(g("qn", "10000") or 10000),
-                        line=int(g("line", "0") or 0),
-                        force_refresh=g("refresh") == "1")
-                return self._send(200, res, extra={"Cache-Control": "no-store"})
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
-        if path == "/api/bili/live/seg":
-            data, err = bilibili.live_fetch_segment(g("k") or g("token") or "")
-            if data is None:
-                return self._send(404 if err == "segment expired" else 502,
-                                  {"error": err or "分片拉取失败"})
-            return self._send(200, data, "video/mp4", {"Cache-Control": "no-store"})
-        if path == "/api/bili/live/danmaku":
-            try:
-                return self._send(200, bilibili.live_danmaku_poll(
-                    g("room_id") or g("id") or "",
-                    since=int(g("since", "0") or 0)),
-                    extra={"Cache-Control": "no-store"})
-            except Exception as e:
-                return self._send(200, {"ok": False, "items": [], "seq": 0, "error": str(e)})
-        if path == "/api/bili/live/danmaku/close":
-            try:
-                return self._send(200, bilibili.live_danmaku_close(g("room_id") or g("id") or ""))
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
-        if path == "/api/douyu/status":
-            return self._send(200, douyu.status())
-        if path == "/api/douyu/live/history":
-            return self._send(200, douyu.watch_history(), extra={"Cache-Control": "no-store"})
-        if path == "/api/douyu/live/areas":
-            try:
-                return self._send(200, douyu.live_areas())
-            except Exception as e:
-                return self._send(200, {"areas": [], "error": str(e)})
-        if path == "/api/douyu/live/list":
-            try:
-                return self._send(200, douyu.live_list(
-                    area_id=int(g("area", "0") or 0),
-                    page=int(g("page", "1") or 1),
-                    page_size=int(g("size", "24") or 24)))
-            except Exception as e:
-                return self._send(200, {"rooms": [], "has_more": False, "error": str(e)})
-        if path == "/api/douyu/live/search":
-            try:
-                return self._send(200, douyu.live_search(
-                    g("keyword") or "", page=int(g("page", "1") or 1)))
-            except Exception as e:
-                return self._send(200, {"rooms": [], "has_more": False, "error": str(e)})
-        if path == "/api/douyu/live/info":
-            try:
-                kook_ck = None
-                ksid = g("watch_room_session")
-                if ksid:
-                    with _watch_kook_lock:
-                        rec = _watch_kook_cookies.get(ksid)
-                        if rec:
-                            kook_ck = (rec.get("cookies") or {}).get("douyu")
-                if kook_ck:
-                    with douyu.use_cookie(kook_ck):
-                        return self._send(200, douyu.live_room_info(g("room_id") or g("id") or ""))
-                return self._send(200, douyu.live_room_info(g("room_id") or g("id") or ""))
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
-        if path == "/api/douyu/live/stream":
-            try:
-                kook_ck = None
-                ksid = g("watch_room_session")
-                if ksid:
-                    with _watch_kook_lock:
-                        rec = _watch_kook_cookies.get(ksid)
-                        if rec:
-                            kook_ck = (rec.get("cookies") or {}).get("douyu")
-                if ksid:
-                    _watch_log("斗鱼取流 session=%s 房间账号=%s" % (ksid, "有" if kook_ck else "无"))
-                if kook_ck:
-                    with douyu.use_cookie(kook_ck):
-                        res = douyu.live_stream_info(
-                            g("room_id") or g("id") or "",
-                            rate=int(g("qn", g("rate", "0")) or 0),
-                            cdn=g("cdn") or "")
-                else:
-                    res = douyu.live_stream_info(
-                        g("room_id") or g("id") or "",
-                        rate=int(g("qn", g("rate", "0")) or 0),
-                        cdn=g("cdn") or "")
-                    if ksid and res.get("ok") and res.get("quality_notice"):
-                        res["quality_notice"] = ("未取到房间的斗鱼登录信息，当前使用%s。%s" %
-                                                 (res["account_source"], res["quality_notice"]))
-                return self._send(200, res, extra={"Cache-Control": "no-store"})
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
-        if path == "/api/douyu/live/flv":
-            return self._proxy_douyu_flv(g("k") or g("token") or "")
-        if path == "/api/douyu/live/danmaku":
-            try:
-                # 打开直播间期间保活发送用页面(切房间会重建)
-                keep = globals().get("douyu_page_keep")
-                if keep:
-                    try:
-                        keep(g("room_id") or g("id") or "")
-                    except Exception:
-                        pass
-                return self._send(200, douyu.live_danmaku_poll(
-                    g("room_id") or g("id") or "",
-                    since=int(g("since", "0") or 0)),
-                    extra={"Cache-Control": "no-store"})
-            except Exception as e:
-                return self._send(200, {"ok": False, "items": [], "seq": 0, "error": str(e)})
-        if path == "/api/douyu/live/danmaku/close":
-            try:
-                release = globals().get("douyu_page_release")
-                if release:
-                    try:
-                        release()
-                    except Exception:
-                        pass
-                return self._send(200, douyu.live_danmaku_close(g("room_id") or g("id") or ""))
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
         return self._send(404, {"error": "not found"})
+
+    _POST_ROUTES = {
+        '/api/watch/nickname': '_post_api_watch_nickname',
+        '/api/watch/last-room': '_post_api_watch_last_room',
+        '/api/update/relays': '_post_api_update_relays',
+        '/api/update/download': '_post_api_update_download',
+        '/api/update/install': '_post_api_update_install',
+        '/api/watch/kook/switch-node': '_post_api_watch_kook_switch_node',
+        '/api/watch/kook/cookie-sync': '_post_api_watch_kook_cookie_sync',
+        '/api/watch/kook/cookie-refresh': '_post_api_watch_kook_cookie_refresh',
+        '/api/watch/create': '_post_api_watch_create',
+        '/api/watch/host-restore': '_post_api_watch_host_restore',
+        '/api/watch/join': '_post_api_watch_join',
+        '/api/room/commit': '_post_api_room_commit',
+        '/api/room/discovery': '_post_api_room_discovery',
+        '/api/search/history': '_post_api_search_history',
+        '/api/queue': '_post_api_queue',
+        '/api/settings': '_post_api_settings',
+        '/api/appearance': '_post_api_appearance',
+        '/api/netease/manual': '_post_api_netease_manual',
+        '/api/netease/sms/send': '_post_api_netease_sms_send',
+        '/api/netease/sms/login': '_post_api_netease_sms_login',
+        '/api/netease/logout': '_post_api_netease_logout',
+        '/api/qq/manual': '_post_api_qq_manual',
+        '/api/qq/refresh': '_post_api_qq_refresh',
+        '/api/qq/logout': '_post_api_qq_logout',
+        '/api/bili/logout': '_post_api_bili_logout',
+        '/api/bili/manual': '_post_api_bili_manual',
+        '/api/douyin/manual': '_post_api_douyin_manual',
+        '/api/douyin/logout': '_post_api_douyin_logout',
+        '/api/douyu/manual': '_post_api_douyu_manual',
+        '/api/douyu/logout': '_post_api_douyu_logout',
+        '/api/douyu/live/history': '_post_api_douyu_live_history',
+        '/api/douyu/live/send_dm': '_post_api_douyu_live_send_dm',
+        '/api/bili/send_dm': '_post_api_bili_send_dm',
+        '/api/bili/share': '_post_api_bili_share',
+        '/api/bili/like': '_post_api_bili_like',
+        '/api/bili/coin': '_post_api_bili_coin',
+        '/api/bili/cmt_like': '_post_api_bili_cmt_like',
+        '/api/bili/cmt_post': '_post_api_bili_cmt_post',
+        '/api/bili/cmt_del': '_post_api_bili_cmt_del',
+        '/api/bili/follow': '_post_api_bili_follow',
+        '/api/bili/live/send_dm': '_post_api_bili_live_send_dm',
+        '/api/bili/history/report': '_post_api_bili_history_report',
+        '/api/bili/history/delete': '_post_api_bili_history_delete',
+        '/api/bili/history/clear': '_post_api_bili_history_clear',
+        '/api/bili/history/shadow': '_post_api_bili_history_shadow',
+        '/api/dl/add': '_post_api_dl_add',
+        '/api/dl/clear': '_post_api_dl_clear',
+        '/api/dl/retry': '_post_api_dl_retry',
+        '/api/dl/cancel': '_post_api_dl_cancel',
+        '/api/dl/delete': '_post_api_dl_delete',
+    }
+
+    def _post_api_watch_nickname(self, path, parsed, body):
+        nickname = body.get("nickname")
+        if not isinstance(nickname, str) or len(nickname.strip()) > 20:
+            return self._send(400, {"error": "请输入不超过 20 个字符的昵称"})
+        try:
+            return self._send(200, {"nickname": _watch_client_nickname(nickname.strip())})
+        except OSError:
+            return self._send(500, {"error": "无法保存本地昵称"})
+
+    def _post_api_watch_last_room(self, path, parsed, body):
+        # 只保存恢复所需的信息，不记录房间密码、媒体密钥或 Cookie。
+        saved = {}
+        if body.get("session"):
+            saved = {k: str(body.get(k) or "")[:256] for k in ("session", "base", "roomId", "name")}
+            saved["persistent"] = body.get("persistent") is True
+        try:
+            secure_store.save_json(WATCH_LAST_ROOM_FILE, saved)
+            return self._send(200, {"ok": True})
+        except OSError:
+            return self._send(500, {"error": "无法保存房间连接"})
+
+    def _post_api_update_relays(self, path, parsed, body):
+        cur_ver, _ = _get_relay_pool()
+        out = updater.update_relays_from_github(
+            DATA_RELAYS_FILE, current_relays_version=cur_ver, force=bool(body.get("force")))
+        if out.get("ok"):
+            _reload_relays()
+            out["relays"] = _get_relays_status(probe=True)
+        return self._send(200 if out.get("ok") else 502, out)
+
+    def _post_api_update_download(self, path, parsed, body):
+        out = updater.start_download(
+            body.get("assetUrl"), body.get("assetName"),
+            body.get("version"), body.get("sha256"), DATA_DIR)
+        return self._send(200 if out.get("ok") else 400, out)
+
+    def _post_api_update_install(self, path, parsed, body):
+        fp = str(body.get("filePath") or "")
+        if MOBILE_UI:
+            updates_dir = os.path.abspath(os.path.join(DATA_DIR, "updates"))
+            ap = os.path.abspath(fp)
+            if not ap.startswith(updates_dir + os.sep) or not os.path.isfile(ap):
+                return self._send(400, {"ok": False, "error": "安装包不存在，请重新下载"})
+            return self._send(200, {"ok": True, "nativeInstall": True, "filePath": ap})
+        out = updater.install_desktop_update(fp, DATA_DIR)
+        if out.get("ok") and out.get("shouldExit"):
+            threading.Timer(1.2, os._exit, args=(0,)).start()
+        return self._send(200 if out.get("ok") else 400, out)
+
+    def _post_api_watch_kook_switch_node(self, path, parsed, body):
+        raw_base = str(body.get("base") or "").strip()
+        parsed_opaque = watch_relay.parse_opaque_relay(raw_base)
+        ksid = str(body.get("session") or "").strip()
+        room_id = str(body.get("roomId") or "").strip()
+        target_id = str(body.get("targetNodeId") or "").strip()
+        nickname = str(body.get("nickname") or "").strip()
+        if not parsed_opaque or not ksid or not room_id or not target_id:
+            return self._send(400, {"ok": False, "error": "切换节点参数无效"})
+        old_node_id, old_code = parsed_opaque
+        old_node = _find_relay_node(old_node_id)
+        target_node = _find_relay_node(target_id)
+        if not old_node or not target_node or not target_node.get("enabled", True):
+            return self._send(400, {"ok": False, "error": "目标服务器节点不可用"})
+        if old_node["id"] == target_node["id"]:
+            return self._send(200, {
+                "ok": True, "unchanged": True,
+                "relayUrl": "relay://%s/%s" % (old_node["id"], old_code),
+                "nodeId": old_node["id"], "nodeName": old_node["name"],
+            })
+        owner_tok = _kook_get_owner_token(room_id)
+        # 1) 从原节点导出完整快照(含成员凭证哈希、聊天记录、播放状态与信道重加密 Cookie)
+        try:
+            st_exp, snap = _relay_json_request(
+                "POST",
+                "/w/%s/api/watch/export" % old_code,
+                {"session": ksid, "ownerToken": owner_tok},
+                timeout=10,
+                relay_url=old_node["url"],
+            )
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            return self._send(502, {"ok": False, "error": "无法从原节点导出房间：" + str(e)})
+        if st_exp == 404:
+            return self._send(502, {"ok": False, "error": "原服务器暂不支持迁移接口，请上传最新版 watch_relay.py 并重启"})
+        if st_exp != 200 or not snap.get("ok"):
+            return self._send(st_exp if st_exp >= 400 else 400, snap)
+        # 2) 导入到目标节点并建立新创建者会话
+        import_payload = dict(snap)
+        import_payload["ownerToken"] = owner_tok
+        import_payload["nickname"] = nickname or snap.get("name") or ""
+        try:
+            st_imp, joined = _relay_json_request(
+                "POST",
+                "/api/watch/kook/import",
+                import_payload,
+                timeout=12,
+                relay_url=target_node["url"],
+            )
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            return self._send(502, {"ok": False, "error": "无法连接目标服务器节点：" + str(e)})
+        if st_imp == 404:
+            return self._send(502, {"ok": False, "error": "目标服务器暂不支持迁移接口，请上传最新版 watch_relay.py 并重启"})
+        if st_imp != 200 or not joined.get("ok"):
+            return self._send(st_imp if st_imp >= 400 else 400, joined)
+        new_code = str(joined.get("code") or "")
+        new_sid = str(joined.get("sessionId") or "")
+        new_base = "relay://%s/%s" % (target_node["id"], new_code)
+        # 3) 迁移本机内存中的房间 Cookie 缓存至新会话
+        with _watch_kook_lock:
+            prev_ck = _watch_kook_cookies.pop(ksid, None)
+            if new_sid:
+                _watch_kook_cookies[new_sid] = {
+                    "code": new_code,
+                    "roomId": str(joined.get("roomId") or room_id),
+                    "relayUrl": str(target_node.get("url") or ""),
+                    "cookies": (prev_ck.get("cookies") if isinstance(prev_ck, dict) else {}) or {},
+                }
+        if new_sid and joined.get("hasCookie") and joined.get("mediaKey"):
+            if not (_watch_kook_cookies.get(new_sid) or {}).get("cookies"):
+                _kook_fetch_and_cache_cookies(
+                    new_code, new_sid, joined.get("mediaKey"), room_id, relay_url=target_node["url"])
+        # 4) 通知旧节点向所有在线成员广播 room-migrated 并在 2 秒后清理旧房间
+        try:
+            _relay_json_request(
+                "POST",
+                "/w/%s/api/watch/migrate-done" % old_code,
+                {
+                    "session": ksid,
+                    "ownerToken": owner_tok,
+                    "newBase": new_base,
+                    "newNodeId": target_node["id"],
+                    "newNodeName": target_node["name"],
+                },
+                timeout=6,
+                relay_url=old_node["url"],
+            )
+        except Exception:
+            pass
+        joined["relayUrl"] = new_base
+        joined["nodeId"] = target_node["id"]
+        joined["nodeName"] = target_node["name"]
+        return self._send(200, joined)
+
+    def _post_api_watch_kook_cookie_sync(self, path, parsed, body):
+        raw_base = str(body.get("base") or "").strip()
+        parsed_opaque = watch_relay.parse_opaque_relay(raw_base)
+        ksid = str(body.get("session") or "").strip()
+        room_id = str(body.get("roomId") or "").strip()
+        if not parsed_opaque or not ksid or not room_id:
+            return self._send(400, {"ok": False, "error": "持久房间参数无效"})
+        node = _find_relay_node(parsed_opaque[0])
+        if not node:
+            return self._send(400, {"ok": False, "error": "房间所属节点不在允许列表中"})
+        status, out = _kook_sync_cookies_to_room(parsed_opaque[1], ksid, room_id, relay_url=node["url"])
+        return self._send(status, out)
+
+    def _post_api_watch_kook_cookie_refresh(self, path, parsed, body):
+        raw_base = str(body.get("base") or "").strip()
+        parsed_opaque = watch_relay.parse_opaque_relay(raw_base)
+        ksid = str(body.get("session") or "").strip()
+        mkey = str(body.get("mediaKey") or "").strip()
+        room_id = str(body.get("roomId") or "").strip()
+        if not parsed_opaque or not ksid or not mkey:
+            return self._send(400, {"ok": False, "error": "持久房间参数无效"})
+        node = _find_relay_node(parsed_opaque[0])
+        if not node:
+            return self._send(400, {"ok": False, "error": "房间所属节点不在允许列表中"})
+        ok = _kook_fetch_and_cache_cookies(parsed_opaque[1], ksid, mkey, room_id, relay_url=node["url"])
+        return self._send(200, {"ok": True, "hasCookie": bool(ok)})
+
+    def _post_api_watch_create(self, path, parsed, body):
+        scope = body.get("scope")
+        if scope == "kook":
+            # KOOK 持久房间: 仅在注册时选择延迟最低的允许节点创建并持久化
+            payload = {
+                "nickname": body.get("nickname") or "",
+                "roomName": body.get("roomName") or body.get("nickname") or "",
+                "roomCode": body.get("roomCode") or "",
+                "password": body.get("password") or "",
+                "memberLimit": body.get("memberLimit", 0),
+                "mediaMode": body.get("mediaMode") or "all",
+            }
+            dev_owner_tok = _device_kook_owner_token()
+            if dev_owner_tok:
+                payload["ownerToken"] = dev_owner_tok
+            cookies = _collect_shareable_cookies()
+            cookies, cookie_meta = _select_room_cookies(cookies, {})
+            if cookies:
+                nonce = secrets.token_urlsafe(16)
+                try:
+                    payload["cookieEnvelope"] = watch_relay.seal_wire("create|" + nonce, cookies)
+                    payload["cookieNonce"] = nonce
+                except ValueError:
+                    cookies = {}
+            try:
+                node, latency_ms = _select_register_relay(body.get("nodeId"))
+                status, out = _relay_json_request(
+                    "POST", "/api/watch/kook/create", payload, timeout=10, relay_url=node["url"])
+            except (ConnectionResetError, http.client.RemoteDisconnected) as e:
+                return self._send(502, {
+                    "ok": False,
+                    "error": "服务器断开了持久房间创建连接（请确认已将最新 watch_relay.py 上传到服务器并重启）：" + str(e),
+                })
+            except (OSError, http.client.HTTPException, ValueError) as e:
+                return self._send(502, {"ok": False, "error": "无法连接持久房间服务器：" + str(e)})
+            if status == 404:
+                return self._send(502, {
+                    "ok": False,
+                    "error": "服务器暂不支持 KOOK 持久房间接口，请将最新版 watch_relay.py 上传到服务器并重启",
+                })
+            if status != 200 or not out.get("ok"):
+                return self._send(status if status >= 400 else 400, out)
+            owner_token = out.pop("ownerToken", "")
+            if owner_token and out.get("roomId"):
+                _kook_save_owner_token(out["roomId"], owner_token)
+            code = out.get("code") or ""
+            ksid = out.get("sessionId") or ""
+            if code and ksid:
+                cookies = _kook_confirmed_cookies(out, cookies)
+                with _watch_kook_lock:
+                    _watch_kook_cookies[ksid] = {
+                        "code": code,
+                        "roomId": str(out.get("roomId") or ""),
+                        "relayUrl": str(node.get("url") or ""),
+                        "cookies": cookies,
+                    }
+                out["relayUrl"] = "relay://%s/%s" % (node["id"], code)
+                out["nodeId"] = node["id"]
+                out["nodeName"] = node["name"]
+                out["latencyMs"] = latency_ms
+                _watch_cookie_meta_save(out.get("roomId"), cookie_meta)
+            return self._send(200, out)
+        native_ips = body.get("lanIps") if MOBILE_UI else None
+        server_room = scope == "server"
+        if isinstance(native_ips, list):
+            native_ips = _watch_native_lan_ips(native_ips)
+            if not native_ips and not server_room:
+                return self._send(409, {"error": "手机未取得 Wi-Fi 局域网地址，请连上 Wi-Fi 后重试"})
+        else:
+            native_ips = None
+        with WATCH.cond:
+            previous_host = WATCH.host_id
+            out = WATCH.create(body)
+        if not out.get("ok"):
+            return self._send(400, out)
+        _watch_stop_relay(previous_host)
+        sid = out.get("sessionId")
+        if sid:
+            if server_room:
+                with _watch_lan_lock:
+                    old_listeners = _watch_lan_servers[:]
+                    _watch_lan_servers.clear()
+                for listener in old_listeners:
+                    listener.shutdown()
+                    listener.server_close()
+                relay = _watch_start_relay(sid, preferred_node_id=body.get("nodeId"))
+                if not relay["ok"]:
+                    WATCH.leave(sid)
+                    return self._send(502, relay)
+                out.update(relay)
+                out["sessionId"] = _watch_public_id(sid, create=True)
+                return self._send(200, out)
+            urls = _watch_ensure_lan() if native_ips is None else _watch_ensure_lan(native_ips)
+            if native_ips is not None and not urls:
+                WATCH.leave(sid)
+                return self._send(503, {"error": "无法在手机的 Wi-Fi 地址上启动房间，请重新连接 Wi-Fi 后重试"})
+            out["sessionId"] = _watch_public_id(sid, create=True)
+            out["lanUrls"] = urls
+        return self._send(200, out)
+
+    def _post_api_watch_host_restore(self, path, parsed, body):
+        public_sid = str(body.get("session") or "")
+        private_sid = _watch_private_id(public_sid)
+        if public_sid and not private_sid:
+            with WATCH.cond:
+                if public_sid in WATCH.sessions:
+                    private_sid = public_sid
+        body = dict(body, session=private_sid)
+        out = WATCH.reconnect_host(body)
+        sid = out.get("sessionId")
+        if sid:
+            out["sessionId"] = _watch_public_id(sid, create=True)
+            out["lanUrls"] = _watch_ensure_lan()
+        return self._send(200 if out.get("ok") else 403, out)
+
+    def _post_api_watch_join(self, path, parsed, body):
+        out = WATCH.join(body)
+        sid = out.get("sessionId")
+        if sid:
+            out["sessionId"] = _watch_public_id(sid, create=True)
+        return self._send(200, out)
+
+    def _post_api_room_commit(self, path, parsed, body):
+        out = _room_commit(body)
+        return self._send(200 if out.get("ok") else 400, out)
+
+    def _post_api_room_discovery(self, path, parsed, body):
+        if body.get("t") not in ("join", "offer", "answer", "bye"):
+            return self._send(400, {"ok": False, "error": "类型无效"})
+        return self._send(200, {"ok": discovery.send(body)})
+
+    def _post_api_search_history(self, path, parsed, body):
+        items = body.get("items") if isinstance(body, dict) else []
+        if not isinstance(items, list):
+            return self._send(400, {"error": "搜索记录格式无效"})
+        saved = _save_search_history(items)
+        return self._send(200, {"ok": True, "items": saved})
+
+    def _post_api_queue(self, path, parsed, body):
+        err = _validate_queue(body)
+        if err:
+            return self._send(400, {"error": "队列数据无效: " + err})
+        with _queue_lock:
+            _save_queue(body)
+        return self._send(200, {"ok": True})
+
+    def _post_api_settings(self, path, parsed, body):
+        err = _validate_settings(body)
+        if err:
+            return self._send(400, {"error": "设置数据无效: " + err})
+        if "appearance" in body:
+            body = dict(body, appearance=_normalize_appearance(body.get("appearance")))
+        if "audioQuality" in body:
+            body = dict(body, audioQuality=_normalize_audio_quality(body.get("audioQuality")))
+        _save_settings(body)
+        if "audioQuality" in body:
+            _set_audio_quality(body["audioQuality"])
+        if "proxy" in body:
+            try:
+                common.configure_proxy(body["proxy"])
+            except Exception as e:
+                return self._send(400, {"error": "代理配置失败: %s" % e})
+        if "githubAccel" in body:
+            updater.configure_github_accel(body["githubAccel"])
+        return self._send(200, {"ok": True})
+
+    def _post_api_appearance(self, path, parsed, body):
+        raw_appearance = body.get("appearance")
+        if raw_appearance not in _APPEARANCE_STYLES and raw_appearance not in ("capsule", "glass-light"):
+            return self._send(400, {"error": "界面样式无效"})
+        appearance = _normalize_appearance(raw_appearance)
+        patch = {"appearance": appearance}
+        if "audioQuality" in body:
+            aq = str(body.get("audioQuality") or "").strip().lower()
+            if aq not in _AUDIO_QUALITIES:
+                return self._send(400, {"error": "音乐音质选项无效"})
+            patch["audioQuality"] = aq
+        if "biliAnonymous" in body:
+            if not isinstance(body["biliAnonymous"], bool):
+                return self._send(400, {"error": "匿名观看开关值无效"})
+            patch["biliAnonymous"] = body["biliAnonymous"]
+        if "biliFeedCols" in body:
+            cols = body["biliFeedCols"]
+            if isinstance(cols, bool) or not isinstance(cols, int) or cols not in (1, 2, 3, 4, 5):
+                return self._send(400, {"error": "视频卡片列数须为 1–5"})
+            patch["biliFeedCols"] = cols
+        if "proxy" in body:
+            err = _validate_proxy(body["proxy"])
+            if err:
+                return self._send(400, {"error": _proxy_error_text(err)})
+            patch["proxy"] = _normalize_proxy_out(body["proxy"])
+        if "githubAccel" in body:
+            err = _validate_github_accel(body["githubAccel"])
+            if err:
+                return self._send(400, {"error": _github_accel_error_text(err)})
+            patch["githubAccel"] = _normalize_github_accel_out(body["githubAccel"])
+        if "skin" in body:
+            err = _validate_skin(body["skin"])
+            if err:
+                return self._send(400, {"error": "皮肤配置无效: " + err})
+            patch["skin"] = body["skin"]
+        _save_settings(patch, merge=True)
+        if "proxy" in patch:
+            try:
+                common.configure_proxy(patch["proxy"])
+            except Exception as e:
+                return self._send(400, {"error": "代理配置失败: %s" % e})
+        if "githubAccel" in patch:
+            updater.configure_github_accel(patch["githubAccel"])
+        if "audioQuality" in patch:
+            _set_audio_quality(patch["audioQuality"])
+        st = _load_settings()
+        saved_cols = st.get("biliFeedCols")
+        if not isinstance(saved_cols, int) or isinstance(saved_cols, bool) or saved_cols not in (1, 2, 3, 4, 5):
+            saved_cols = 2
+        return self._send(200, {
+            "ok": True,
+            "appearance": _normalize_appearance(st.get("appearance", appearance)),
+            "audioQuality": _normalize_audio_quality(st.get("audioQuality")),
+            "biliAnonymous": bool(st.get("biliAnonymous", False)),
+            "biliFeedCols": saved_cols,
+            "proxy": _normalize_proxy_out(st.get("proxy")),
+            "githubAccel": _normalize_github_accel_out(st.get("githubAccel")),
+            "skin": st.get("skin") if isinstance(st.get("skin"), dict) else {
+                "enabled": False, "type": "", "url": "", "data": "", "fit": "cover", "name": "", "size": 0
+            },
+        })
+
+    def _post_api_netease_manual(self, path, parsed, body):
+        return self._send(200, netease.manual_cookie(body.get("cookie", "")))
+
+    def _post_api_netease_sms_send(self, path, parsed, body):
+        try:
+            return self._send(200, netease.sms_send(
+                body.get("phone", ""), body.get("ctcode", "86")))
+        except Exception as e:
+            return self._send(200, {"error": str(e)})
+
+    def _post_api_netease_sms_login(self, path, parsed, body):
+        try:
+            return self._send(200, netease.login_cellphone(
+                body.get("phone", ""), body.get("captcha", ""),
+                body.get("ctcode", "86")))
+        except Exception as e:
+            return self._send(200, {"error": str(e)})
+
+    def _post_api_netease_logout(self, path, parsed, body):
+        return self._send(200, netease.logout())
+
+    def _post_api_qq_manual(self, path, parsed, body):
+        return self._send(200, qq.manual_cookie(body.get("cookie", "")))
+
+    def _post_api_qq_refresh(self, path, parsed, body):
+        return self._send(200, qq.refresh_cookie(force=True))
+
+    def _post_api_qq_logout(self, path, parsed, body):
+        return self._send(200, qq.logout())
+
+    def _post_api_bili_logout(self, path, parsed, body):
+        return self._send(200, bilibili.logout())
+
+    def _post_api_bili_manual(self, path, parsed, body):
+        return self._send(200, bilibili.manual_cookie(body.get("cookie", "")))
+
+    def _post_api_douyin_manual(self, path, parsed, body):
+        return self._send(200, douyin.manual_cookie(body.get("cookie", "")))
+
+    def _post_api_douyin_logout(self, path, parsed, body):
+        return self._send(200, douyin.logout())
+
+    def _post_api_douyu_manual(self, path, parsed, body):
+        return self._send(200, douyu.manual_cookie(body.get("cookie", "")))
+
+    def _post_api_douyu_logout(self, path, parsed, body):
+        return self._send(200, douyu.logout())
+
+    def _post_api_douyu_live_history(self, path, parsed, body):
+        try:
+            return self._send(200, douyu.update_live_history(body))
+        except OSError:
+            return self._send(500, {"ok": False, "error": "无法保存斗鱼观看历史"})
+
+    def _post_api_douyu_live_send_dm(self, path, parsed, body):
+        try:
+            room = body.get("room_id") or body.get("id") or 0
+            text = body.get("text") or body.get("msg") or ""
+            res = douyu.live_send_danmaku(room, text, color=body.get("color", 0))
+            if not res.get("ok"):
+                # ws 直连会被斗鱼按会话风控拒绝(288), 回退到官方页面内真实输入发送
+                hook = globals().get("douyu_page_sender")
+                if hook:
+                    alt = hook(room, text)
+                    if alt and alt.get("ok"):
+                        res = alt
+            if res.get("ok"):
+                # 自己发的弹幕立即本地回显, 不必等服务端广播回来
+                try:
+                    ck = douyu.export_cookie() or {}
+                    nick = douyu._decode_name(
+                        ck.get("acf_nickname") or ck.get("acf_username") or "") or "我"
+                    douyu.queue_local_danmaku(room, text, nick)
+                except Exception:
+                    pass
+            return self._send(200, res)
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+    def _post_api_bili_send_dm(self, path, parsed, body):
+        try:
+            s = {"id": body.get("id"), "extra": body.get("extra") or {}}
+            return self._send(200, bilibili.send_danmaku(
+                s, body.get("text", ""), body.get("mode", 1),
+                body.get("color", 16777215), body.get("fontsize", 25),
+                body.get("progress", 0), body.get("length", 0)))
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+    def _post_api_bili_share(self, path, parsed, body):
+        try:
+            s = {"id": body.get("id"), "extra": body.get("extra") or {}}
+            return self._send(200, bilibili.share_url(s))
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+    def _post_api_bili_like(self, path, parsed, body):
+        try:
+            s = {"id": body.get("id"), "extra": body.get("extra") or {}}
+            return self._send(200, bilibili.like_video(s, body.get("like", 1)))
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+    def _post_api_bili_coin(self, path, parsed, body):
+        try:
+            s = {"id": body.get("id"), "extra": body.get("extra") or {}}
+            return self._send(200, bilibili.coin_video(
+                s, body.get("multiply", 1), body.get("select_like", 0)))
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+    def _post_api_bili_cmt_like(self, path, parsed, body):
+        try:
+            s = {"id": body.get("id"), "extra": body.get("extra") or {}}
+            return self._send(200, bilibili.like_comment(
+                s, body.get("rpid"), body.get("like", 1)))
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+    def _post_api_bili_cmt_post(self, path, parsed, body):
+        try:
+            s = {"id": body.get("id"), "extra": body.get("extra") or {}}
+            return self._send(200, bilibili.post_comment(
+                s, body.get("text", ""), body.get("root", 0), body.get("parent", 0)))
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+    def _post_api_bili_cmt_del(self, path, parsed, body):
+        try:
+            s = {"id": body.get("id"), "extra": body.get("extra") or {}}
+            return self._send(200, bilibili.delete_comment(
+                s, body.get("rpid")))
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+    def _post_api_bili_follow(self, path, parsed, body):
+        try:
+            return self._send(200, bilibili.follow_up(
+                mid=body.get("mid"),
+                bvid=body.get("bvid"),
+                follow=body.get("follow", 1)))
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+    def _post_api_bili_live_send_dm(self, path, parsed, body):
+        try:
+            return self._send(200, bilibili.live_send_danmaku(
+                body.get("room_id") or body.get("id") or 0,
+                body.get("text") or body.get("msg") or "",
+                color=body.get("color", 16777215)))
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+    def _post_api_bili_history_report(self, path, parsed, body):
+        if bool(_load_settings().get("biliAnonymous", False)):
+            return self._send(200, {"ok": True, "skipped": True, "anonymous": True})
+        try:
+            s = {"id": body.get("id"), "extra": body.get("extra") or {}}
+            return self._send(200, bilibili.report_history(
+                s, progress=body.get("progress", 0),
+                finished=bool(body.get("finished")),
+                started=bool(body.get("started"))))
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+    def _post_api_bili_history_delete(self, path, parsed, body):
+        try:
+            return self._send(200, bilibili.delete_history(
+                kid=body.get("kid") or "",
+                aid=body.get("aid") or 0,
+                bvid=body.get("bvid") or body.get("id") or "",
+                business=body.get("business") or "archive"))
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+    def _post_api_bili_history_clear(self, path, parsed, body):
+        try:
+            return self._send(200, bilibili.clear_history())
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+    def _post_api_bili_history_shadow(self, path, parsed, body):
+        try:
+            return self._send(200, bilibili.set_history_shadow(bool(body.get("paused"))))
+        except Exception as e:
+            return self._send(200, {"ok": False, "error": str(e)})
+
+    def _post_api_dl_add(self, path, parsed, body):
+        song = body.get("song") or {}
+        if not song.get("source") or not song.get("id"):
+            return self._send(200, {"error": "歌曲信息无效"})
+        req_q = body.get("quality") or None
+        tid = _dl_enqueue(song, quality=req_q)
+        return self._send(200, {"ok": True, "task_id": tid})
+
+    def _post_api_dl_clear(self, path, parsed, body):
+        _dl_clear_finished()
+        return self._send(200, {"ok": True})
+
+    def _post_api_dl_retry(self, path, parsed, body):
+        ok = _dl_retry(body.get("task_id") or "")
+        return self._send(200, {"ok": True} if ok else {"error": "任务不存在或无需重试"})
+
+    def _post_api_dl_cancel(self, path, parsed, body):
+        ok = _dl_cancel(body.get("task_id") or "")
+        return self._send(200, {"ok": True} if ok else {"error": "任务不存在或已结束"})
+
+    def _post_api_dl_delete(self, path, parsed, body):
+        fname = os.path.basename(body.get("file") or "")
+        if not fname:
+            return self._send(200, {"error": "参数无效"})
+        fp = os.path.join(DL_DIR, fname)
+        try:
+            with _dl_lock:
+                if os.path.isfile(fp):
+                    os.remove(fp)
+                _dl_save([it for it in _dl_load() if it.get("file") != fname])
+        except Exception as e:
+            return self._send(200, {"error": "删除失败: %s" % e})
+        return self._send(200, {"ok": True})
 
     def do_POST(self):
         if self.server.server_address[0] not in ("127.0.0.1", "localhost", "::1"):
@@ -4509,286 +5368,9 @@ class Handler(BaseHTTPRequestHandler):
         body = self._json_body()
         if body is None:
             return self._send(400, {"error": "请求体无效或过大"})
-        if path == "/api/watch/nickname":
-            nickname = body.get("nickname")
-            if not isinstance(nickname, str) or len(nickname.strip()) > 20:
-                return self._send(400, {"error": "请输入不超过 20 个字符的昵称"})
-            try:
-                return self._send(200, {"nickname": _watch_client_nickname(nickname.strip())})
-            except OSError:
-                return self._send(500, {"error": "无法保存本地昵称"})
-        if path == "/api/watch/last-room":
-            # 只保存恢复所需的信息，不记录房间密码、媒体密钥或 Cookie。
-            saved = {}
-            if body.get("session"):
-                saved = {k: str(body.get(k) or "")[:256] for k in ("session", "base", "roomId", "name")}
-                saved["persistent"] = body.get("persistent") is True
-            try:
-                secure_store.save_json(WATCH_LAST_ROOM_FILE, saved)
-                return self._send(200, {"ok": True})
-            except OSError:
-                return self._send(500, {"error": "无法保存房间连接"})
-        if path == "/api/update/relays":
-            cur_ver, _ = _get_relay_pool()
-            out = updater.update_relays_from_github(
-                DATA_RELAYS_FILE, current_relays_version=cur_ver, force=bool(body.get("force")))
-            if out.get("ok"):
-                _reload_relays()
-                out["relays"] = _get_relays_status(probe=True)
-            return self._send(200 if out.get("ok") else 502, out)
-        if path == "/api/update/download":
-            out = updater.start_download(
-                body.get("assetUrl"), body.get("assetName"),
-                body.get("version"), body.get("sha256"), DATA_DIR)
-            return self._send(200 if out.get("ok") else 400, out)
-        if path == "/api/update/install":
-            fp = str(body.get("filePath") or "")
-            if MOBILE_UI:
-                updates_dir = os.path.abspath(os.path.join(DATA_DIR, "updates"))
-                ap = os.path.abspath(fp)
-                if not ap.startswith(updates_dir + os.sep) or not os.path.isfile(ap):
-                    return self._send(400, {"ok": False, "error": "安装包不存在，请重新下载"})
-                return self._send(200, {"ok": True, "nativeInstall": True, "filePath": ap})
-            out = updater.install_desktop_update(fp, DATA_DIR)
-            if out.get("ok") and out.get("shouldExit"):
-                threading.Timer(1.2, os._exit, args=(0,)).start()
-            return self._send(200 if out.get("ok") else 400, out)
-        if path == "/api/watch/kook/switch-node":
-            raw_base = str(body.get("base") or "").strip()
-            parsed_opaque = watch_relay.parse_opaque_relay(raw_base)
-            ksid = str(body.get("session") or "").strip()
-            room_id = str(body.get("roomId") or "").strip()
-            target_id = str(body.get("targetNodeId") or "").strip()
-            nickname = str(body.get("nickname") or "").strip()
-            if not parsed_opaque or not ksid or not room_id or not target_id:
-                return self._send(400, {"ok": False, "error": "切换节点参数无效"})
-            old_node_id, old_code = parsed_opaque
-            old_node = _find_relay_node(old_node_id)
-            target_node = _find_relay_node(target_id)
-            if not old_node or not target_node or not target_node.get("enabled", True):
-                return self._send(400, {"ok": False, "error": "目标服务器节点不可用"})
-            if old_node["id"] == target_node["id"]:
-                return self._send(200, {
-                    "ok": True, "unchanged": True,
-                    "relayUrl": "relay://%s/%s" % (old_node["id"], old_code),
-                    "nodeId": old_node["id"], "nodeName": old_node["name"],
-                })
-            owner_tok = _kook_get_owner_token(room_id)
-            # 1) 从原节点导出完整快照(含成员凭证哈希、聊天记录、播放状态与信道重加密 Cookie)
-            try:
-                st_exp, snap = _relay_json_request(
-                    "POST",
-                    "/w/%s/api/watch/export" % old_code,
-                    {"session": ksid, "ownerToken": owner_tok},
-                    timeout=10,
-                    relay_url=old_node["url"],
-                )
-            except (OSError, http.client.HTTPException, ValueError) as e:
-                return self._send(502, {"ok": False, "error": "无法从原节点导出房间：" + str(e)})
-            if st_exp == 404:
-                return self._send(502, {"ok": False, "error": "原服务器暂不支持迁移接口，请上传最新版 watch_relay.py 并重启"})
-            if st_exp != 200 or not snap.get("ok"):
-                return self._send(st_exp if st_exp >= 400 else 400, snap)
-            # 2) 导入到目标节点并建立新创建者会话
-            import_payload = dict(snap)
-            import_payload["ownerToken"] = owner_tok
-            import_payload["nickname"] = nickname or snap.get("name") or ""
-            try:
-                st_imp, joined = _relay_json_request(
-                    "POST",
-                    "/api/watch/kook/import",
-                    import_payload,
-                    timeout=12,
-                    relay_url=target_node["url"],
-                )
-            except (OSError, http.client.HTTPException, ValueError) as e:
-                return self._send(502, {"ok": False, "error": "无法连接目标服务器节点：" + str(e)})
-            if st_imp == 404:
-                return self._send(502, {"ok": False, "error": "目标服务器暂不支持迁移接口，请上传最新版 watch_relay.py 并重启"})
-            if st_imp != 200 or not joined.get("ok"):
-                return self._send(st_imp if st_imp >= 400 else 400, joined)
-            new_code = str(joined.get("code") or "")
-            new_sid = str(joined.get("sessionId") or "")
-            new_base = "relay://%s/%s" % (target_node["id"], new_code)
-            # 3) 迁移本机内存中的房间 Cookie 缓存至新会话
-            with _watch_kook_lock:
-                prev_ck = _watch_kook_cookies.pop(ksid, None)
-                if new_sid:
-                    _watch_kook_cookies[new_sid] = {
-                        "code": new_code,
-                        "roomId": str(joined.get("roomId") or room_id),
-                        "relayUrl": str(target_node.get("url") or ""),
-                        "cookies": (prev_ck.get("cookies") if isinstance(prev_ck, dict) else {}) or {},
-                    }
-            if new_sid and joined.get("hasCookie") and joined.get("mediaKey"):
-                if not (_watch_kook_cookies.get(new_sid) or {}).get("cookies"):
-                    _kook_fetch_and_cache_cookies(
-                        new_code, new_sid, joined.get("mediaKey"), room_id, relay_url=target_node["url"])
-            # 4) 通知旧节点向所有在线成员广播 room-migrated 并在 2 秒后清理旧房间
-            try:
-                _relay_json_request(
-                    "POST",
-                    "/w/%s/api/watch/migrate-done" % old_code,
-                    {
-                        "session": ksid,
-                        "ownerToken": owner_tok,
-                        "newBase": new_base,
-                        "newNodeId": target_node["id"],
-                        "newNodeName": target_node["name"],
-                    },
-                    timeout=6,
-                    relay_url=old_node["url"],
-                )
-            except Exception:
-                pass
-            joined["relayUrl"] = new_base
-            joined["nodeId"] = target_node["id"]
-            joined["nodeName"] = target_node["name"]
-            return self._send(200, joined)
-        if path == "/api/watch/kook/cookie-sync":
-            raw_base = str(body.get("base") or "").strip()
-            parsed_opaque = watch_relay.parse_opaque_relay(raw_base)
-            ksid = str(body.get("session") or "").strip()
-            room_id = str(body.get("roomId") or "").strip()
-            if not parsed_opaque or not ksid or not room_id:
-                return self._send(400, {"ok": False, "error": "持久房间参数无效"})
-            node = _find_relay_node(parsed_opaque[0])
-            if not node:
-                return self._send(400, {"ok": False, "error": "房间所属节点不在允许列表中"})
-            status, out = _kook_sync_cookies_to_room(parsed_opaque[1], ksid, room_id, relay_url=node["url"])
-            return self._send(status, out)
-        if path == "/api/watch/kook/cookie-refresh":
-            raw_base = str(body.get("base") or "").strip()
-            parsed_opaque = watch_relay.parse_opaque_relay(raw_base)
-            ksid = str(body.get("session") or "").strip()
-            mkey = str(body.get("mediaKey") or "").strip()
-            room_id = str(body.get("roomId") or "").strip()
-            if not parsed_opaque or not ksid or not mkey:
-                return self._send(400, {"ok": False, "error": "持久房间参数无效"})
-            node = _find_relay_node(parsed_opaque[0])
-            if not node:
-                return self._send(400, {"ok": False, "error": "房间所属节点不在允许列表中"})
-            ok = _kook_fetch_and_cache_cookies(parsed_opaque[1], ksid, mkey, room_id, relay_url=node["url"])
-            return self._send(200, {"ok": True, "hasCookie": bool(ok)})
-        if path == "/api/watch/create":
-            scope = body.get("scope")
-            if scope == "kook":
-                # KOOK 持久房间: 仅在注册时选择延迟最低的允许节点创建并持久化
-                payload = {
-                    "nickname": body.get("nickname") or "",
-                    "roomName": body.get("roomName") or body.get("nickname") or "",
-                    "roomCode": body.get("roomCode") or "",
-                    "password": body.get("password") or "",
-                    "memberLimit": body.get("memberLimit", 0),
-                    "mediaMode": body.get("mediaMode") or "all",
-                }
-                dev_owner_tok = _device_kook_owner_token()
-                if dev_owner_tok:
-                    payload["ownerToken"] = dev_owner_tok
-                cookies = _collect_shareable_cookies()
-                cookies, cookie_meta = _select_room_cookies(cookies, {})
-                if cookies:
-                    nonce = secrets.token_urlsafe(16)
-                    try:
-                        payload["cookieEnvelope"] = watch_relay.seal_wire("create|" + nonce, cookies)
-                        payload["cookieNonce"] = nonce
-                    except ValueError:
-                        cookies = {}
-                try:
-                    node, latency_ms = _select_register_relay(body.get("nodeId"))
-                    status, out = _relay_json_request(
-                        "POST", "/api/watch/kook/create", payload, timeout=10, relay_url=node["url"])
-                except (ConnectionResetError, http.client.RemoteDisconnected) as e:
-                    return self._send(502, {
-                        "ok": False,
-                        "error": "服务器断开了持久房间创建连接（请确认已将最新 watch_relay.py 上传到服务器并重启）：" + str(e),
-                    })
-                except (OSError, http.client.HTTPException, ValueError) as e:
-                    return self._send(502, {"ok": False, "error": "无法连接持久房间服务器：" + str(e)})
-                if status == 404:
-                    return self._send(502, {
-                        "ok": False,
-                        "error": "服务器暂不支持 KOOK 持久房间接口，请将最新版 watch_relay.py 上传到服务器并重启",
-                    })
-                if status != 200 or not out.get("ok"):
-                    return self._send(status if status >= 400 else 400, out)
-                owner_token = out.pop("ownerToken", "")
-                if owner_token and out.get("roomId"):
-                    _kook_save_owner_token(out["roomId"], owner_token)
-                code = out.get("code") or ""
-                ksid = out.get("sessionId") or ""
-                if code and ksid:
-                    cookies = _kook_confirmed_cookies(out, cookies)
-                    with _watch_kook_lock:
-                        _watch_kook_cookies[ksid] = {
-                            "code": code,
-                            "roomId": str(out.get("roomId") or ""),
-                            "relayUrl": str(node.get("url") or ""),
-                            "cookies": cookies,
-                        }
-                    out["relayUrl"] = "relay://%s/%s" % (node["id"], code)
-                    out["nodeId"] = node["id"]
-                    out["nodeName"] = node["name"]
-                    out["latencyMs"] = latency_ms
-                    _watch_cookie_meta_save(out.get("roomId"), cookie_meta)
-                return self._send(200, out)
-            native_ips = body.get("lanIps") if MOBILE_UI else None
-            server_room = scope == "server"
-            if isinstance(native_ips, list):
-                native_ips = _watch_native_lan_ips(native_ips)
-                if not native_ips and not server_room:
-                    return self._send(409, {"error": "手机未取得 Wi-Fi 局域网地址，请连上 Wi-Fi 后重试"})
-            else:
-                native_ips = None
-            with WATCH.cond:
-                previous_host = WATCH.host_id
-                out = WATCH.create(body)
-            if not out.get("ok"):
-                return self._send(400, out)
-            _watch_stop_relay(previous_host)
-            sid = out.get("sessionId")
-            if sid:
-                if server_room:
-                    with _watch_lan_lock:
-                        old_listeners = _watch_lan_servers[:]
-                        _watch_lan_servers.clear()
-                    for listener in old_listeners:
-                        listener.shutdown()
-                        listener.server_close()
-                    relay = _watch_start_relay(sid, preferred_node_id=body.get("nodeId"))
-                    if not relay["ok"]:
-                        WATCH.leave(sid)
-                        return self._send(502, relay)
-                    out.update(relay)
-                    out["sessionId"] = _watch_public_id(sid, create=True)
-                    return self._send(200, out)
-                urls = _watch_ensure_lan() if native_ips is None else _watch_ensure_lan(native_ips)
-                if native_ips is not None and not urls:
-                    WATCH.leave(sid)
-                    return self._send(503, {"error": "无法在手机的 Wi-Fi 地址上启动房间，请重新连接 Wi-Fi 后重试"})
-                out["sessionId"] = _watch_public_id(sid, create=True)
-                out["lanUrls"] = urls
-            return self._send(200, out)
-        if path == "/api/watch/host-restore":
-            public_sid = str(body.get("session") or "")
-            private_sid = _watch_private_id(public_sid)
-            if public_sid and not private_sid:
-                with WATCH.cond:
-                    if public_sid in WATCH.sessions:
-                        private_sid = public_sid
-            body = dict(body, session=private_sid)
-            out = WATCH.reconnect_host(body)
-            sid = out.get("sessionId")
-            if sid:
-                out["sessionId"] = _watch_public_id(sid, create=True)
-                out["lanUrls"] = _watch_ensure_lan()
-            return self._send(200 if out.get("ok") else 403, out)
-        if path == "/api/watch/join":
-            out = WATCH.join(body)
-            sid = out.get("sessionId")
-            if sid:
-                out["sessionId"] = _watch_public_id(sid, create=True)
-            return self._send(200, out)
+        _route = self._POST_ROUTES.get(path)
+        if _route:
+            return getattr(self, _route)(path, parsed, body)
         if path.startswith("/api/watch/"):
             sid = _watch_private_id(str(body.get("session") or ""))
             if path == "/api/watch/state":
@@ -4809,294 +5391,6 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 return self._send(404, {"ok": False, "error": "not found"})
             return self._send(200 if out.get("ok") else 403, out)
-        if path == "/api/room/commit":
-            out = _room_commit(body)
-            return self._send(200 if out.get("ok") else 400, out)
-        if path == "/api/room/discovery":
-            if body.get("t") not in ("join", "offer", "answer", "bye"):
-                return self._send(400, {"ok": False, "error": "类型无效"})
-            return self._send(200, {"ok": discovery.send(body)})
-        if path == "/api/search/history":
-            items = body.get("items") if isinstance(body, dict) else []
-            if not isinstance(items, list):
-                return self._send(400, {"error": "搜索记录格式无效"})
-            saved = _save_search_history(items)
-            return self._send(200, {"ok": True, "items": saved})
-        if path == "/api/queue":
-            err = _validate_queue(body)
-            if err:
-                return self._send(400, {"error": "队列数据无效: " + err})
-            with _queue_lock:
-                _save_queue(body)
-            return self._send(200, {"ok": True})
-        if path == "/api/settings":
-            err = _validate_settings(body)
-            if err:
-                return self._send(400, {"error": "设置数据无效: " + err})
-            if "appearance" in body:
-                body = dict(body, appearance=_normalize_appearance(body.get("appearance")))
-            if "audioQuality" in body:
-                body = dict(body, audioQuality=_normalize_audio_quality(body.get("audioQuality")))
-            _save_settings(body)
-            if "audioQuality" in body:
-                _set_audio_quality(body["audioQuality"])
-            if "proxy" in body:
-                try:
-                    common.configure_proxy(body["proxy"])
-                except Exception as e:
-                    return self._send(400, {"error": "代理配置失败: %s" % e})
-            if "githubAccel" in body:
-                updater.configure_github_accel(body["githubAccel"])
-            return self._send(200, {"ok": True})
-        if path == "/api/appearance":
-            raw_appearance = body.get("appearance")
-            if raw_appearance not in _APPEARANCE_STYLES and raw_appearance not in ("capsule", "glass-light"):
-                return self._send(400, {"error": "界面样式无效"})
-            appearance = _normalize_appearance(raw_appearance)
-            patch = {"appearance": appearance}
-            if "audioQuality" in body:
-                aq = str(body.get("audioQuality") or "").strip().lower()
-                if aq not in _AUDIO_QUALITIES:
-                    return self._send(400, {"error": "音乐音质选项无效"})
-                patch["audioQuality"] = aq
-            if "biliAnonymous" in body:
-                if not isinstance(body["biliAnonymous"], bool):
-                    return self._send(400, {"error": "匿名观看开关值无效"})
-                patch["biliAnonymous"] = body["biliAnonymous"]
-            if "biliFeedCols" in body:
-                cols = body["biliFeedCols"]
-                if isinstance(cols, bool) or not isinstance(cols, int) or cols not in (1, 2, 3, 4, 5):
-                    return self._send(400, {"error": "视频卡片列数须为 1–5"})
-                patch["biliFeedCols"] = cols
-            if "proxy" in body:
-                err = _validate_proxy(body["proxy"])
-                if err:
-                    return self._send(400, {"error": _proxy_error_text(err)})
-                patch["proxy"] = _normalize_proxy_out(body["proxy"])
-            if "githubAccel" in body:
-                err = _validate_github_accel(body["githubAccel"])
-                if err:
-                    return self._send(400, {"error": _github_accel_error_text(err)})
-                patch["githubAccel"] = _normalize_github_accel_out(body["githubAccel"])
-            if "skin" in body:
-                err = _validate_skin(body["skin"])
-                if err:
-                    return self._send(400, {"error": "皮肤配置无效: " + err})
-                patch["skin"] = body["skin"]
-            _save_settings(patch, merge=True)
-            if "proxy" in patch:
-                try:
-                    common.configure_proxy(patch["proxy"])
-                except Exception as e:
-                    return self._send(400, {"error": "代理配置失败: %s" % e})
-            if "githubAccel" in patch:
-                updater.configure_github_accel(patch["githubAccel"])
-            if "audioQuality" in patch:
-                _set_audio_quality(patch["audioQuality"])
-            st = _load_settings()
-            saved_cols = st.get("biliFeedCols")
-            if not isinstance(saved_cols, int) or isinstance(saved_cols, bool) or saved_cols not in (1, 2, 3, 4, 5):
-                saved_cols = 2
-            return self._send(200, {
-                "ok": True,
-                "appearance": _normalize_appearance(st.get("appearance", appearance)),
-                "audioQuality": _normalize_audio_quality(st.get("audioQuality")),
-                "biliAnonymous": bool(st.get("biliAnonymous", False)),
-                "biliFeedCols": saved_cols,
-                "proxy": _normalize_proxy_out(st.get("proxy")),
-                "githubAccel": _normalize_github_accel_out(st.get("githubAccel")),
-                "skin": st.get("skin") if isinstance(st.get("skin"), dict) else {
-                    "enabled": False, "type": "", "url": "", "data": "", "fit": "cover", "name": "", "size": 0
-                },
-            })
-        if path == "/api/netease/manual":
-            return self._send(200, netease.manual_cookie(body.get("cookie", "")))
-        if path == "/api/netease/sms/send":
-            try:
-                return self._send(200, netease.sms_send(
-                    body.get("phone", ""), body.get("ctcode", "86")))
-            except Exception as e:
-                return self._send(200, {"error": str(e)})
-        if path == "/api/netease/sms/login":
-            try:
-                return self._send(200, netease.login_cellphone(
-                    body.get("phone", ""), body.get("captcha", ""),
-                    body.get("ctcode", "86")))
-            except Exception as e:
-                return self._send(200, {"error": str(e)})
-        if path == "/api/netease/logout":
-            return self._send(200, netease.logout())
-        if path == "/api/qq/manual":
-            return self._send(200, qq.manual_cookie(body.get("cookie", "")))
-        if path == "/api/qq/refresh":
-            return self._send(200, qq.refresh_cookie(force=True))
-        if path == "/api/qq/logout":
-            return self._send(200, qq.logout())
-        if path == "/api/bili/logout":
-            return self._send(200, bilibili.logout())
-        if path == "/api/bili/manual":
-            return self._send(200, bilibili.manual_cookie(body.get("cookie", "")))
-        if path == "/api/douyin/manual":
-            return self._send(200, douyin.manual_cookie(body.get("cookie", "")))
-        if path == "/api/douyin/logout":
-            return self._send(200, douyin.logout())
-        if path == "/api/douyu/manual":
-            return self._send(200, douyu.manual_cookie(body.get("cookie", "")))
-        if path == "/api/douyu/logout":
-            return self._send(200, douyu.logout())
-        if path == "/api/douyu/live/history":
-            try:
-                return self._send(200, douyu.update_live_history(body))
-            except OSError:
-                return self._send(500, {"ok": False, "error": "无法保存斗鱼观看历史"})
-        if path == "/api/douyu/live/send_dm":
-            try:
-                room = body.get("room_id") or body.get("id") or 0
-                text = body.get("text") or body.get("msg") or ""
-                res = douyu.live_send_danmaku(room, text, color=body.get("color", 0))
-                if not res.get("ok"):
-                    # ws 直连会被斗鱼按会话风控拒绝(288), 回退到官方页面内真实输入发送
-                    hook = globals().get("douyu_page_sender")
-                    if hook:
-                        alt = hook(room, text)
-                        if alt and alt.get("ok"):
-                            res = alt
-                if res.get("ok"):
-                    # 自己发的弹幕立即本地回显, 不必等服务端广播回来
-                    try:
-                        ck = douyu.export_cookie() or {}
-                        nick = douyu._decode_name(
-                            ck.get("acf_nickname") or ck.get("acf_username") or "") or "我"
-                        douyu.queue_local_danmaku(room, text, nick)
-                    except Exception:
-                        pass
-                return self._send(200, res)
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
-        if path == "/api/bili/send_dm":
-            try:
-                s = {"id": body.get("id"), "extra": body.get("extra") or {}}
-                return self._send(200, bilibili.send_danmaku(
-                    s, body.get("text", ""), body.get("mode", 1),
-                    body.get("color", 16777215), body.get("fontsize", 25),
-                    body.get("progress", 0), body.get("length", 0)))
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
-        if path == "/api/bili/share":
-            try:
-                s = {"id": body.get("id"), "extra": body.get("extra") or {}}
-                return self._send(200, bilibili.share_url(s))
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
-        if path == "/api/bili/like":
-            try:
-                s = {"id": body.get("id"), "extra": body.get("extra") or {}}
-                return self._send(200, bilibili.like_video(s, body.get("like", 1)))
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
-        if path == "/api/bili/coin":
-            try:
-                s = {"id": body.get("id"), "extra": body.get("extra") or {}}
-                return self._send(200, bilibili.coin_video(
-                    s, body.get("multiply", 1), body.get("select_like", 0)))
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
-        if path == "/api/bili/cmt_like":
-            try:
-                s = {"id": body.get("id"), "extra": body.get("extra") or {}}
-                return self._send(200, bilibili.like_comment(
-                    s, body.get("rpid"), body.get("like", 1)))
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
-        if path == "/api/bili/cmt_post":
-            try:
-                s = {"id": body.get("id"), "extra": body.get("extra") or {}}
-                return self._send(200, bilibili.post_comment(
-                    s, body.get("text", ""), body.get("root", 0), body.get("parent", 0)))
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
-        if path == "/api/bili/cmt_del":
-            try:
-                s = {"id": body.get("id"), "extra": body.get("extra") or {}}
-                return self._send(200, bilibili.delete_comment(
-                    s, body.get("rpid")))
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
-        if path == "/api/bili/follow":
-            try:
-                return self._send(200, bilibili.follow_up(
-                    mid=body.get("mid"),
-                    bvid=body.get("bvid"),
-                    follow=body.get("follow", 1)))
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
-        if path == "/api/bili/live/send_dm":
-            try:
-                return self._send(200, bilibili.live_send_danmaku(
-                    body.get("room_id") or body.get("id") or 0,
-                    body.get("text") or body.get("msg") or "",
-                    color=body.get("color", 16777215)))
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
-        if path == "/api/bili/history/report":
-            if bool(_load_settings().get("biliAnonymous", False)):
-                return self._send(200, {"ok": True, "skipped": True, "anonymous": True})
-            try:
-                s = {"id": body.get("id"), "extra": body.get("extra") or {}}
-                return self._send(200, bilibili.report_history(
-                    s, progress=body.get("progress", 0),
-                    finished=bool(body.get("finished")),
-                    started=bool(body.get("started"))))
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
-        if path == "/api/bili/history/delete":
-            try:
-                return self._send(200, bilibili.delete_history(
-                    kid=body.get("kid") or "",
-                    aid=body.get("aid") or 0,
-                    bvid=body.get("bvid") or body.get("id") or "",
-                    business=body.get("business") or "archive"))
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
-        if path == "/api/bili/history/clear":
-            try:
-                return self._send(200, bilibili.clear_history())
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
-        if path == "/api/bili/history/shadow":
-            try:
-                return self._send(200, bilibili.set_history_shadow(bool(body.get("paused"))))
-            except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
-        if path == "/api/dl/add":
-            song = body.get("song") or {}
-            if not song.get("source") or not song.get("id"):
-                return self._send(200, {"error": "歌曲信息无效"})
-            req_q = body.get("quality") or None
-            tid = _dl_enqueue(song, quality=req_q)
-            return self._send(200, {"ok": True, "task_id": tid})
-        if path == "/api/dl/clear":
-            _dl_clear_finished()
-            return self._send(200, {"ok": True})
-        if path == "/api/dl/retry":
-            ok = _dl_retry(body.get("task_id") or "")
-            return self._send(200, {"ok": True} if ok else {"error": "任务不存在或无需重试"})
-        if path == "/api/dl/cancel":
-            ok = _dl_cancel(body.get("task_id") or "")
-            return self._send(200, {"ok": True} if ok else {"error": "任务不存在或已结束"})
-        if path == "/api/dl/delete":
-            fname = os.path.basename(body.get("file") or "")
-            if not fname:
-                return self._send(200, {"error": "参数无效"})
-            fp = os.path.join(DL_DIR, fname)
-            try:
-                with _dl_lock:
-                    if os.path.isfile(fp):
-                        os.remove(fp)
-                    _dl_save([it for it in _dl_load() if it.get("file") != fname])
-            except Exception as e:
-                return self._send(200, {"error": "删除失败: %s" % e})
-            return self._send(200, {"ok": True})
         if path.startswith("/api/localplaylist/"):
             return self._local_pl_action(path.split("/")[-1], body)
         if path.startswith("/api/cloudplaylist/"):
