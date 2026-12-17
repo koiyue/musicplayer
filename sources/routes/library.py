@@ -8,6 +8,9 @@ from sources.providers.registry import registry
 import os
 import re
 import time
+import secrets
+import urllib.parse
+import urllib.request
 from ._core import S
 
 
@@ -362,3 +365,160 @@ class LibraryRoutes:
                     self.wfile.write(chunk)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             pass
+
+    def _get_api_downloads(self, path, parsed, qs, g):
+        with S.DOWNLOADS.lock:
+            items = S.DOWNLOADS.load_index()
+            known = {it.get("file") for it in items}
+            # 收编目录中未登记的音频(如旧版直接下载的文件); 下载中的 .part 不会被收编
+            if os.path.isdir(S.DL_DIR):
+                for fn in os.listdir(S.DL_DIR):
+                    stem, ext = os.path.splitext(fn)
+                    if ext.lower() not in S.AUDIO_EXTS or fn in known:
+                        continue
+                    fp = os.path.join(S.DL_DIR, fn)
+                    if not os.path.isfile(fp):
+                        continue
+                    if " - " in stem:
+                        title, artist = stem.split(" - ", 1)
+                    else:
+                        title, artist = stem, ""
+                    items.append({"id": fn, "file": fn, "title": title, "artist": artist,
+                                  "source": "", "size": os.path.getsize(fp),
+                                  "time": os.path.getmtime(fp)})
+            out = []
+            for it in items:
+                fp = os.path.join(S.DL_DIR, it.get("file") or "")
+                if it.get("file") and os.path.isfile(fp):
+                    it = dict(it)
+                    it["size"] = os.path.getsize(fp)
+                    out.append(it)
+            out.sort(key=lambda x: x.get("time") or 0, reverse=True)
+            S.DOWNLOADS.save_index(out)  # 清理已被手动删除的文件记录
+        return self._send(200, {"items": out})
+
+    def _local_pl_action(self, action, body):
+        import time as _t
+        # 类型违规一律在任何读写盘之前返回 HTTP 400; 业务错误仍保持既有 200 + {"error": ...} 约定
+        if action in ("create", "rename"):
+            name, code, err = S._validate_pl_name(body.get("name"))
+            if code:
+                return self._send(code, {"error": "歌单参数无效: " + err})
+        if action in ("delete", "rename", "seticon", "add", "remove"):
+            if not S._pl_id_ok(body.get("id")):
+                return self._send(400, {"error": "歌单参数无效: id:id_type"})
+        if action == "seticon":
+            icon, code, err = S._validate_icon(body.get("icon"))
+            if code:
+                return self._send(code, {"error": "歌单参数无效: " + err})
+        if action in ("add", "remove") and "song" in body and not isinstance(body["song"], dict):
+            return self._send(400, {"error": "歌单参数无效: song:song_not_object"})
+        with S._pl_lock:
+            d = S._load_pls()
+            lists = d["lists"]
+            if action == "create":
+                if not name:
+                    return self._send(200, {"error": "歌单名不能为空"})
+                pid = "pl%d" % int(_t.time() * 1000)
+                lists.append({"id": pid, "name": name, "created": int(_t.time()), "songs": []})
+                S._save_pls(d)
+                return self._send(200, {"ok": True, "id": pid})
+            if action == "delete":
+                pid = body.get("id")
+                d["lists"] = [l for l in lists if l.get("id") != pid]
+                S._save_pls(d)
+                return self._send(200, {"ok": True})
+            if action == "rename":
+                pid = body.get("id")
+                pl = next((l for l in lists if l.get("id") == pid), None)
+                if not pl or not name:
+                    return self._send(200, {"error": "参数无效"})
+                pl["name"] = name
+                S._save_pls(d)
+                return self._send(200, {"ok": True})
+            if action == "seticon":
+                pid = body.get("id")
+                pl = next((l for l in lists if l.get("id") == pid), None)
+                if not pl:
+                    return self._send(200, {"error": "歌单不存在"})
+                pl["icon"] = icon
+                S._save_pls(d)
+                return self._send(200, {"ok": True})
+            if action in ("add", "remove"):
+                pid = body.get("id")
+                s = body.get("song") or {}
+                pl = next((l for l in lists if l.get("id") == pid), None)
+                if not pl and pid == S.DY_FAVORITES_PID and action == "add":
+                    pl = {"id": S.DY_FAVORITES_PID, "name": "抖音收藏",
+                          "created": int(_t.time()), "songs": []}
+                    lists.append(pl)
+                if not pl:
+                    return self._send(200, {"error": "歌单不存在"})
+
+                # 与 /api/dl 的任务身份键共用 _song_identity: 键序无关、中文值不再因
+                # ensure_ascii 差异而分裂
+                def key(x):
+                    return S._song_identity(x.get("source"), x.get("id"), x.get("extra"))
+                k = key(s)
+                songs = pl.setdefault("songs", [])
+                if action == "add":
+                    if not s.get("source") or s.get("id") is None:
+                        return self._send(200, {"error": "歌曲信息无效"})
+                    if any(key(x) == k for x in songs):
+                        return self._send(200, {"ok": True, "existed": True})
+                    songs.append(s)
+                else:
+                    pl["songs"] = [x for x in songs if key(x) != k]
+                S._save_pls(d)
+                return self._send(200, {"ok": True})
+        return self._send(200, {"error": "未知操作"})
+
+    def _skin_upload(self, qs):
+        """保存一份图片/GIF/视频皮肤并返回随机文件名。请求体为原始二进制。"""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n <= 0:
+            return self._send(400, {"error": "皮肤文件为空"})
+        if n > S.SKIN_MAX:
+            return self._send(413, {"error": "皮肤文件不能超过 256MB"})
+        original = (qs.get("name") or [""])[0]
+        original = os.path.basename(urllib.parse.unquote(original))
+        ext = os.path.splitext(original)[1].lower()
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ext not in S.SKIN_TYPES:
+            mime_ext = next((e for e, m in S.SKIN_TYPES.items() if m == ctype), "")
+            ext = mime_ext
+        if ext not in S.SKIN_TYPES:
+            return self._send(415, {"error": "仅支持图片、GIF 或视频皮肤"})
+        # 只使用服务端生成的名称，设置文件中的 name 不会形成路径。
+        fname = secrets.token_hex(16) + ext
+        os.makedirs(S.SKIN_DIR, exist_ok=True)
+        fp = os.path.join(S.SKIN_DIR, fname)
+        tmp = fp + ".tmp"
+        got = 0
+        try:
+            with open(tmp, "wb") as f:
+                while got < n:
+                    chunk = self.rfile.read(min(1024 * 1024, n - got))
+                    if not chunk:
+                        break
+                    got += len(chunk)
+                    f.write(chunk)
+            self._body_consumed = (got == n)
+            if got != n:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                return self._send(400, {"error": "皮肤文件上传不完整"})
+            os.replace(tmp, fp)
+        except OSError as e:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return self._send(500, {"error": "保存皮肤失败: %s" % e})
+        return self._send(200, {"ok": True, "name": fname,
+                                "mime": S.SKIN_TYPES[ext], "size": got})

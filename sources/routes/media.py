@@ -253,3 +253,96 @@ class MediaRoutes:
                     break
                 if not _pump(r2):
                     break
+
+    def _imgproxy(self, g):
+        """图片代理: 带 Referer 拉取防盗链图片(如B站封面)并转发."""
+        url = g("url") or ""
+        if url.startswith("//"):
+            url = "https:" + url
+        u = urllib.parse.urlparse(url)
+        host = (u.hostname or "").lower()
+        if u.scheme not in ("http", "https") or not any(
+                host == h or host.endswith("." + h) for h in S.IMG_HOSTS):
+            return self._send(400, "bad url", "text/plain")
+        referer = "https://www.bilibili.com/"
+        if "music.126.net" in host:
+            referer = "https://music.163.com/"
+        elif "gtimg.cn" in host or "qpic.cn" in host or host == "y.qq.com":
+            referer = "https://y.qq.com/"
+        elif host.endswith((".migu.cn", ".miguvideo.com")) or host in ("migu.cn", "miguvideo.com"):
+            referer = "https://y.migu.cn/"
+        elif any(x in host for x in ("bytecdn", "byteimg", "douyin", "iesdouyin", "ixigua", "pstatp", "snssdk")):
+            referer = "https://www.douyin.com/"
+        elif host.endswith(".douyucdn.cn") or host == "douyucdn.cn" or host.endswith(".douyu.com") or host == "douyu.com":
+            referer = "https://www.douyu.com/"
+        headers = {"User-Agent": S.UA, "Referer": referer}
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if not ctype.startswith("image/"):
+                    return self._send(415, "not an image", "text/plain")
+                data = resp.read(S.IMG_MAX + 1)
+        except Exception as e:
+            return self._send(502, {"error": str(e)})
+        if len(data) > S.IMG_MAX:
+            return self._send(413, "image too large", "text/plain")
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "private, max-age=86400")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _stream_api(self, g):
+        """返回播放地址(供前端调试); 实际播放走 /proxy."""
+        src = S.SRC.get(g("source"))
+        if not src:
+            return self._send(200, {"error": "未知音源"})
+        try:
+            s = {"id": g("id"), "extra": json.loads(g("extra", "{}") or "{}")}
+            return self._send(200, S._call_get_stream(src, s, quality=g("quality") or None))
+        except Exception as e:
+            return self._send(200, {"error": str(e)})
+
+    def _lyrics_api(self, g):
+        """返回当前歌曲歌词: {"lyric": LRC文本, "tlyric"?: ..., "romalrc"?: ...} 或 {"error": str}."""
+        src_name = g("source")
+        src = S.SRC.get(src_name)
+        if not src:
+            return self._send(200, {"error": "未知音源"})
+        if not hasattr(src, "get_lyrics"):
+            return self._send(200, {"error": "该音源暂不支持歌词"})
+        try:
+            s = {"id": g("id"), "extra": json.loads(g("extra", "{}") or "{}")}
+            res = src.get_lyrics(s)
+            if isinstance(res, dict) and res.get("lyric"):
+                ly = str(res.get("lyric") or "")
+                has_foreign = bool(re.search(r"[\u3040-\u30ff\uac00-\ud7af\u1100-\u11ff]", ly))
+                if not has_foreign:
+                    # 不支持中文歌曲音译: 即使平台附带拼音 romalrc 也剔除
+                    res.pop("romalrc", None)
+                elif not res.get("romalrc") and src_name != "netease":
+                    # QQ/咪咕等音源的日韩歌曲尝试匹配网易云官方 romalrc(准确转换日文汉字读音)
+                    title = (g("title") or "").strip()
+                    artist = (g("artist") or "").strip()
+                    if title:
+                        rl = S._lookup_netease_romalrc(title, artist)
+                        if rl:
+                            res["romalrc"] = rl
+            return self._send(200, res)
+        except Exception as e:
+            return self._send(200, {"error": str(e)})
+
+    def _subtitle_api(self, g):
+        """视频字幕(B站官方/AI 字幕): {"lines":[{t,text}], ai} 或 {"error": str}."""
+        src = S.SRC.get(g("source"))
+        if not src or not hasattr(src, "get_subtitles"):
+            return self._send(200, {"error": "该音源暂不支持字幕"})
+        try:
+            return self._send(200, src.get_subtitles(g("id"), g("cid") or None))
+        except Exception as e:
+            return self._send(200, {"error": str(e)})

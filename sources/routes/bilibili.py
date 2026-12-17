@@ -333,3 +333,7 @@ class BilibiliRoutes:
             return self._send(200, bilibili.set_history_shadow(bool(body.get("paused"))))
         except Exception as e:
             return self._send(200, {"ok": False, "error": str(e)})
+
+    def _get_api_bili_emotes_resolve(self, path, parsed, qs, g):
+        raw_ids = [x.strip() for x in g("ids").split(",") if x.strip()]
+        return self._send(200, bilibili.resolve_emotes(raw_ids))
