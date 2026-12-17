@@ -990,3 +990,7 @@ textarea { width: 100%; }
   border-color: rgba(255, 255, 255, .45);
 }
 .mh-upd-btn:disabled { opacity: .5; cursor: default; }
+
+/* 全局隐藏滚动条 (内容仍可滚动) */
+* { scrollbar-width: none; -ms-overflow-style: none; }
+*::-webkit-scrollbar { width: 0; height: 0; display: none; }
