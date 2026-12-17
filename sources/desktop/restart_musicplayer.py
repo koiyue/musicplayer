@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 MAIN = os.path.normcase(os.path.normpath(os.path.join(BASE_DIR, "main.py")))
 
 

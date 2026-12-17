@@ -11,7 +11,7 @@ import secrets
 import threading
 import time
 
-from .providers.bilibili.emote import emote_image_url
+from sources.providers.bilibili.emote import emote_image_url
 
 
 SCHEMA = 1

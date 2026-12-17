@@ -3,7 +3,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sources import watch, watch_relay
+from sources import watch_relay
+from sources.room import watch_state as watch
 
 
 class InstantReconnect(unittest.TestCase):

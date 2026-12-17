@@ -583,10 +583,10 @@ def _register_activator(winreg):
 
     媒体卡片点击时, Shell 读取 AppUserModelId\\{AUMID}\\CustomActivator 得到 CLSID,
     再按 CLSID\\InprocServer32/LocalServer32 拉起 COM 服务器完成激活。
-    激活器进程(sources/com_activator.py)被拉起后唤醒主窗口并自行退出。
+    激活器进程(sources/desktop/com_activator.py)被拉起后唤醒主窗口并自行退出。
     """
     base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    activator = os.path.join(base, "sources", "com_activator.py")
+    activator = os.path.join(base, "sources", "desktop", "com_activator.py")
     pythonw = sys.executable.replace("python.exe", "pythonw.exe")
     local_server = '"%s" "%s" %s' % (pythonw, activator, ACTIVATOR_CLSID)
     clsid = ACTIVATOR_CLSID.strip("{}")

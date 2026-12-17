@@ -25,7 +25,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .providers import netease as _reg_netease, qq as _reg_qq, migu as _reg_migu, bilibili as _reg_bilibili, douyin as _reg_douyin, douyu as _reg_douyu  # noqa: F401 (触发音源注册)
 from .core import common, secure_store
-from . import watch, watch_relay
+from . import watch_relay
+from .room import watch_state as watch
 from .media import asr
 from .room import discovery
 from .media import cache as media_cache

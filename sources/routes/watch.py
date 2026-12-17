@@ -2,7 +2,7 @@
 """一起看相关路由"""
 from sources.core import common
 from sources.core import secure_store
-from sources import watch
+from sources.room import watch_state as watch
 from sources import watch_relay
 from sources.core.common import UA
 import http.client
