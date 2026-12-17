@@ -555,11 +555,21 @@ def _register_shortcut_aumid():
         return False
 
 
+_LOG_DIR = None
+
+
+def set_log_dir(path):
+    """由宿主(main.py)注入日志目录, 避免 smtc 反向依赖 server."""
+    global _LOG_DIR
+    _LOG_DIR = path
+
+
 def _log_smtc(msg):
     try:
-        from sources import server
+        if not _LOG_DIR:
+            return
         line = "[%s] %s\n" % (time.strftime("%H:%M:%S"), msg)
-        with open(os.path.join(server.DATA_DIR, "musichub.log"), "a", encoding="utf-8") as f:
+        with open(os.path.join(_LOG_DIR, "musichub.log"), "a", encoding="utf-8") as f:
             f.write(line)
     except Exception:
         pass

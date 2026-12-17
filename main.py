@@ -54,6 +54,7 @@ import ctypes.wintypes as wt
 import webview
 
 from sources import desktop_glass, server, smtc
+smtc.set_log_dir(server.DATA_DIR)
 
 try:
     # 系统媒体卡片显示 MusicHub 而非"未知应用"; 必须在窗口创建前设置。
