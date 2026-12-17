@@ -1060,6 +1060,24 @@ class RoomHandler(BaseHTTPRequestHandler):
             return self._send(502, {"ok": False, "error": "上游取流失败: %s" % e})
         except Exception as e:
             return self._send(502, {"ok": False, "error": "上游取流失败: %s" % e})
+        self._room_begin_stream(kind, resp, multi)
+
+        if not self._room_pump(resp):
+            return
+        if multi:
+            seg_headers = dict(headers)
+            seg_headers.pop("Range", None)
+            for u in segs:
+                try:
+                    r2 = urllib.request.urlopen(
+                        urllib.request.Request(u, headers=seg_headers), timeout=20)
+                except Exception:
+                    break
+                if not self._room_pump(r2):
+                    break
+
+    def _room_begin_stream(self, kind, resp, multi):
+        """根据上游响应与是否多分片拼接, 写出本地响应头."""
         code = 200 if multi else resp.getcode()
         default_type = "video/mp4" if kind == "video" else "audio/mpeg"
         ctype = (resp.headers.get("Content-Type") or default_type).split(";")[0].strip()
@@ -1079,32 +1097,19 @@ class RoomHandler(BaseHTTPRequestHandler):
                 length = None
         self._begin_stream(code, ctype, extra, length=length)
 
-        def _pump(r):
+    def _room_pump(self, r):
+        """把上游响应按 64KB 写给客户端; 客户端断开返回 False."""
+        try:
+            while True:
+                chunk = r.read(64 * 1024)
+                if not chunk:
+                    return True
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError,
+                ConnectionAbortedError, OSError):
+            return False
+        finally:
             try:
-                while True:
-                    chunk = r.read(64 * 1024)
-                    if not chunk:
-                        return True
-                    self.wfile.write(chunk)
-            except (BrokenPipeError, ConnectionResetError,
-                    ConnectionAbortedError, OSError):
-                return False
-            finally:
-                try:
-                    r.close()
-                except Exception:
-                    pass
-
-        if not _pump(resp):
-            return
-        if multi:
-            seg_headers = dict(headers)
-            seg_headers.pop("Range", None)
-            for u in segs:
-                try:
-                    r2 = urllib.request.urlopen(
-                        urllib.request.Request(u, headers=seg_headers), timeout=20)
-                except Exception:
-                    break
-                if not _pump(r2):
-                    break
+                r.close()
+            except Exception:
+                pass
