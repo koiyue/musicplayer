@@ -142,38 +142,49 @@ class MediaRoutes:
         # 房主播放与成员拉流共享同一份磁盘块, 首尾索引块常驻磁盘,
         # 既消除 WebView2 内存回收后的重拉/seek 卡死, 又彻底避免长连接背压超时。
         if not multi and source_name in ("bilibili", "douyin", "netease", "qq", "migu"):
-            state_box = {"info": info, "headers": headers}
-            audio_q_key = (S._normalize_audio_quality(g("quality") or S._audio_quality)
-                           if source_name in ("netease", "qq", "migu") and kind == "audio" else "")
-            cache_key = ("local", source_name, str(song_id), cid_key, kind,
-                         str(qn_val or (127 if resolved is not None and kind == "video" else "")),
-                         audio_q_key)
-
-            def _fetch_local_chunk(start, end):
-                cur = state_box["info"]
-                cur_headers = state_box["headers"]
-                urls = [cur["url"]] + [u for u in (cur.get("backup_urls") or []) if u and u != cur["url"]]
-                code, hdrs, data = S._http_fetch_range(urls, cur_headers, start, end, timeout=20)
-                if code in (403, 404, 410):
-                    # 签名链接过期或失效: 清缓存重新取流再试一次
-                    try:
-                        fresh = _resolve_fresh(True)
-                    except Exception:
-                        fresh = None
-                    if isinstance(fresh, dict) and fresh.get("url") and "error" not in fresh:
-                        fresh_headers = dict(fresh.get("headers") or {})
-                        fresh_headers.setdefault("User-Agent", UA)
-                        state_box["info"] = fresh
-                        state_box["headers"] = fresh_headers
-                        urls2 = [fresh["url"]] + [u for u in (fresh.get("backup_urls") or [])
-                                                  if u and u != fresh["url"]]
-                        code, hdrs, data = S._http_fetch_range(urls2, fresh_headers, start, end, timeout=20)
-                return code, hdrs, data
-
-            if S.MEDIA_CACHE.serve(self, cache_key, rng, _fetch_local_chunk,
-                                 cache_control="private, max-age=3600", prefetch=True):
+            if self._serve_local_cache(g, source_name, info, headers, resolved, kind, qn_val,
+                                       song_id, cid_key, rng, _resolve_fresh):
                 return
+        return self._stream_upstream(info, headers, rng, multi, segs)
 
+    def _serve_local_cache(self, g, source_name, info, headers, resolved, kind, qn_val,
+                           song_id, cid_key, rng, _resolve_fresh):
+        """单文件媒体走本地磁盘分块缓存; 已命中并响应则返回 True."""
+        state_box = {"info": info, "headers": headers}
+        audio_q_key = (S._normalize_audio_quality(g("quality") or S._audio_quality)
+                       if source_name in ("netease", "qq", "migu") and kind == "audio" else "")
+        cache_key = ("local", source_name, str(song_id), cid_key, kind,
+                     str(qn_val or (127 if resolved is not None and kind == "video" else "")),
+                     audio_q_key)
+
+        def _fetch_local_chunk(start, end):
+            cur = state_box["info"]
+            cur_headers = state_box["headers"]
+            urls = [cur["url"]] + [u for u in (cur.get("backup_urls") or []) if u and u != cur["url"]]
+            code, hdrs, data = S._http_fetch_range(urls, cur_headers, start, end, timeout=20)
+            if code in (403, 404, 410):
+                # 签名链接过期或失效: 清缓存重新取流再试一次
+                try:
+                    fresh = _resolve_fresh(True)
+                except Exception:
+                    fresh = None
+                if isinstance(fresh, dict) and fresh.get("url") and "error" not in fresh:
+                    fresh_headers = dict(fresh.get("headers") or {})
+                    fresh_headers.setdefault("User-Agent", UA)
+                    state_box["info"] = fresh
+                    state_box["headers"] = fresh_headers
+                    urls2 = [fresh["url"]] + [u for u in (fresh.get("backup_urls") or [])
+                                              if u and u != fresh["url"]]
+                    code, hdrs, data = S._http_fetch_range(urls2, fresh_headers, start, end, timeout=20)
+            return code, hdrs, data
+
+        if S.MEDIA_CACHE.serve(self, cache_key, rng, _fetch_local_chunk,
+                             cache_control="private, max-age=3600", prefetch=True):
+            return True
+        return False
+
+    def _stream_upstream(self, info, headers, rng, multi, segs):
+        """直连上游并把响应流式转发给客户端; multi 时按顺序拼接多个分片."""
         if rng and not multi:
             headers["Range"] = rng
         urls_try = [info["url"]] + [u for u in (info.get("backup_urls") or []) if u and u != info["url"]]
