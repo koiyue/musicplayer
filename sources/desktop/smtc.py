@@ -440,25 +440,27 @@ def _read_shortcut_aumid(lnk):
     return ""
 
 
+import uuid as _uuid
+
+
+class _PROPERTYKEY(ctypes.Structure):
+    _fields_ = [("fmtid", ctypes.c_ubyte * 16), ("pid", wt.DWORD)]
+
+class _PROPVARIANT(ctypes.Structure):
+    _fields_ = [("vt", wt.WORD), ("r1", wt.WORD), ("r2", wt.WORD),
+                ("r3", wt.WORD), ("value", ctypes.c_void_p)]
+
+def _guid(s):
+    return _com_ptr(ctypes.create_string_buffer(_uuid.UUID(s).bytes_le, 16))
+
+def _vfn(ptr, i, restype, *argtypes):
+    vtbl = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0]
+    fn = ctypes.cast(vtbl, ctypes.POINTER(ctypes.c_void_p))[i]
+    return ctypes.cast(fn, ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes))
+
+
 def _write_shortcut(lnk, use_load):
     """创建/更新 MusicHub 快捷方式并写入 AppUserModel.ID, 返回是否成功."""
-    import uuid as _uuid
-
-    class _PROPERTYKEY(ctypes.Structure):
-        _fields_ = [("fmtid", ctypes.c_ubyte * 16), ("pid", wt.DWORD)]
-
-    class _PROPVARIANT(ctypes.Structure):
-        _fields_ = [("vt", wt.WORD), ("r1", wt.WORD), ("r2", wt.WORD),
-                    ("r3", wt.WORD), ("value", ctypes.c_void_p)]
-
-    def _guid(s):
-        return _com_ptr(ctypes.create_string_buffer(_uuid.UUID(s).bytes_le, 16))
-
-    def _vfn(ptr, i, restype, *argtypes):
-        vtbl = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0]
-        fn = ctypes.cast(vtbl, ctypes.POINTER(ctypes.c_void_p))[i]
-        return ctypes.cast(fn, ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes))
-
     ole32 = ctypes.windll.ole32
     ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wt.DWORD]
     ole32.CoInitializeEx.restype = _HRESULT
