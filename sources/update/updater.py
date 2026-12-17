@@ -711,121 +711,146 @@ def start_download(asset_url, asset_name, version, expected_sha256, data_dir):
             "startedAt": time.monotonic(),
         })
 
-    def _worker():
-        tmp_path = final_path + ".part"
-        last_err = ""
-        ordered_entries = _select_fastest_download_order(u)
-        for label, prefix, cand_url in ordered_entries:
-            h = hashlib.sha256()
-            got = 0
-            total = 0
-            try:
-                with _lock:
-                    if seq != _dl_seq:
-                        return
-                    _dl_state["mirror"] = label
-                    _dl_state["speed"] = 0
-                    _dl_state["downloaded"] = 0
-                    _dl_state["percent"] = 0
-                req = urllib.request.Request(cand_url, headers={"User-Agent": UA})
-                with urllib.request.urlopen(req, timeout=22) as resp:
-                    ctype = str(resp.headers.get("Content-Type") or "").lower()
-                    if "text/html" in ctype:
-                        raise ValueError("加速节点返回非安装包页面")
-                    try:
-                        total = int(resp.headers.get("Content-Length") or 0)
-                    except (TypeError, ValueError):
-                        total = 0
-                    with _lock:
-                        if seq != _dl_seq:
-                            return
-                        _dl_state["total"] = total
-                        _dl_state["downloaded"] = 0
-                        _dl_state["percent"] = 0
-                    win_t = time.monotonic()
-                    win_b = 0
-                    cur_speed = 0
-                    first_chunk = True
-                    with open(tmp_path, "wb") as f:
-                        while True:
-                            chunk = resp.read(65536)
-                            if not chunk:
-                                break
-                            if first_chunk:
-                                first_chunk = False
-                                if chunk.lstrip()[:15].lower().startswith((b"<!doctype html", b"<html")):
-                                    raise ValueError("加速节点返回 HTML 错误页")
-                            f.write(chunk)
-                            h.update(chunk)
-                            got += len(chunk)
-                            win_b += len(chunk)
-                            now_t = time.monotonic()
-                            dt = now_t - win_t
-                            if dt >= 0.45:
-                                cur_speed = int(win_b / dt)
-                                win_t = now_t
-                                win_b = 0
-                            pct = min(99, int(got * 100 / total)) if total > 0 else 0
-                            with _lock:
-                                if seq != _dl_seq:
-                                    return
-                                _dl_state["downloaded"] = got
-                                _dl_state["percent"] = pct
-                                _dl_state["speed"] = cur_speed
-                if got <= 0:
-                    raise OSError("下载文件为空")
-                if total > 0 and got < total:
-                    raise OSError("连接提前断开 (%d/%d)" % (got, total))
-                with _lock:
-                    if seq != _dl_seq:
-                        return
-                    _dl_state["state"] = "verifying"
-                    _dl_state["speed"] = 0
-                digest = h.hexdigest().lower()
-                exp = str(expected_sha256 or "").strip().lower()
-                if exp and digest != exp:
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
-                    raise ValueError("SHA-256 完整性校验失败")
-                os.replace(tmp_path, final_path)
-                _cleanup_old_updates(updates_dir, safe_name)
-                _remember_fast_mirror(prefix)
-                with _lock:
-                    if seq != _dl_seq:
-                        return
-                    _dl_state.update({
-                        "state": "ready",
-                        "downloaded": got,
-                        "total": total or got,
-                        "percent": 100,
-                        "speed": 0,
-                        "mirror": label,
-                        "filePath": final_path,
-                        "sha256": digest,
-                        "error": "",
-                    })
-                return
-            except Exception as e:
-                last_err = "%s: %s" % (label, e)
-                try:
-                    if os.path.isfile(tmp_path):
-                        os.remove(tmp_path)
-                except OSError:
-                    pass
-                continue
-        with _lock:
-            if seq != _dl_seq:
-                return
-            _dl_state.update({
-                "state": "error",
-                "speed": 0,
-                "error": "下载失败：" + (last_err or "网络异常"),
-            })
-
-    threading.Thread(target=_worker, daemon=True, name="mh-updater-dl").start()
+    job = _DlJob(seq, u, final_path, safe_name, updates_dir, expected_sha256)
+    threading.Thread(target=_download_worker, args=(job,), daemon=True, name="mh-updater-dl").start()
     return {"ok": True, "progress": get_download_progress()}
+
+
+class _Superseded(BaseException):
+    """下载任务已被新任务取代, 工作线程应静默退出."""
+
+
+class _DlJob:
+    """一次更新包下载任务的参数."""
+
+    def __init__(self, seq, url, final_path, safe_name, updates_dir, expected_sha256):
+        self.seq = seq
+        self.url = url
+        self.final_path = final_path
+        self.safe_name = safe_name
+        self.updates_dir = updates_dir
+        self.expected_sha256 = expected_sha256
+
+    @property
+    def tmp_path(self):
+        return self.final_path + ".part"
+
+
+def _dl_update(job, fields):
+    """在锁内更新下载状态; 任务已被取代则抛出 _Superseded."""
+    with _lock:
+        if job.seq != _dl_seq:
+            raise _Superseded()
+        _dl_state.update(fields)
+
+
+def _dl_content_length(resp):
+    """校验响应不是错误页, 返回 Content-Length(未知为 0)."""
+    ctype = str(resp.headers.get("Content-Type") or "").lower()
+    if "text/html" in ctype:
+        raise ValueError("加速节点返回非安装包页面")
+    try:
+        return int(resp.headers.get("Content-Length") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _dl_stream(job, resp, total):
+    """把响应流写入临时文件并持续上报进度, 返回 (已写字节数, sha256 对象)."""
+    h = hashlib.sha256()
+    got = 0
+    win_t = time.monotonic()
+    win_b = 0
+    cur_speed = 0
+    first_chunk = True
+    with open(job.tmp_path, "wb") as f:
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            if first_chunk:
+                first_chunk = False
+                if chunk.lstrip()[:15].lower().startswith((b"<!doctype html", b"<html")):
+                    raise ValueError("加速节点返回 HTML 错误页")
+            f.write(chunk)
+            h.update(chunk)
+            got += len(chunk)
+            win_b += len(chunk)
+            now_t = time.monotonic()
+            dt = now_t - win_t
+            if dt >= 0.45:
+                cur_speed = int(win_b / dt)
+                win_t = now_t
+                win_b = 0
+            pct = min(99, int(got * 100 / total)) if total > 0 else 0
+            _dl_update(job, {"downloaded": got, "percent": pct, "speed": cur_speed})
+    return got, h
+
+
+def _download_one(job, label, prefix, cand_url):
+    """从单个候选地址下载并校验, 成功后置状态为 ready; 失败抛异常由调用方换源."""
+    _dl_update(job, {"mirror": label, "speed": 0, "downloaded": 0, "percent": 0})
+    req = urllib.request.Request(cand_url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=22) as resp:
+        total = _dl_content_length(resp)
+        _dl_update(job, {"total": total, "downloaded": 0, "percent": 0})
+        got, h = _dl_stream(job, resp, total)
+    if got <= 0:
+        raise OSError("下载文件为空")
+    if total > 0 and got < total:
+        raise OSError("连接提前断开 (%d/%d)" % (got, total))
+    _dl_update(job, {"state": "verifying", "speed": 0})
+    digest = h.hexdigest().lower()
+    exp = str(job.expected_sha256 or "").strip().lower()
+    if exp and digest != exp:
+        try:
+            os.remove(job.tmp_path)
+        except OSError:
+            pass
+        raise ValueError("SHA-256 完整性校验失败")
+    os.replace(job.tmp_path, job.final_path)
+    _cleanup_old_updates(job.updates_dir, job.safe_name)
+    _remember_fast_mirror(prefix)
+    _dl_update(job, {
+        "state": "ready",
+        "downloaded": got,
+        "total": total or got,
+        "percent": 100,
+        "speed": 0,
+        "mirror": label,
+        "filePath": job.final_path,
+        "sha256": digest,
+        "error": "",
+    })
+
+
+def _download_candidates(job):
+    """按测速优选顺序逐个尝试候选源, 全部失败则置状态为 error."""
+    last_err = ""
+    for label, prefix, cand_url in _select_fastest_download_order(job.url):
+        try:
+            _download_one(job, label, prefix, cand_url)
+            return
+        except Exception as e:
+            last_err = "%s: %s" % (label, e)
+            try:
+                if os.path.isfile(job.tmp_path):
+                    os.remove(job.tmp_path)
+            except OSError:
+                pass
+    _dl_update(job, {
+        "state": "error",
+        "speed": 0,
+        "error": "下载失败：" + (last_err or "网络异常"),
+    })
+
+
+def _download_worker(job):
+    """下载线程入口."""
+    try:
+        _download_candidates(job)
+    except _Superseded:
+        return
 
 
 def install_desktop_update(file_path, data_dir):
