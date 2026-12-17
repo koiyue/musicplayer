@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """更新检查与下载路由"""
-from sources import updater
+from sources.update import updater
 import os
 import threading
 from ._core import S

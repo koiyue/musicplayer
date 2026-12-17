@@ -25,7 +25,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .providers import netease as _reg_netease, qq as _reg_qq, migu as _reg_migu, bilibili as _reg_bilibili, douyin as _reg_douyin, douyu as _reg_douyu  # noqa: F401 (触发音源注册)
 from .core import common, secure_store
-from . import asr, discovery, watch, watch_relay, media_cache, updater
+from . import watch, watch_relay
+from .media import asr
+from .room import discovery
+from .media import cache as media_cache
+from .update import updater
 from sources.core.common import UA
 from .providers.registry import registry
 from .routes import AccountRoutes, BilibiliRoutes, DouyinRoutes, DouyuRoutes, LibraryRoutes, MediaRoutes, RoomRoutes, UpdateRoutes, WatchRoutes

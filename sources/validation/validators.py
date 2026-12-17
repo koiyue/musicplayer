@@ -6,7 +6,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from sources import updater
+from sources.update import updater
 from sources.routes._core import S
 
 

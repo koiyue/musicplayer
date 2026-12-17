@@ -23,7 +23,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-from . import watch_relay
+from sources import watch_relay
 from sources.core.common import UA
 
 DEFAULT_GITHUB_REPO = "koiyue/musicplayer"
@@ -865,7 +865,7 @@ def install_desktop_update(file_path, data_dir):
                 src_root = os.path.join(stage_dir, entries[0])
             app_dir = (os.path.dirname(os.path.abspath(sys.executable))
                        if getattr(sys, "frozen", False)
-                       else os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+                       else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
             exe_path = os.path.join(app_dir, "Galaxveil.exe")
             bat_path = os.path.join(updates_dir, "apply_update.bat")
             pid = os.getpid()

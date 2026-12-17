@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """房间(局域网)相关路由"""
-from sources import discovery
+from sources.room import discovery
 from ._core import S
 
 

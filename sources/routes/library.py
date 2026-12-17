@@ -3,7 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from sources.providers.bilibili.discover import hot_search, search_discover
 from sources.core import common
-from sources import updater
+from sources.update import updater
 from sources.providers.registry import registry
 import os
 import re
