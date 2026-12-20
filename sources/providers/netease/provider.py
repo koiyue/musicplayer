@@ -150,3 +150,9 @@ class NeteaseProvider(MusicProvider):
         if action == "remove":
             return self.remove_from_playlist(pid, sid)
         return None
+
+    def export_cookie(self):
+        return self.account.export_cookie()
+
+    def use_cookie(self, ck):
+        return self.account.use_cookie(ck)

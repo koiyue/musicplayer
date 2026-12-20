@@ -785,7 +785,7 @@ class WatchRoutes:
                                ensure_ascii=False).encode("utf-8"))
 
         # 2) 纯局域网房间才允许回退走房主内网 /proxy (零公网服务器流量)
-        peer_url_full = "%s://%s:%d%s" % (target.scheme, hostname, port, peer_path)
+        peer_url_full = "%s://%s:%d%s" % (ctx.target.scheme, ctx.hostname, ctx.port, ctx.peer_path)
         last = (502, {"Content-Type": "application/json; charset=utf-8"},
                 json.dumps({"error": "无法连接房主，请确认在同一局域网"},
                            ensure_ascii=False).encode("utf-8"))

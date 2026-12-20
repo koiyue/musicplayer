@@ -931,8 +931,9 @@ def serve(port):
         pass
     DOWNLOADS.restore()
     try:
-        qq.register_refresh_hook(_on_local_qq_cookie_refreshed)
-        qq.start_auto_refresh_loop()
+        _qq_refresher = registry.get("qq").refresher
+        _qq_refresher.register_hook(_on_local_qq_cookie_refreshed)
+        _qq_refresher.start_auto_loop()
     except Exception:
         pass
     # 启动即开始局域网发现监听(供一起看房间列表使用)

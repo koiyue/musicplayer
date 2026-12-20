@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """哔哩哔哩 Provider: 对外统一入口, 把 MusicProvider 接口委托给各功能模块."""
 from ..base import MusicProvider
-from . import cache, comments, meta, video, video_search, recommend as _rec
+from . import account, cache, comments, meta, video, video_search, recommend as _rec
 
 
 class BilibiliProvider(MusicProvider):
@@ -41,3 +41,9 @@ class BilibiliProvider(MusicProvider):
 
     def invalidate_stream_cache(self, bvid=None):
         return cache.invalidate_stream_cache(bvid)
+
+    def export_cookie(self):
+        return account.export_cookie()
+
+    def use_cookie(self, ck):
+        return account.use_cookie(ck)

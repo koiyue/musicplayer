@@ -34,3 +34,9 @@ class DouyuProvider(MusicProvider):
 
     def logout(self):
         return self.account.logout()
+
+    def export_cookie(self):
+        return self.account.export_cookie()
+
+    def use_cookie(self, ck):
+        return self.account.use_cookie(ck)

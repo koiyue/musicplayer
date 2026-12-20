@@ -16,7 +16,7 @@ _MAX_SEARCH_HISTORY = 50
 def _open_search_history_db():
     """打开/初始化搜索记录 SQLite 数据库(需在 _search_hist_lock 内调用)."""
     global _search_hist_db_ready
-    os.makedirs(DATA_DIR, exist_ok=True)
+    os.makedirs(S.DATA_DIR, exist_ok=True)
     conn = sqlite3.connect(S.SEARCH_HISTORY_DB, timeout=5.0)
     try:
         if not _search_hist_db_ready:

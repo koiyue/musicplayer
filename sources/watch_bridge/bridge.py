@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 from sources.providers.bilibili.account import status as bili_status
 from sources.providers.bilibili.account import use_cookie as bili_use_cookie
+from sources.providers.bilibili import provider as bilibili
 from sources.room import discovery
 from sources.providers.douyin import provider as douyin
 from sources.providers.douyu import provider as douyu

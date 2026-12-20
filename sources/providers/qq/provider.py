@@ -91,3 +91,9 @@ class QqProvider(MusicProvider):
         if action == "remove":
             return self.remove_from_playlist(dirid, song_id=num_id, song_mid=sid)
         return None
+
+    def export_cookie(self):
+        return self.auth.export_cookie()
+
+    def use_cookie(self, ck, on_update=None):
+        return self.account.use_cookie(ck, on_update=on_update)
