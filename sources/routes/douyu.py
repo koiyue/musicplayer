@@ -2,7 +2,7 @@
 """斗鱼相关路由"""
 from sources.providers.douyu import provider as douyu
 from sources.providers.douyu.parser import DouyuParser
-from sources.core.common import UA
+from sources.core.common import UA, open_url
 import ssl
 import urllib.error
 import urllib.parse
@@ -170,7 +170,7 @@ class DouyuRoutes:
             except Exception:
                 pass
             try:
-                return urllib.request.urlopen(req, timeout=15, context=ctx)
+                return open_url(req, timeout=15, context=ctx)
             except Exception:
                 # 兜底兼容部分省级斗鱼 CDN 证书/套件异常
                 ctx2 = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -180,7 +180,7 @@ class DouyuRoutes:
                     ctx2.set_ciphers("DEFAULT:@SECLEVEL=0")
                 except Exception:
                     pass
-                return urllib.request.urlopen(req, timeout=15, context=ctx2)
+                return open_url(req, timeout=15, context=ctx2)
 
         streaming = False
         try:

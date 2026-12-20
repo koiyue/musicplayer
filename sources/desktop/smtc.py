@@ -11,9 +11,11 @@ import ctypes
 import ctypes.wintypes as wt
 import json
 import os
+import re
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 
 try:
@@ -649,16 +651,57 @@ def register_app_identity():
         return False
 
 
-def configure_browser_flags():
-    """关闭 WebView2/Chromium 自动媒体会话, 让原生 MusicHub 会话接管."""
+def _valid_browser_proxy(url):
+    """校验可安全写入 Chromium --proxy-server 的地址(不含空白/引号/账号密码)."""
+    s = str(url or "").strip()
+    if not s or any(ch in s for ch in (' ', '\t', '\r', '\n', '"', "'")):
+        return ""
+    u = urllib.parse.urlsplit(s)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return ""
+    if u.username is not None or u.password is not None:
+        return ""
+    return s
+
+
+def _strip_proxy_flags(text):
+    """移除已有的代理相关 Chromium 启动参数, 保留其余参数(含引号)."""
+    if not text:
+        return []
+    tokens = re.findall(r'"[^"]*"|\S+', text)
+    out = []
+    for tok in tokens:
+        raw = tok.strip('"')
+        if (raw == "--no-proxy-server" or
+                raw.startswith("--proxy-server=") or
+                raw.startswith("--proxy-bypass-list=")):
+            continue
+        out.append(tok)
+    return out
+
+
+def configure_browser_flags(proxy_cfg=None):
+    """配置 WebView2/Chromium 启动参数(关闭自动媒体会话 + 同步应用内代理设置)."""
     flags = []
     for key in ("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS_MUSICHUB"):
         v = os.environ.get(key, "")
         if v:
-            flags.append(v.strip())
+            flags.extend(_strip_proxy_flags(v.strip()))
     flags.append("--disable-features=MediaSessionService,HardwareMediaKeyHandling,GlobalMediaControls")
     # 暴露 window.gc(), 供前端主动回收 V8 堆(长时间使用后内存回落)
     flags.append("--js-flags=--expose-gc")
+    cfg = proxy_cfg if isinstance(proxy_cfg, dict) else {}
+    mode = cfg.get("mode")
+    if mode == "none":
+        flags.append("--no-proxy-server")
+    elif mode == "custom":
+        http_p = _valid_browser_proxy(cfg.get("http"))
+        https_raw = str(cfg.get("https") or "").strip()
+        https_p = _valid_browser_proxy(https_raw) if https_raw else http_p
+        if http_p and https_p:
+            spec = http_p if http_p == https_p else ("http=%s;https=%s" % (http_p, https_p))
+            flags.append("--proxy-server=%s" % spec)
+            flags.append('--proxy-bypass-list="<-loopback>;localhost;127.0.0.1;[::1];10.0.0.0/8;172.16.0.0/12;192.168.0.0/16"')
     joined = " ".join(dict.fromkeys(flags))
     os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = joined
     return joined

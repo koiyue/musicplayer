@@ -1483,15 +1483,31 @@ function songRow(s, i, opts) {
   return row;
 }
 
+const IMG_PROXY_HOSTS = [
+  "hdslb.com", "biliimg.com", "bilibili.com",
+  "music.126.net", "gtimg.cn", "qpic.cn", "y.qq.com",
+  "migu.cn", "miguvideo.com",
+  "bytecdn.cn", "byteimg.com", "douyincdn.com", "douyinpic.com",
+  "douyinstatic.com", "ixigua.com",
+  "pstatp.com", "snssdk.com", "iesdouyin.com",
+  "douyucdn.cn", "douyu.com",
+];
+function proxyImgUrl(url) {
+  let u = String(url || "").trim();
+  if (!u) return "";
+  if (u.startsWith("//")) u = "https:" + u;
+  if (!/^https?:\/\//i.test(u)) return u;
+  try {
+    const host = new URL(u).hostname.toLowerCase();
+    if (IMG_PROXY_HOSTS.some((h) => host === h || host.endsWith("." + h))) {
+      return withTok("/imgproxy?url=" + encodeURIComponent(u));
+    }
+  } catch (e) {}
+  return u;
+}
 function coverSrc(s) {
-  // B站封面(hdslb.com)有防盗链, 走本地图片代理
-  const c = s.cover || "";
-  if (c && (s.source === "bilibili" || s.source === "douyin" ||
-            c.indexOf("hdslb.com") !== -1 || c.indexOf("byte") !== -1 ||
-            c.indexOf("douyin") !== -1 || c.indexOf("ixigua") !== -1 ||
-            c.indexOf("pstatp.com") !== -1 || c.indexOf("snssdk.com") !== -1))
-    return withTok("/imgproxy?url=" + encodeURIComponent(c));
-  return c;
+  // 白名单平台封面统一经后端图片代理(防盗链 + 遵循应用内代理设置)
+  return proxyImgUrl((s && s.cover) || "");
 }
 function coverHtml(s) {
   const c = coverSrc(s);
@@ -2965,7 +2981,7 @@ function renderPlaylistCards(pls, onOpen, source, onContext) {
     row.className = "song-row";
     const subTag = p.subscribed ? " · 收藏" : "";
     row.innerHTML =
-      (p.cover ? '<img class="s-cover" loading="lazy" src="' + esc(p.cover) + '">'
+      (p.cover ? '<img class="s-cover" loading="lazy" src="' + esc(proxyImgUrl(p.cover)) + '">'
                : '<div class="s-cover-ph src-logo">' + (SRC_LOGO[source] || "📂") + "</div>") +
       '<div class="s-meta"><div class="s-title">' + esc(p.name) + "</div>" +
       '<div class="s-artist">' + (p.count || 0) + " 首" + subTag + "</div></div>";
@@ -2995,7 +3011,7 @@ async function postJSON(path, payload) {
 // 歌单封面: http/data: 开头视为图片, 否则回退默认占位符
 function plCover(icon) {
   if (icon && /^(https?:|data:)/i.test(icon))
-    return '<img class="s-cover" loading="lazy" src="' + esc(icon) + '">';
+    return '<img class="s-cover" loading="lazy" src="' + esc(proxyImgUrl(icon)) + '">';
   return '<div class="s-cover-ph">♪</div>';
 }
 
@@ -3110,7 +3126,7 @@ async function openIconPicker(p) {
   const mk = (src, label) => {
     const c = document.createElement("div");
     c.className = "icon-cell" + (p.icon === src ? " sel" : "");
-    c.innerHTML = '<img src="' + esc(src) + '" loading="lazy" onerror="this.parentNode.remove()">' +
+    c.innerHTML = '<img src="' + esc(proxyImgUrl(src)) + '" loading="lazy" onerror="this.parentNode.remove()">' +
                   (label ? '<span class="ic-label">' + esc(label) + "</span>" : "");
     c.addEventListener("click", () => setPlaylistIcon(p.id, src));
     grid.appendChild(c);
@@ -8486,7 +8502,7 @@ function renderSubReplyEl(sub, rootRpid) {
   el.dataset.root = rootRpid;
   const mine = cmtMyMid && String(sub.mid) === cmtMyMid;
   el.innerHTML =
-    '<img class="lo-cmt-sub-face" loading="lazy" referrerpolicy="no-referrer" src="' + esc(sub.face || "") + '" onerror="this.style.visibility=\'hidden\'">' +
+    '<img class="lo-cmt-sub-face" loading="lazy" referrerpolicy="no-referrer" src="' + esc(proxyImgUrl(sub.face || "")) + '" onerror="this.style.visibility=\'hidden\'">' +
     '<div class="lo-cmt-body"><div class="lo-cmt-name">' + esc(sub.name) + (mine ? ' <span class="lo-cmt-mine">我</span>' : "") + '</div>' +
     '<div class="lo-cmt-msg">' + esc(sub.msg) + '</div>' +
     '<div class="lo-cmt-meta"><span>' + cmtTime(sub.time) + '</span>' +
@@ -8579,7 +8595,7 @@ function renderCmtItem(c) {
   el.dataset.rpid = c.rpid;
   const mine = cmtMyMid && String(c.mid) === cmtMyMid;
   el.innerHTML =
-    '<img class="lo-cmt-face" loading="lazy" referrerpolicy="no-referrer" src="' + esc(c.face || "") + '" onerror="this.style.visibility=\'hidden\'">' +
+    '<img class="lo-cmt-face" loading="lazy" referrerpolicy="no-referrer" src="' + esc(proxyImgUrl(c.face || "")) + '" onerror="this.style.visibility=\'hidden\'">' +
     '<div class="lo-cmt-body"><div class="lo-cmt-name">' + esc(c.name) + (mine ? ' <span class="lo-cmt-mine">我</span>' : "") + '</div>' +
     '<div class="lo-cmt-msg">' + esc(c.msg) + '</div>' +
     '<div class="lo-cmt-meta"><span>' + cmtTime(c.time) + '</span>' +

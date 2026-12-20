@@ -190,20 +190,15 @@ def _android_system_proxies():
     return out
 
 
-class _AndroidSystemProxyHandler(urllib.request.ProxyHandler):
-    """Android 跟随系统模式: 动态读取环境变量及 Android 系统代理属性."""
+class _SystemProxyHandler(urllib.request.ProxyHandler):
+    """跟随系统模式: 动态读取环境变量及 Android 系统代理属性, 本机/局域网直连."""
 
     def __init__(self):
         super().__init__({})
 
     @staticmethod
     def _is_local(req):
-        host = (getattr(req, "host", "") or "").strip()
-        if host.startswith("["):
-            host = host.split("]", 1)[0].lstrip("[")
-        else:
-            host = host.split(":", 1)[0]
-        return host in ("127.0.0.1", "localhost", "::1")
+        return _is_local_or_lan_host(getattr(req, "host", ""))
 
     @staticmethod
     def _resolve(scheme):
@@ -225,6 +220,46 @@ class _AndroidSystemProxyHandler(urllib.request.ProxyHandler):
             return None
         p = self._resolve("https")
         return self.proxy_open(req, p, "https") if p else None
+
+
+_AndroidSystemProxyHandler = _SystemProxyHandler
+
+
+class _CustomProxyHandler(urllib.request.ProxyHandler):
+    """自定义代理模式: 本机/局域网直连, 其余走配置的 http/https 代理."""
+
+    def __init__(self, proxies):
+        super().__init__({})
+        self._custom = dict(proxies or {})
+
+    def http_open(self, req):
+        if _is_local_or_lan_host(getattr(req, "host", "")):
+            return None
+        p = self._custom.get("http") or ""
+        return self.proxy_open(req, p, "http") if p else None
+
+    def https_open(self, req):
+        if _is_local_or_lan_host(getattr(req, "host", "")):
+            return None
+        p = self._custom.get("https") or self._custom.get("http") or ""
+        return self.proxy_open(req, p, "https") if p else None
+
+
+def _proxy_handler_for_cfg(cfg):
+    cfg = cfg if isinstance(cfg, dict) else {}
+    mode = cfg.get("mode")
+    if mode == "custom":
+        http_p = str(cfg.get("http") or "").strip()
+        https_p = str(cfg.get("https") or "").strip() or http_p
+        proxies = {}
+        if http_p:
+            proxies["http"] = http_p
+        if https_p:
+            proxies["https"] = https_p
+        return _CustomProxyHandler(proxies)
+    if mode == "none":
+        return urllib.request.ProxyHandler({})
+    return _SystemProxyHandler()
 
 
 def _is_local_or_lan_host(host):
@@ -434,23 +469,19 @@ def configure_proxy(cfg):
     global _PROXY_CFG
     cfg = cfg if isinstance(cfg, dict) else {}
     _PROXY_CFG = dict(cfg)
-    mode = cfg.get("mode")
-    if mode == "custom":
-        http = str(cfg.get("http") or "").strip()
-        https = str(cfg.get("https") or "").strip() or http
-        proxies = {}
-        if http:
-            proxies["http"] = http
-        if https:
-            proxies["https"] = https
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
-    elif mode == "none":
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    elif os.environ.get("MUSICHUB_CLIENT") == "android":
-        opener = urllib.request.build_opener(_AndroidSystemProxyHandler())
-    else:
-        opener = urllib.request.build_opener()
+    opener = urllib.request.build_opener(_proxy_handler_for_cfg(cfg))
     urllib.request.install_opener(opener)
+
+
+def open_url(req, timeout=15, context=None):
+    """带可选 SSLContext 的统一请求入口, 避免 urlopen(context=...) 绕过全局代理设置."""
+    if context is None:
+        return urllib.request.urlopen(req, timeout=timeout)
+    opener = urllib.request.build_opener(
+        _proxy_handler_for_cfg(_PROXY_CFG),
+        urllib.request.HTTPSHandler(context=context),
+    )
+    return opener.open(req, timeout=timeout)
 
 
 def http_get(url, headers=None, timeout=12, raw=False, attempts=2, budget=None):

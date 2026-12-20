@@ -3850,7 +3850,8 @@ def main():
             return
 
     try:
-        _log("WebView2 媒体会话参数: " + smtc.configure_browser_flags())
+        _boot_proxy = (server._load_settings() or {}).get("proxy")
+        _log("WebView2 启动参数: " + smtc.configure_browser_flags(_boot_proxy))
         ix, iy, iw, ih = _default_window_rect()
         window = webview.create_window(
             TITLE,
