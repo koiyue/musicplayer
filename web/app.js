@@ -674,13 +674,19 @@ function normalizeAudioQuality(v) {
   const s = String(v || "").trim().toLowerCase();
   return ["standard", "higher", "exhigh", "lossless", "hires"].includes(s) ? s : "exhigh";
 }
+function isLocalVideo(s) {
+  return !!(s && s.source === "local" && s.extra && s.extra.kind === "video" && s.extra.open_token);
+}
 function proxyUrl(s) {
   if (window.WatchRoom && WatchRoom.mediaUrl && WatchRoom.active) {
     const watchedUrl = WatchRoom.mediaUrl(s, "audio");
     if (watchedUrl) return watchedUrl;
   }
-  if (s.source === "local")
+  if (s.source === "local") {
+    if (s.extra && s.extra.open_token)
+      return withTok("/openfile?k=" + encodeURIComponent(s.extra.open_token));
     return withTok("/file?name=" + encodeURIComponent(s.file || s.id || ""));
+  }
   const qParam = ["netease", "qq", "migu"].includes(s.source)
     ? ("&quality=" + encodeURIComponent(normalizeAudioQuality(settings.audioQuality)))
     : "";
@@ -1281,6 +1287,7 @@ async function openSettings() {
       }
     } catch (e) {}
   }
+  refreshFileAssocUI();
   if (apiObj && typeof apiObj.desktop_lyrics_state === "function") {
     try {
       const st = await apiObj.desktop_lyrics_state();
@@ -1410,8 +1417,80 @@ async function saveSettingsForm() {
     $("set-msg").textContent = "保存失败：" + (e.message || e);
   }
 }
+let lastFileAssocRegistered = false;
+function renderFileAssocStatus(st) {
+  const group = $("set-group-default-app");
+  const statusEl = $("set-assoc-status");
+  const toggleBtn = $("btn-toggle-file-assoc");
+  if (!group) return;
+  if (!st || st.supported === false) {
+    group.classList.add("hidden");
+    return;
+  }
+  group.classList.remove("hidden");
+  lastFileAssocRegistered = !!st.registered;
+  if (statusEl) {
+    if (!st.registered) {
+      statusEl.textContent = "未注册";
+    } else if (!st.command_match) {
+      statusEl.textContent = "需更新路径";
+    } else {
+      const a = Number(st.audio_default) || 0;
+      const at = Number(st.audio_total) || 0;
+      const v = Number(st.video_default) || 0;
+      const vt = Number(st.video_total) || 0;
+      statusEl.textContent = `已注册 · 音频 ${a}/${at} · 视频 ${v}/${vt}`;
+    }
+  }
+  if (toggleBtn) {
+    toggleBtn.textContent = st.registered ? "移除系统关联" : "加入“打开方式”菜单";
+  }
+}
+async function refreshFileAssocUI() {
+  const group = $("set-group-default-app");
+  const apiObj = desktopApi();
+  if (!group || !apiObj || typeof apiObj.file_assoc_status !== "function") {
+    if (group) group.classList.add("hidden");
+    return;
+  }
+  try {
+    renderFileAssocStatus(await apiObj.file_assoc_status());
+  } catch (e) {}
+}
 function setupSettingsUI() {
   $("btn-settings").addEventListener("click", openSettings);
+  $("btn-set-default-app")?.addEventListener("click", async () => {
+    const apiObj = desktopApi();
+    if (!apiObj || typeof apiObj.set_default_media_app !== "function") return;
+    try {
+      const r = await apiObj.set_default_media_app();
+      if (r && r.ok) {
+        if (r.status) renderFileAssocStatus(r.status);
+        toast("已打开 Windows 默认应用设置，请选择 Galaxveil", 3200);
+      } else {
+        toast("操作失败：" + ((r && r.error) || "未知错误"), 3000);
+      }
+    } catch (e) {
+      toast("操作失败：" + (e.message || e), 3000);
+    }
+  });
+  $("btn-toggle-file-assoc")?.addEventListener("click", async () => {
+    const apiObj = desktopApi();
+    if (!apiObj) return;
+    try {
+      const r = lastFileAssocRegistered
+        ? await apiObj.unregister_file_assoc()
+        : await apiObj.register_file_assoc();
+      if (r && r.ok) {
+        renderFileAssocStatus(r);
+        toast(lastFileAssocRegistered ? "已加入 Windows “打开方式”菜单" : "已移除系统文件关联", 2600);
+      } else {
+        toast("操作失败：" + ((r && r.error) || "未知错误"), 3000);
+      }
+    } catch (e) {
+      toast("操作失败：" + (e.message || e), 3000);
+    }
+  });
   $("settings-close").addEventListener("click", closeSettings);
   $("settings-modal").addEventListener("click", (e) => {
     if (!e.target.closest(".set-select")) closeSelect();
@@ -7430,7 +7509,17 @@ function setupVideo(s) {
   const lyricEl = $("lo-lyric");
   const qSel = $("lo-quality");
   const partSel = $("lo-part");
-  if (s && s.source === "bilibili") {
+  if (s && isLocalVideo(s)) {
+    box.classList.remove("hidden");
+    lyricEl.classList.add("hidden");
+    $("lyric-overlay").classList.add("video-mode");
+    resetCmtUI();
+    stopDanmaku();
+    qSel.classList.add("hidden");
+    partSel.classList.add("hidden");
+    setVideoSrc(s, null);
+    startVideoSync();
+  } else if (s && s.source === "bilibili") {
     box.classList.remove("hidden");
     lyricEl.classList.add("hidden");
     $("lyric-overlay").classList.add("video-mode");
@@ -7467,12 +7556,18 @@ let biliQn = null;
 function setVideoSrc(s, qn) {
   const vel = $("lo-video-el");
   const resumeAt = audio.currentTime;
-  const watching = window.WatchRoom && WatchRoom.active;
-  let url = "/proxy?source=bilibili&id=" + encodeURIComponent(s.id) + "&kind=video";
-  if (qn != null) url += "&qn=" + encodeURIComponent(qn);
-  url += "&extra=" + encodeURIComponent(JSON.stringify(s.extra || {}));
-  const sharedUrl = watching && WatchRoom.mediaUrl(s, "video", qn);
-  const nextUrl = sharedUrl || withTok(url);
+  const localVid = isLocalVideo(s);
+  const watching = !localVid && window.WatchRoom && WatchRoom.active;
+  let nextUrl = "";
+  if (localVid) {
+    nextUrl = withTok("/openfile?k=" + encodeURIComponent(s.extra.open_token));
+  } else {
+    let url = "/proxy?source=bilibili&id=" + encodeURIComponent(s.id) + "&kind=video";
+    if (qn != null) url += "&qn=" + encodeURIComponent(qn);
+    url += "&extra=" + encodeURIComponent(JSON.stringify(s.extra || {}));
+    const sharedUrl = watching && WatchRoom.mediaUrl(s, "video", qn);
+    nextUrl = sharedUrl || withTok(url);
+  }
   const key = songKey(s);
   // 同源同清晰度去重, 避免 openLyric / loadQualities 重复打断正在缓冲的视频流
   if (vel.dataset.key === key && vel.getAttribute("src") === nextUrl) {
@@ -9431,7 +9526,7 @@ function openLyric() {
   // 抖音播放器属于全屏覆盖层: 点封面/歌词入口时回到抖音视频播放器, 而不是歌词页
   if (s.source === "douyin") { dyPlOpen(s); return; }
   const vel = $("lo-video-el");
-  const alreadyShowingSame = lyricOpen && s.source === "bilibili" &&
+  const alreadyShowingSame = lyricOpen && (s.source === "bilibili" || isLocalVideo(s)) &&
     vel.dataset.key === songKey(s) && vel.hasAttribute("src");
   if (!alreadyShowingSame) reclaimOnMedia();
   lyricOpen = true;
@@ -9587,12 +9682,25 @@ async function boot() {
     }
   } catch (e) {}
 }
+async function consumePendingOpenFiles() {
+  try {
+    const j = await api("/api/local/pending");
+    const items = (j && Array.isArray(j.songs)) ? j.songs : [];
+    if (!items.length) return false;
+    playNow(items[0], items);
+    if (isLocalVideo(items[0])) openLyric();
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+window.MusicHubOpenFiles = { consume: consumePendingOpenFiles };
 window.addEventListener("pywebviewready", () => {
   applyDesktopAppearance(desktopAppearance);
   desktopReadState();
   mediaPush(true);
 });
-boot();
+boot().then(() => { consumePendingOpenFiles(); });
 
 // ---------------- 退出/切后台前统一 flush (新增路径, 绕过防抖等待) ----------------
 // pagehide: 卸载阶段用 keepalive fetch 发出尚未保存的队列/设置; 不用同步 XHR(Chromium 卸载阶段已禁用)
@@ -9625,7 +9733,7 @@ function isVideoPlaybackActive() {
   if (document.visibilityState === "hidden") return false;
   const s = curSong();
   if (!s) return false;
-  if (lyricOpen && s.source === "bilibili" && !audio.paused) return true;
+  if (lyricOpen && (s.source === "bilibili" || isLocalVideo(s)) && !audio.paused) return true;
   if (dyPl.open && s.source === "douyin" && !audio.paused) return true;
   return false;
 }
@@ -9716,7 +9824,10 @@ document.addEventListener("visibilitychange", () => {
   } else if (document.visibilityState === "visible") {
     if (desktopLyrics.enabled) desktopSyncState();
     if (state.view && state.view.type === "downloads") renderDownloads();
-    if (!$("settings-modal").classList.contains("hidden")) refreshMemStats();
+    if (!$("settings-modal").classList.contains("hidden")) {
+      refreshMemStats();
+      refreshFileAssocUI();
+    }
   }
 });
 audio.addEventListener("play", syncNativeVideoActive);

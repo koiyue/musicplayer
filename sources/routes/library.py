@@ -312,11 +312,7 @@ class LibraryRoutes:
         except Exception as e:
             return self._send(200, {"error": str(e)})
 
-    def _local_file(self, name):
-        fname = os.path.basename(name or "")
-        fp = os.path.join(S.DL_DIR, fname)
-        if not fname or not os.path.isfile(fp):
-            return self._send(404, "not found", "text/plain")
+    def _serve_file_path(self, fp, ctype):
         size = os.path.getsize(fp)
         rng = self.headers.get("Range")
         start, end = 0, size - 1
@@ -346,8 +342,7 @@ class LibraryRoutes:
             self.end_headers()
             return
         self.send_response(code)
-        ext = os.path.splitext(fname)[1].lower()
-        self.send_header("Content-Type", S.AUDIO_TYPES.get(ext, "application/octet-stream"))
+        self.send_header("Content-Type", ctype or "application/octet-stream")
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(end - start + 1))
         if code == 206:
@@ -365,6 +360,21 @@ class LibraryRoutes:
                     self.wfile.write(chunk)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             pass
+
+    def _local_file(self, name):
+        fname = os.path.basename(name or "")
+        fp = os.path.join(S.DL_DIR, fname)
+        if not fname or not os.path.isfile(fp):
+            return self._send(404, "not found", "text/plain")
+        ext = os.path.splitext(fname)[1].lower()
+        return self._serve_file_path(fp, S.AUDIO_TYPES.get(ext, "application/octet-stream"))
+
+    def _open_file(self, token):
+        rec = S.resolve_open_file(token)
+        if not rec:
+            return self._send(404, "not found", "text/plain")
+        fp, ctype = rec
+        return self._serve_file_path(fp, ctype)
 
     def _get_api_downloads(self, path, parsed, qs, g):
         with S.DOWNLOADS.lock:

@@ -347,6 +347,21 @@ from .desktop.window_size import (
 from .downloads.manager import DownloadManager
 DOWNLOADS = DownloadManager(DL_DIR)
 
+from .desktop.file_assoc import OpenFileRegistry
+OPEN_FILES = OpenFileRegistry()
+
+
+def enqueue_open_files(paths):
+    return OPEN_FILES.enqueue(paths)
+
+
+def resolve_open_file(token):
+    return OPEN_FILES.resolve(token)
+
+
+def pop_pending_open_files():
+    return OPEN_FILES.pop_pending()
+
 
 # ---------- 房间服务(实现见 sources/room/service.py) ----------
 from .room import service as _room_service
@@ -558,6 +573,8 @@ class Handler(AccountRoutes, BilibiliRoutes, DouyinRoutes, DouyuRoutes, LibraryR
         '/api/downloads': '_get_api_downloads',
         '/api/dl/tasks': '_get_api_dl_tasks',
         '/file': '_get_file',
+        '/openfile': '_get_openfile',
+        '/api/local/pending': '_get_api_local_pending',
         '/proxy': '_get_proxy',
         '/imgproxy': '_get_imgproxy',
         '/skin': '_get_skin',
@@ -647,6 +664,13 @@ class Handler(AccountRoutes, BilibiliRoutes, DouyinRoutes, DouyuRoutes, LibraryR
 
     def _get_file(self, path, parsed, qs, g):
         return self._local_file(g("name"))
+
+    def _get_openfile(self, path, parsed, qs, g):
+        return self._open_file(g("k"))
+
+    def _get_api_local_pending(self, path, parsed, qs, g):
+        return self._send(200, {"songs": pop_pending_open_files()},
+                          extra={"Cache-Control": "no-store"})
 
     def do_GET(self):
         if self.server.server_address[0] not in ("127.0.0.1", "localhost", "::1"):

@@ -58,7 +58,7 @@ from sources.providers.douyin.parser import DouyinParser
 from sources.providers.douyin import provider as douyin_provider
 from sources.providers.douyu.parser import DouyuParser
 from sources.providers.douyu import provider as douyu_provider
-from sources.desktop import glass as desktop_glass, smtc, window_size as win_size
+from sources.desktop import file_assoc, glass as desktop_glass, smtc, window_size as win_size
 smtc.set_log_dir(server.DATA_DIR)
 
 try:
@@ -356,7 +356,17 @@ def _ui_begin_invoke(fn):
 # ---------------- 任务托盘 ----------------
 WM_TRAY = 0x8001
 WM_SHOW_APP = 0x8002  # 二次启动(点媒体卡片)唤醒主窗口
+WM_COPYDATA = 0x004A  # 二次启动传递待打开的音视频文件路径
+_WM_COPYDATA_OPEN_TAG = 0x47564F50  # "GVOP"
 WM_DESTROY = 0x0002
+
+
+class _COPYDATASTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("dwData", ctypes.c_size_t),
+        ("cbData", wt.DWORD),
+        ("lpData", ctypes.c_void_p),
+    ]
 SW_HIDE, SW_SHOW, SW_MINIMIZE, SW_RESTORE = 0, 5, 6, 9
 IDI_APPLICATION = 32512
 LR_LOADFROMFILE = 0x0010
@@ -667,6 +677,22 @@ def _tray_quit():
 
 
 def _tray_wnd_proc(hwnd, msg, wparam, lparam):
+    if msg == WM_COPYDATA and lparam:
+        try:
+            cds = ctypes.cast(lparam, ctypes.POINTER(_COPYDATASTRUCT)).contents
+            if cds.dwData == _WM_COPYDATA_OPEN_TAG and 0 < cds.cbData <= 65536 and cds.lpData:
+                raw = ctypes.string_at(cds.lpData, cds.cbData)
+                paths = json.loads(raw.decode("utf-8"))
+                if isinstance(paths, list) and paths:
+                    added = server.enqueue_open_files(paths)
+                    _log("收到外部打开文件请求: %d 个" % len(added))
+                    _tray_show()
+                    if added:
+                        _dispatch_open_files_to_ui()
+                return 1
+        except Exception as e:
+            _log("处理外部打开文件消息失败: %s" % e)
+        return 0
     if msg == WM_SHOW_APP:
         # 二次启动(媒体卡片/开始菜单)请求: 唤醒主窗口
         _log("收到二次启动唤醒消息")
@@ -2161,6 +2187,28 @@ class Api:
         """前端同步当前是否正在前台播放视频/一起看, 供后台 60s 内存回收分级决策."""
         _MEM["video_active"] = bool(active)
         return {"ok": True}
+
+    def file_assoc_status(self):
+        """查询 Windows 文件关联与默认音视频应用状态."""
+        return file_assoc.get_association_status()
+
+    def register_file_assoc(self):
+        """手动注册 Galaxveil 到 Windows 打开方式菜单与默认应用列表."""
+        res = file_assoc.register_file_associations()
+        st = file_assoc.get_association_status()
+        res.update(st)
+        return res
+
+    def unregister_file_assoc(self):
+        """移除 Galaxveil 的 Windows 文件关联与默认应用注册."""
+        res = file_assoc.unregister_file_associations()
+        st = file_assoc.get_association_status()
+        res.update(st)
+        return res
+
+    def set_default_media_app(self):
+        """确保已注册并跳转到 Windows 默认应用设置页."""
+        return file_assoc.open_default_apps_settings()
 
     def memory_stats(self):
         """返回内存占用: 主进程 + 整棵进程树(含 WebView2 子进程)合计."""
@@ -3811,11 +3859,60 @@ def _activate_existing_instance():
     _log("激活失败: 未找到 MusicHub 托盘窗口或主窗口")
 
 
+def _dispatch_open_files_to_ui():
+    """通知前端立即消费待播放的外部音视频文件列表."""
+    win = _main_window.get("win")
+    if win is None:
+        return
+
+    def _run():
+        try:
+            win.evaluate_js("window.MusicHubOpenFiles && window.MusicHubOpenFiles.consume();")
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _handoff_open_files(argv):
+    """二次启动时通过 WM_COPYDATA 将命令行音视频路径安全传给已运行实例."""
+    paths = file_assoc.extract_media_args(argv)
+    if not paths:
+        return False
+    payload = json.dumps(paths, ensure_ascii=False).encode("utf-8")
+    if len(payload) > 65536:
+        return False
+    user32 = ctypes.windll.user32
+    user32.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
+    user32.FindWindowW.restype = wt.HWND
+    user32.SendMessageTimeoutW.argtypes = [
+        wt.HWND, wt.UINT, ctypes.c_size_t, ctypes.c_void_p,
+        wt.UINT, wt.UINT, ctypes.POINTER(ctypes.c_size_t),
+    ]
+    user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+    tray_hwnd = user32.FindWindowW(_TRAY_CLASS, None)
+    if not tray_hwnd:
+        return False
+    buf = ctypes.create_string_buffer(payload, len(payload))
+    cds = _COPYDATASTRUCT()
+    cds.dwData = _WM_COPYDATA_OPEN_TAG
+    cds.cbData = len(payload)
+    cds.lpData = ctypes.cast(buf, ctypes.c_void_p).value
+    result = ctypes.c_size_t(0)
+    ok = user32.SendMessageTimeoutW(
+        tray_hwnd, WM_COPYDATA, 0, ctypes.byref(cds),
+        0x0002, 3000, ctypes.byref(result),
+    )
+    _log("向首实例转发外部打开文件: %d 个 (ok=%s)" % (len(paths), bool(ok)))
+    return bool(ok)
+
+
 def main():
     if not _acquire_single_instance():
-        # 二次启动(点媒体卡片/开始菜单): 唤醒已有主窗口, 不再开新实例
+        # 二次启动(点媒体卡片/开始菜单/打开方式): 转发文件并唤醒已有主窗口
         _log("检测到已有 MusicHub 实例, 唤醒主窗口")
-        _activate_existing_instance()
+        if not _handoff_open_files(sys.argv):
+            _activate_existing_instance()
         return
     if sys.stdout is None or sys.stderr is None:
         sink = open(os.devnull, "w", encoding="utf-8")
@@ -3825,6 +3922,17 @@ def main():
             sys.stderr = sink
 
     headless = "--headless" in sys.argv or "--no-window" in sys.argv
+    if not headless and sys.platform == "win32":
+        try:
+            _fa_res = file_assoc.ensure_registered_if_needed()
+            if not _fa_res.get("ok"):
+                _log("文件关联按需注册失败: %s" % _fa_res.get("error"))
+        except Exception as _fa_err:
+            _log("文件关联按需注册异常: %s" % _fa_err)
+    _boot_open = file_assoc.extract_media_args(sys.argv)
+    if _boot_open:
+        _queued = server.enqueue_open_files(_boot_open)
+        _log("冷启动待播放外部文件: %d 个" % len(_queued))
     # 斗鱼弹幕: ws 直连被风控拒绝时, 回退到官方页面内真实输入发送
     # 页面窗口只在打开直播间(轮询弹幕)期间保活, 离开后自动释放
     server.douyu_page_sender = _douyu_page_send
