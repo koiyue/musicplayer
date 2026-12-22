@@ -58,7 +58,7 @@ from sources.providers.douyin.parser import DouyinParser
 from sources.providers.douyin import provider as douyin_provider
 from sources.providers.douyu.parser import DouyuParser
 from sources.providers.douyu import provider as douyu_provider
-from sources.desktop import glass as desktop_glass, smtc
+from sources.desktop import glass as desktop_glass, smtc, window_size as win_size
 smtc.set_log_dir(server.DATA_DIR)
 
 try:
@@ -104,6 +104,23 @@ _user32.TrackPopupMenu.argtypes = [wt.HMENU, ctypes.c_uint, ctypes.c_int, ctypes
 _user32.TrackPopupMenu.restype = ctypes.c_uint
 _user32.DestroyMenu.argtypes = [wt.HMENU]
 _user32.DestroyMenu.restype = wt.BOOL
+_user32.IsWindow.argtypes = [wt.HWND]
+_user32.IsWindow.restype = wt.BOOL
+_user32.IsZoomed.argtypes = [wt.HWND]
+_user32.IsZoomed.restype = wt.BOOL
+_user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+_user32.GetWindowRect.restype = wt.BOOL
+_user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
+                                 ctypes.c_int, ctypes.c_int, wt.UINT]
+_user32.SetWindowPos.restype = wt.BOOL
+_user32.SystemParametersInfoW.argtypes = [wt.UINT, wt.UINT, ctypes.c_void_p, wt.UINT]
+_user32.SystemParametersInfoW.restype = wt.BOOL
+if hasattr(_user32, "GetDpiForWindow"):
+    _user32.GetDpiForWindow.argtypes = [wt.HWND]
+    _user32.GetDpiForWindow.restype = wt.UINT
+if hasattr(_user32, "GetDpiForSystem"):
+    _user32.GetDpiForSystem.argtypes = []
+    _user32.GetDpiForSystem.restype = wt.UINT
 
 
 def _shutdown_desktop_lyrics():
@@ -170,44 +187,28 @@ def _find_hwnd():
 
 
 _WIN_STATE = {"maximized": False, "restore_rect": None}
-_WINDOW_SIZE_PRESETS = {
-    "compact": (1000, 680),
-    "standard": (1200, 780),
-    "wide": (1366, 840),
-    "large": (1600, 960),
-}
-_WIN_MIN_W, _WIN_MAX_W = 860, 3840
-_WIN_MIN_H, _WIN_MAX_H = 580, 2160
 
 
 def _window_dpi_scale(hwnd=None):
-    scale = 1.0
-    if hwnd:
+    if hwnd and hasattr(_user32, "GetDpiForWindow"):
         try:
-            dpi = _user32.GetDpiForWindow(hwnd)
-            if dpi:
-                scale = dpi / 96.0
+            dpi = int(_user32.GetDpiForWindow(hwnd) or 0)
+            if dpi > 0:
+                return dpi / 96.0
         except Exception:
             pass
-    return scale
+    if hasattr(_user32, "GetDpiForSystem"):
+        try:
+            dpi = int(_user32.GetDpiForSystem() or 0)
+            if dpi > 0:
+                return dpi / 96.0
+        except Exception:
+            pass
+    return 1.0
 
 
 def _normalize_window_size(cfg):
-    raw = cfg if isinstance(cfg, dict) else {}
-    preset = str(raw.get("preset") or "default").strip().lower()
-    if preset not in ("default", "compact", "standard", "wide", "large", "custom"):
-        preset = "default"
-    try:
-        w = int(raw.get("width") or 1280)
-    except (TypeError, ValueError):
-        w = 1280
-    try:
-        h = int(raw.get("height") or 820)
-    except (TypeError, ValueError):
-        h = 820
-    w = max(_WIN_MIN_W, min(_WIN_MAX_W, w))
-    h = max(_WIN_MIN_H, min(_WIN_MAX_H, h))
-    return {"preset": preset, "width": w, "height": h}
+    return win_size.normalize_window_size(cfg)
 
 
 def _saved_window_size():
@@ -220,24 +221,30 @@ def _saved_window_size():
 
 def _calc_window_rect(hwnd=None, window_size=None):
     """计算居中窗口尺寸(物理像素, 按当前显示器工作区与 DPI 适配)."""
-    wx, wy, ww, wh = _window_work_area(hwnd) if hwnd else _work_area()
+    work_area = _window_work_area(hwnd) if hwnd else _work_area()
     scale = _window_dpi_scale(hwnd)
-    min_w = min(int(_WIN_MIN_W * scale), max(400, ww - 40))
-    min_h = min(int(_WIN_MIN_H * scale), max(320, wh - 40))
-    cfg = _normalize_window_size(window_size if window_size is not None else _saved_window_size())
-    preset = cfg["preset"]
-    if preset == "default":
-        target_w = min(int(1280 * scale), int(ww * 0.82))
-        target_h = min(int(820 * scale), int(wh * 0.84))
-    else:
-        lw, lh = _WINDOW_SIZE_PRESETS.get(preset) or (cfg["width"], cfg["height"])
-        target_w = min(int(round(lw * scale)), ww)
-        target_h = min(int(round(lh * scale)), wh)
-    w = min(ww, max(min_w, target_w))
-    h = min(wh, max(min_h, target_h))
-    x = wx + max(0, (ww - w) // 2)
-    y = wy + max(0, (wh - h) // 2)
-    return x, y, w, h
+    cfg = window_size if window_size is not None else _saved_window_size()
+    return win_size.calc_window_rect(work_area, scale, cfg)
+
+
+def _sync_form_min_size(min_w, min_h):
+    """同步 WinForms 主窗口 MinimumSize(物理像素), 避免跨屏 DPI 变化或旧值卡住 SetWindowPos."""
+    form = _find_main_form()
+    if form is None:
+        return
+
+    def _apply():
+        from System.Drawing import Size
+        form.MinimumSize = Size(int(min_w), int(min_h))
+
+    try:
+        from System import Action
+        form.Invoke(Action(_apply))
+    except Exception:
+        try:
+            _apply()
+        except Exception:
+            pass
 
 
 class _MONITORINFO(ctypes.Structure):
@@ -2081,31 +2088,45 @@ class Api:
         return {"maximized": bool(_WIN_STATE["maximized"])}
 
     def apply_window_size(self, cfg=None):
-        """按设置应用主窗口尺寸(支持预设与自定义宽高)并居中显示."""
+        """按设置应用主窗口物理分辨率(支持预设与自定义宽高)并居中显示."""
         h = _find_hwnd()
         if not h:
             return {"ok": False}
-        x, y, w, hh = _calc_window_rect(h, cfg)
+        if _user32.IsZoomed(h):
+            _user32.ShowWindow(h, SW_RESTORE)
         scale = _window_dpi_scale(h)
         _, _, ww, wh = _window_work_area(h)
+        min_w, min_h = win_size.window_min_physical(ww, wh, scale)
+        x, y, w, hh = _calc_window_rect(h, cfg)
+        _sync_form_min_size(min_w, min_h)
         _user32.SetWindowPos(h, 0, x, y, w, hh, 0x0004)  # NOZORDER
         _apply_window_corner(h, True)
+        actual_w, actual_h = w, hh
+        r = wt.RECT()
+        if _user32.GetWindowRect(h, ctypes.byref(r)):
+            rw, rh = r.right - r.left, r.bottom - r.top
+            if rw > 0 and rh > 0:
+                actual_w, actual_h = rw, rh
         _WIN_STATE["maximized"] = False
-        _WIN_STATE["restore_rect"] = (x, y, w, hh)
+        _WIN_STATE["restore_rect"] = (x, y, actual_w, actual_h)
         return {
             "ok": True,
             "maximized": False,
-            "width": int(round(w / scale)),
-            "height": int(round(hh / scale)),
-            "work_width": int(round(ww / scale)),
-            "work_height": int(round(wh / scale)),
+            "width": int(actual_w),
+            "height": int(actual_h),
+            "work_width": int(ww),
+            "work_height": int(wh),
+            "min_width": int(min_w),
+            "min_height": int(min_h),
+            "scale": round(scale, 2),
         }
 
     def window_size_info(self):
-        """返回当前主窗口逻辑尺寸与屏幕可用工作区范围."""
+        """返回当前主窗口物理像素尺寸与屏幕可用物理工作区范围."""
         h = _find_hwnd()
         scale = _window_dpi_scale(h)
         _, _, ww, wh = _window_work_area(h) if h else _work_area()
+        min_w, min_h = win_size.window_min_physical(ww, wh, scale)
         cur_w = cur_h = 0
         if h:
             r = wt.RECT()
@@ -2116,10 +2137,12 @@ class Api:
             _, _, cur_w, cur_h = _calc_window_rect(h)
         return {
             "ok": True,
-            "width": int(round(cur_w / scale)),
-            "height": int(round(cur_h / scale)),
-            "work_width": int(round(ww / scale)),
-            "work_height": int(round(wh / scale)),
+            "width": int(cur_w),
+            "height": int(cur_h),
+            "work_width": int(ww),
+            "work_height": int(wh),
+            "min_width": int(min_w),
+            "min_height": int(min_h),
             "scale": round(scale, 2),
             "maximized": bool(_WIN_STATE.get("maximized")),
         }
@@ -3853,14 +3876,16 @@ def main():
         _boot_proxy = (server._load_settings() or {}).get("proxy")
         _log("WebView2 启动参数: " + smtc.configure_browser_flags(_boot_proxy))
         ix, iy, iw, ih = _default_window_rect()
+        lx, ly, lw, lh = win_size.physical_to_logical_rect(
+            (ix, iy, iw, ih), _window_dpi_scale(None))
         window = webview.create_window(
             TITLE,
             URL,
-            width=iw,
-            height=ih,
-            x=ix,
-            y=iy,
-            min_size=(860, 580),
+            width=lw,
+            height=lh,
+            x=lx,
+            y=ly,
+            min_size=(win_size.WIN_MIN_LOGICAL_W, win_size.WIN_MIN_LOGICAL_H),
             frameless=True,
             resizable=False,
             easy_drag=False,

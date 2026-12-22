@@ -818,12 +818,14 @@ const DEFAULT_FONT = {
 };
 const DEFAULT_SKIN = { enabled: false, type: "", url: "", data: "", fit: "cover", name: "", size: 0 };
 const WINDOW_SIZE_PRESETS = {
-  compact: [1000, 680],
-  standard: [1200, 780],
-  wide: [1366, 840],
-  large: [1600, 960],
+  compact: [1280, 720],
+  standard: [1600, 900],
+  wide: [1920, 1080],
+  large: [2560, 1440],
+  xlarge: [3200, 1800],
 };
 const DEFAULT_WINDOW_SIZE = { preset: "default", width: 1280, height: 820 };
+let lastWinSizeInfo = null;
 let settings = {
   volume: 0.8, pos: null, rate: 1,
   appearance: "classic",
@@ -838,11 +840,11 @@ let settings = {
 function normalizeWindowSize(value) {
   const s = value && typeof value === "object" ? value : {};
   const rawP = typeof s.preset === "string" ? s.preset.trim().toLowerCase() : "default";
-  const preset = ["default", "compact", "standard", "wide", "large", "custom"].includes(rawP) ? rawP : "default";
+  const preset = ["default", "compact", "standard", "wide", "large", "xlarge", "custom"].includes(rawP) ? rawP : "default";
   const rawW = Number(s.width);
   const rawH = Number(s.height);
-  const width = Number.isFinite(rawW) && rawW > 0 ? Math.max(860, Math.min(3840, Math.round(rawW))) : DEFAULT_WINDOW_SIZE.width;
-  const height = Number.isFinite(rawH) && rawH > 0 ? Math.max(580, Math.min(2160, Math.round(rawH))) : DEFAULT_WINDOW_SIZE.height;
+  const width = Number.isFinite(rawW) && rawW > 0 ? Math.max(800, Math.min(3840, Math.round(rawW))) : DEFAULT_WINDOW_SIZE.width;
+  const height = Number.isFinite(rawH) && rawH > 0 ? Math.max(500, Math.min(2160, Math.round(rawH))) : DEFAULT_WINDOW_SIZE.height;
   return { preset, width, height };
 }
 function saveSettings() {
@@ -1143,6 +1145,45 @@ function syncWindowSizeInputs() {
   rowEl.classList.toggle("hidden", !isCustom);
   wEl.disabled = !isCustom;
   hEl.disabled = !isCustom;
+  if (lastWinSizeInfo) syncWindowSizeMeta(lastWinSizeInfo);
+}
+function syncWindowSizeMeta(info) {
+  const winHint = $("set-win-hint");
+  const presetEl = $("set-win-preset");
+  const wEl = $("set-win-width");
+  const hEl = $("set-win-height");
+  if (!info || !info.ok) {
+    if (winHint) winHint.textContent = "按屏幕物理像素设置窗口尺寸（超出可用区或低于最小视口时自动适配）。";
+    return;
+  }
+  const minW = Number(info.min_width) || 800;
+  const minH = Number(info.min_height) || 500;
+  const workW = Number(info.work_width) || 3840;
+  const workH = Number(info.work_height) || 2160;
+  const pct = Math.round((Number(info.scale) || 1) * 100);
+  if (presetEl) {
+    const curVal = presetEl.value || "default";
+    Array.from(presetEl.options).forEach((opt) => {
+      const dims = WINDOW_SIZE_PRESETS[opt.value];
+      if (!dims) { opt.hidden = false; return; }
+      const outOfRange = dims[0] < minW || dims[1] < minH || dims[0] > workW || dims[1] > workH;
+      opt.hidden = outOfRange && opt.value !== curVal;
+    });
+  }
+  if (wEl) {
+    wEl.min = String(minW);
+    wEl.max = String(workW);
+    wEl.placeholder = `宽 (${minW}-${workW})`;
+  }
+  if (hEl) {
+    hEl.min = String(minH);
+    hEl.max = String(workH);
+    hEl.placeholder = `高 (${minH}-${workH})`;
+  }
+  if (winHint) {
+    winHint.textContent = `当前物理尺寸 ${info.width}×${info.height}（桌面缩放 ${pct}%，可用范围 ${minW}–${workW} × ${minH}–${workH}）。`;
+  }
+  refreshSelects();
 }
 function renderSettingsForm(override) {
   const o = override || {};
@@ -1230,12 +1271,13 @@ async function openSettings() {
   const hasWinApi = !!(apiObj && typeof apiObj.apply_window_size === "function");
   if (winGroup) winGroup.classList.toggle("hidden", !hasWinApi);
   const winHint = $("set-win-hint");
-  if (winHint) winHint.textContent = "主窗口已禁止拖拽缩放，可在此选择预设或输入自定义宽高（范围 860–3840 × 580–2160，超出屏幕时自动适配）。";
+  if (winHint) winHint.textContent = "按屏幕物理像素设置窗口尺寸（超出可用区或低于最小视口时自动适配）。";
   if (hasWinApi && typeof apiObj.window_size_info === "function") {
     try {
       const info = await apiObj.window_size_info();
-      if (winHint && info && info.ok) {
-        winHint.textContent = `主窗口已禁止拖拽缩放，可在此选择预设或输入自定义宽高（当前 ${info.width}×${info.height}，屏幕可用区 ${info.work_width}×${info.work_height}）。`;
+      if (info && info.ok) {
+        lastWinSizeInfo = info;
+        syncWindowSizeMeta(info);
       }
     } catch (e) {}
   }
@@ -1314,9 +1356,9 @@ async function saveSettingsForm() {
   const draft = collectSettingsForm();
   const ws = draft.windowSize || {};
   if (ws.preset === "custom") {
-    if (!Number.isInteger(ws.width) || ws.width < 860 || ws.width > 3840 ||
-        !Number.isInteger(ws.height) || ws.height < 580 || ws.height > 2160) {
-      $("set-msg").textContent = "自定义窗口宽高需为 860–3840 × 580–2160 之间的整数";
+    if (!Number.isInteger(ws.width) || ws.width < 800 || ws.width > 3840 ||
+        !Number.isInteger(ws.height) || ws.height < 500 || ws.height > 2160) {
+      $("set-msg").textContent = "自定义窗口宽高需为 800–3840 × 500–2160 之间的整数";
       return;
     }
   }
@@ -1351,9 +1393,9 @@ async function saveSettingsForm() {
         if (wr && typeof wr.maximized === "boolean" && window._mhSetWindowMaximized) {
           window._mhSetWindowMaximized(wr.maximized);
         }
-        const winHint = $("set-win-hint");
-        if (winHint && wr && wr.ok) {
-          winHint.textContent = `主窗口已禁止拖拽缩放，可在此选择预设或输入自定义宽高（当前 ${wr.width}×${wr.height}，屏幕可用区 ${wr.work_width}×${wr.work_height}）。`;
+        if (wr && wr.ok) {
+          lastWinSizeInfo = wr;
+          syncWindowSizeMeta(wr);
         }
       } catch (e) {}
     }

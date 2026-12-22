@@ -329,9 +329,13 @@ from sources.watch_bridge.meta import (
 
 
 
-_WINDOW_SIZE_PRESETS = ("default", "compact", "standard", "wide", "large", "custom")
-_WINDOW_MIN_W, _WINDOW_MAX_W = 860, 3840
-_WINDOW_MIN_H, _WINDOW_MAX_H = 580, 2160
+from .desktop.window_size import (
+    WINDOW_SIZE_PRESET_NAMES as _WINDOW_SIZE_PRESETS,
+    WIN_MIN_W as _WINDOW_MIN_W,
+    WIN_MAX_W as _WINDOW_MAX_W,
+    WIN_MIN_H as _WINDOW_MIN_H,
+    WIN_MAX_H as _WINDOW_MAX_H,
+)
 
 
 

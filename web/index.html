@@ -337,22 +337,23 @@
         <label for="set-win-preset">窗口尺寸</label>
         <select id="set-win-preset" data-ui-select>
           <option value="default">默认自适应</option>
-          <option value="compact">紧凑（1000 × 680）</option>
-          <option value="standard">标准（1200 × 780）</option>
-          <option value="wide">宽屏（1366 × 840）</option>
-          <option value="large">大屏（1600 × 960）</option>
-          <option value="custom">自定义尺寸</option>
+          <option value="compact">1280 × 720</option>
+          <option value="standard">1600 × 900</option>
+          <option value="wide">1920 × 1080</option>
+          <option value="large">2560 × 1440</option>
+          <option value="xlarge">3200 × 1800</option>
+          <option value="custom">自定义分辨率</option>
         </select>
       </div>
       <div class="set-row" id="row-win-custom">
         <label>自定义宽高</label>
         <div class="set-win-dims">
-          <input type="number" id="set-win-width" min="860" max="3840" step="10" placeholder="宽 (860-3840)">
+          <input type="number" id="set-win-width" min="800" max="3840" step="10" placeholder="宽 (800-3840)">
           <span class="set-win-sep">×</span>
-          <input type="number" id="set-win-height" min="580" max="2160" step="10" placeholder="高 (580-2160)">
+          <input type="number" id="set-win-height" min="500" max="2160" step="10" placeholder="高 (500-2160)">
         </div>
       </div>
-      <p class="set-hint" id="set-win-hint">主窗口已禁止拖拽缩放，可在此选择预设或输入自定义宽高（范围 860–3840 × 580–2160，超出屏幕时自动适配）。</p>
+      <p class="set-hint" id="set-win-hint">按屏幕物理像素设置窗口尺寸（超出可用区或低于最小视口时自动适配）。</p>
     </div>
 
     <div class="set-group">
