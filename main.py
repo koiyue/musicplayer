@@ -9,6 +9,13 @@ import json
 import os
 import queue
 import sys
+
+if __name__ == "__main__" and any(
+    _a in ("--register-file-assoc-elevated", "--unregister-file-assoc-elevated")
+    for _a in sys.argv[1:]
+):
+    from sources.desktop import file_assoc as _fa_cli
+    sys.exit(_fa_cli.run_elevated_cli(sys.argv[1:]))
 import tempfile
 import threading
 import time
@@ -2200,15 +2207,12 @@ class Api:
         return res
 
     def unregister_file_assoc(self):
-        """移除 Galaxveil 的 Windows 文件关联与默认应用注册."""
-        res = file_assoc.unregister_file_associations()
-        st = file_assoc.get_association_status()
-        res.update(st)
-        return res
+        """移除 Galaxveil 的 Windows 文件关联与默认应用注册(含提权清理 HKLM)."""
+        return file_assoc.unregister_all_file_associations()
 
     def set_default_media_app(self):
-        """确保已注册并跳转到 Windows 默认应用设置页."""
-        return file_assoc.open_default_apps_settings()
+        """请求 UAC 提权注册机器级关联与未锁定格式, 剩余锁定格式打开默认应用设置."""
+        return file_assoc.set_default_media_app()
 
     def memory_stats(self):
         """返回内存占用: 主进程 + 整棵进程树(含 WebView2 子进程)合计."""

@@ -1459,19 +1459,35 @@ async function refreshFileAssocUI() {
 }
 function setupSettingsUI() {
   $("btn-settings").addEventListener("click", openSettings);
-  $("btn-set-default-app")?.addEventListener("click", async () => {
+  $("btn-set-default-app")?.addEventListener("click", async (ev) => {
     const apiObj = desktopApi();
     if (!apiObj || typeof apiObj.set_default_media_app !== "function") return;
+    const btn = ev.currentTarget;
+    if (btn) btn.disabled = true;
     try {
       const r = await apiObj.set_default_media_app();
+      if (r && r.status) renderFileAssocStatus(r.status);
       if (r && r.ok) {
-        if (r.status) renderFileAssocStatus(r.status);
-        toast("已打开 Windows 默认应用设置，请选择 Galaxveil", 3200);
+        if (r.all_bound) {
+          toast("已通过管理员权限自动将 Galaxveil 设为默认音视频应用", 3600);
+        } else if (r.opened_settings) {
+          const st = r.status || {};
+          const bound = (Number(st.audio_default) || 0) + (Number(st.video_default) || 0);
+          const total = (Number(st.audio_total) || 0) + (Number(st.video_total) || 0);
+          const locked = Number(st.locked_count) || 0;
+          toast(`已完成管理员注册（已自动关联 ${bound}/${total} 个格式），剩余 ${locked} 个受 Windows 保护的格式请在系统设置页确认`, 4500);
+        } else {
+          toast("已打开 Windows 默认应用设置，请选择 Galaxveil", 3200);
+        }
+      } else if (r && r.cancelled) {
+        toast("已取消管理员授权", 2600);
       } else {
         toast("操作失败：" + ((r && r.error) || "未知错误"), 3000);
       }
     } catch (e) {
       toast("操作失败：" + (e.message || e), 3000);
+    } finally {
+      if (btn) btn.disabled = false;
     }
   });
   $("btn-toggle-file-assoc")?.addEventListener("click", async () => {
@@ -1481,15 +1497,21 @@ function setupSettingsUI() {
       const r = lastFileAssocRegistered
         ? await apiObj.unregister_file_assoc()
         : await apiObj.register_file_assoc();
+      if (r && typeof r.supported === "boolean") renderFileAssocStatus(r);
       if (r && r.ok) {
-        renderFileAssocStatus(r);
-        toast(lastFileAssocRegistered ? "已加入 Windows “打开方式”菜单" : "已移除系统文件关联", 2600);
+        toast(r.registered ? "已加入 Windows “打开方式”菜单" : "已移除系统文件关联", 2600);
+      } else if (r && r.cancelled) {
+        toast("已取消管理员授权", 2600);
       } else {
         toast("操作失败：" + ((r && r.error) || "未知错误"), 3000);
       }
     } catch (e) {
       toast("操作失败：" + (e.message || e), 3000);
     }
+  });
+  window.addEventListener("focus", () => {
+    const modal = $("settings-modal");
+    if (modal && !modal.classList.contains("hidden")) refreshFileAssocUI();
   });
   $("settings-close").addEventListener("click", closeSettings);
   $("settings-modal").addEventListener("click", (e) => {
