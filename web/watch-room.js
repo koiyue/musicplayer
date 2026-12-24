@@ -514,8 +514,8 @@
     if (lp && isMember() && liveSong(state.song) && window.BiliLive?.isActive?.()) {
       const sig = JSON.stringify([lp.qn, lp.cdn, lp.line]);
       if (room.liveParamsSig !== sig) {
-        room.liveParamsSig = sig;
-        window.BiliLive.applyWatchParams?.(lp);
+        const applied = window.BiliLive.applyWatchParams?.(lp);
+        if (applied !== false) room.liveParamsSig = sig;
       }
     }
     if (changed || explicitSeek) {
@@ -556,6 +556,11 @@
             qn: lp.qn,
             cdn: lp.cdn,
             line: lp.line,
+            onClose: (fromExternal) => {
+              if (!fromExternal && W.room === room && room.persistent && canControl()) {
+                submitCommand("pause");
+              }
+            },
           });
           room.liveParamsSig = (lp.qn != null || lp.cdn != null || lp.line != null)
             ? JSON.stringify([lp.qn, lp.cdn, lp.line]) : "";
@@ -2851,7 +2856,7 @@
       }
       const showPlayer = openPlayer || playerPageOpen();
       if (liveSong(song)) {
-        const cleanLive = clean(song);
+        const cleanLive = clean(liveSongFromRoom(liveSeedFromSong(song)));
         if (isMember()) {
           submitCommand("select", {song: cleanLive, queue: [cleanLive]}, openPlayer);
           return true;
@@ -2866,6 +2871,7 @@
         window.BiliLive?.openRoom?.(liveSeedFromSong(cleanLive), {
           fromWatchRoom: true,
           minimized: !showPlayer,
+          watchRoomSession: room.session || "",
           // 房主点"停止直播"要把房间里的直播也清掉, 否则成员会一直播下去
           onClose: (fromExternal) => {
             if (fromExternal || !W.room || W.room !== room || !room.liveSong) return;

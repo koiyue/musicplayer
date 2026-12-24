@@ -79,24 +79,41 @@ def _reclaim_bilibili(now_wall, aggressive):
 def _reclaim_douyin(now_wall, aggressive):
     from sources.providers.douyin import provider as dy_p
     dy = dy_p.streams
+    cleared = 0
     try:
         with dy.lock:
-            return (_prune_by_age(dy_p.feed.home_cache, now_wall, 300, aggressive)
-                    + _prune_by_age(dy.stream_cache, now_wall, 300)
-                    + _prune_by_age(dy.video_cache, now_wall, 300))
+            cleared += (_prune_by_age(dy_p.feed.home_cache, now_wall, 300, aggressive)
+                        + _prune_by_age(dy.stream_cache, now_wall, 300)
+                        + _prune_by_age(dy.video_cache, now_wall, 300))
+        feed_cache = getattr(dy_p.feed, "_feed_cache", None)
+        if isinstance(feed_cache, dict):
+            songs = feed_cache.get("songs") or []
+            ts = float(feed_cache.get("ts") or 0.0)
+            if songs and (aggressive or now_wall - ts >= 300):
+                cleared += len(songs)
+                feed_cache["songs"] = []
+                feed_cache["ts"] = 0.0
     except Exception:
-        return 0
+        pass
+    return cleared
 
 
-def _reclaim_home_caches(now_wall, aggressive):
+def _reclaim_home_caches(now_mono, aggressive):
     cleared = 0
-    for mod in (S.SRC.get("netease"), S.SRC.get("qq")):
+    targets = (
+        (S.SRC.get("netease"), "_home", "_lock", "_cache"),
+        (S.SRC.get("qq"), "home_service", "_cache_lock", "_cache"),
+    )
+    for mod, service_attr, lock_attr, cache_attr in targets:
         try:
-            lock = getattr(mod, "_HOME_CACHE_LOCK", None)
-            cache = getattr(mod, "_HOME_CACHE", None)
+            svc = getattr(mod, service_attr, None)
+            if svc is None:
+                continue
+            lock = getattr(svc, lock_attr, None)
+            cache = getattr(svc, cache_attr, None)
             if lock is not None and isinstance(cache, dict):
                 with lock:
-                    for k in [k for k, (exp, _) in cache.items() if exp <= now_wall or aggressive]:
+                    for k in [k for k, (exp, _) in cache.items() if exp <= now_mono or aggressive]:
                         cache.pop(k, None)
                         cleared += 1
         except Exception:
@@ -116,7 +133,7 @@ def reclaim_backend_caches(aggressive=False):
     cleared += _reclaim_hot_search(now_wall, aggressive)
     cleared += _reclaim_bilibili(now_wall, aggressive)
     cleared += _reclaim_douyin(now_wall, aggressive)
-    cleared += _reclaim_home_caches(now_wall, aggressive)
+    cleared += _reclaim_home_caches(now_mono, aggressive)
     try:
         cleared += S.MEDIA_CACHE.prune_expired()
     except Exception:

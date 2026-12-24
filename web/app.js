@@ -50,13 +50,29 @@ function mediaPush(force) {
   const sig = JSON.stringify([mediaInfo, mediaState, Math.round(MediaPosition.position || 0),
                               Math.round(MediaPosition.duration || 0), MediaPosition.rate]);
   if (!force && sig === mediaPush.sig) return;
+  if (mediaPush.inFlight) {
+    mediaPush.pending = true;
+    mediaPush.pendingForce = !!(mediaPush.pendingForce || force);
+    return;
+  }
   mediaPush.sig = sig;
+  mediaPush.inFlight = true;
   try {
     Promise.resolve(api.update_media(
       Object.assign({}, mediaInfo), mediaState,
       { duration: MediaPosition.duration, position: MediaPosition.position,
-        playbackRate: MediaPosition.rate })).catch(() => {});
-  } catch (e) {}
+        playbackRate: MediaPosition.rate })).catch(() => {}).finally(() => {
+      mediaPush.inFlight = false;
+      if (mediaPush.pending) {
+        const pf = mediaPush.pendingForce;
+        mediaPush.pending = false;
+        mediaPush.pendingForce = false;
+        mediaPush(pf);
+      }
+    });
+  } catch (e) {
+    mediaPush.inFlight = false;
+  }
 }
 // ---------------- 一起听: 统一会话时间轴 ----------------
 // Listen.* 由 web/listen.js 注入; app.js 保持无房间时行为不变。
@@ -7052,9 +7068,15 @@ function desktopPush(force) {
     }
     return;
   }
+  if (desktopLyrics.inFlight) {
+    desktopLyrics.pendingPush = true;
+    desktopLyrics.pendingForce = !!(desktopLyrics.pendingForce || force);
+    return;
+  }
   const body = desktopPayload();
   const rev = desktopLyrics.lineRevision;
   desktopLyrics.lastPush = now;
+  desktopLyrics.inFlight = true;
   Promise.resolve(api.desktop_lyrics_update(body)).then((r) => {
     if (r && r.available === false) {
       desktopLyrics.available = false;
@@ -7066,6 +7088,14 @@ function desktopPush(force) {
   }).catch(() => {
     desktopLyrics.available = false;
     setDesktopButton();
+  }).finally(() => {
+    desktopLyrics.inFlight = false;
+    if (desktopLyrics.pendingPush) {
+      const pf = desktopLyrics.pendingForce;
+      desktopLyrics.pendingPush = false;
+      desktopLyrics.pendingForce = false;
+      desktopPush(pf);
+    }
   });
 }
 
@@ -9750,8 +9780,9 @@ function memUsage() {
 }
 
 function isVideoPlaybackActive() {
-  // 一起看活跃期间即使窗口收进托盘/切后台, 媒体时钟仍在运行, 绝不触发 critical 强回收破坏 seek
+  // 一起看或直播活跃期间即使窗口收进托盘/切后台, 媒体时钟仍在运行, 绝不触发 critical 强回收破坏 seek
   if (window.WatchRoom && WatchRoom.active) return true;
+  if (window.BiliLive && typeof window.BiliLive.isActive === "function" && window.BiliLive.isActive()) return true;
   if (document.visibilityState === "hidden") return false;
   const s = curSong();
   if (!s) return false;

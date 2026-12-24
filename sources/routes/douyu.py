@@ -92,7 +92,7 @@ class DouyuRoutes:
     def _get_api_douyu_live_danmaku(self, path, parsed, qs, g):
         try:
             # 打开直播间期间保活发送用页面(切房间会重建)
-            keep = globals().get("douyu_page_keep")
+            keep = getattr(S, "douyu_page_keep", None)
             if keep:
                 try:
                     keep(g("room_id") or g("id") or "")
@@ -107,7 +107,7 @@ class DouyuRoutes:
 
     def _get_api_douyu_live_danmaku_close(self, path, parsed, qs, g):
         try:
-            release = globals().get("douyu_page_release")
+            release = getattr(S, "douyu_page_release", None)
             if release:
                 try:
                     release()
@@ -136,7 +136,7 @@ class DouyuRoutes:
             res = douyu.danmaku.send(room, text, color=body.get("color", 0))
             if not res.get("ok"):
                 # ws 直连会被斗鱼按会话风控拒绝(288), 回退到官方页面内真实输入发送
-                hook = globals().get("douyu_page_sender")
+                hook = getattr(S, "douyu_page_sender", None)
                 if hook:
                     alt = hook(room, text)
                     if alt and alt.get("ok"):

@@ -151,7 +151,19 @@
         return;
       }
       starting = 0;
-      if (v.paused && !v.error && !v.ended && !engine.fromWatchRoom) return;
+      if (v.paused && !v.error && !v.ended) {
+        if (!engine.fromWatchRoom) return;
+        if (!engine._resumeAttempt && !engine.autoBlocked) {
+          engine._resumeAttempt = true;
+          Promise.resolve(v.play()).catch((err) => {
+            if (err && err.name === "NotAllowedError") {
+              engine.autoBlocked = true;
+              engine.onStatus("点击画面开始播放");
+            }
+          }).finally(() => { engine._resumeAttempt = false; });
+        }
+        return;
+      }
       // 只认可超过历史进度的前进，来回播放同一小段不能重置卡顿计数。
       const t = v.currentTime;
       if (t > furthest + 0.05) {
@@ -684,6 +696,7 @@
   let currentQn = Number(localStorage.getItem("mh_live_qn") || 10000) || 10000;
   let currentLine = 0;
   let currentCdn = "";
+  let selectedCdn = "";
   let qualities = [];
   let linesCount = 1;
   let douyuCdns = [];
@@ -1421,8 +1434,9 @@
       }
       if (currentPlatform === "douyu" && b.hasAttribute("data-cdn")) {
         const nextCdn = b.dataset.cdn || "";
-        if (nextCdn !== currentCdn) {
+        if (nextCdn !== currentCdn || nextCdn !== selectedCdn) {
           currentCdn = nextCdn;
+          selectedCdn = nextCdn;
           renderLineMenu();
           showHud("切换至 " + b.textContent);
           reportLiveParams();
@@ -1926,31 +1940,40 @@
   function reportLiveParams() {
     if (!watchRoomMode || !onLiveParamsCb) return;
     try {
-      onLiveParamsCb({ qn: currentQn, cdn: currentCdn || "", line: currentLine || 0 });
+      onLiveParamsCb({ qn: currentQn, cdn: selectedCdn || "", line: currentLine || 0 });
     } catch (e) {}
   }
 
   // 一起看: 成员端收到房主下发的参数后, 用同一套参数本地重新取流
   function applyWatchParams(params) {
-    if (!watchRoomMode || !currentRoom || !params || !engine) return false;
+    if (!watchRoomMode || !currentRoom || !params) return false;
     let changed = false;
     if (params.qn != null && params.qn !== "" && Number.isFinite(Number(params.qn))) {
       const qn = Number(params.qn);
       if (qn !== Number(currentQn)) { currentQn = qn; changed = true; }
     }
-    if (typeof params.cdn === "string" && params.cdn !== (currentCdn || "")) {
-      currentCdn = params.cdn;
-      changed = true;
+    if (typeof params.cdn === "string") {
+      if (params.cdn) {
+        if (params.cdn !== selectedCdn || params.cdn !== (currentCdn || "")) {
+          selectedCdn = params.cdn;
+          currentCdn = params.cdn;
+          changed = true;
+        }
+      } else if (selectedCdn) {
+        selectedCdn = "";
+        currentCdn = "";
+        changed = true;
+      }
     }
     const line = Number(params.line);
     if (Number.isFinite(line) && line !== (currentLine || 0)) {
       currentLine = line;
       changed = true;
     }
-    if (!changed) return false;
+    if (!changed) return true;
     renderQualityMenu();
     renderLineMenu();
-    startStream(true);
+    if (engine) startStream(true);
     return true;
   }
 
@@ -2025,7 +2048,8 @@
         : (Number(localStorage.getItem("mh_live_qn") || 10000) || 10000));
     mediaRev++;
     currentLine = (watchRoomMode && Number.isFinite(Number(opts.line))) ? Number(opts.line) : 0;
-    currentCdn = (watchRoomMode && typeof opts.cdn === "string") ? opts.cdn : "";
+    selectedCdn = (watchRoomMode && typeof opts.cdn === "string") ? opts.cdn : "";
+    currentCdn = selectedCdn;
     qualities = [];
     linesCount = 1;
     clearDanmakuQueue();
@@ -2262,6 +2286,8 @@
     currentRoom = null;
     lastArtworkRev = -1;
     lastArtworkUrl = "";
+    selectedCdn = "";
+    currentCdn = "";
     watchRoomMode = false;
     watchRoomSession = "";
     onLiveParamsCb = null;

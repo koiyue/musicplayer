@@ -338,10 +338,19 @@ def _bind_buttons(controls, window):
             action = button_map.get(str(args.Button))
             if not action:
                 return
+            script = ("window.MusicHubMedia && window.MusicHubMedia.action(%s)" %
+                      json.dumps(action))
             try:
-                window.evaluate_js(
-                    "window.MusicHubMedia && window.MusicHubMedia.action(%s)" %
-                    json.dumps(action))
+                from . import webview_guard
+                if webview_guard.fire_and_forget_js(window, script):
+                    return
+            except Exception:
+                pass
+            threading.Thread(target=lambda: _safe_eval_media_btn(window, script), daemon=True).start()
+
+        def _safe_eval_media_btn(win, script):
+            try:
+                win.evaluate_js(script)
             except Exception:
                 pass
 

@@ -152,7 +152,7 @@ class WatchService:
             for key, member in self.sessions.items()
         ]}
 
-    SHARED_SOURCES = ("netease", "qq", "migu", "bilibili", "bilibili_live", "douyin")
+    SHARED_SOURCES = ("netease", "qq", "migu", "bilibili", "bilibili_live", "douyin", "douyu", "douyu_live")
 
     def _validate_song(self, song):
         if not isinstance(song, dict) or song.get("source") not in self.SHARED_SOURCES:

@@ -74,7 +74,7 @@ def set_window_glass(window, enabled, dark=True):
     if (sys.platform != "win32" or sys.getwindowsversion().build < 22621 or
             not isinstance(enabled, bool) or not isinstance(dark, bool) or window is None or window.native is None):
         return False
-    from System import Action
+    from . import webview_guard
 
     form = window.native
     active = False
@@ -83,8 +83,5 @@ def set_window_glass(window, enabled, dark=True):
         nonlocal active
         active = _change_backdrop(form, enabled, dark)
 
-    if form.InvokeRequired:
-        form.Invoke(Action(apply))
-    else:
-        apply()
+    webview_guard.ui_call(form, apply, timeout=2.5)
     return active

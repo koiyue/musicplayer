@@ -65,7 +65,7 @@ from sources.providers.douyin.parser import DouyinParser
 from sources.providers.douyin import provider as douyin_provider
 from sources.providers.douyu.parser import DouyuParser
 from sources.providers.douyu import provider as douyu_provider
-from sources.desktop import file_assoc, glass as desktop_glass, smtc, window_size as win_size
+from sources.desktop import file_assoc, glass as desktop_glass, smtc, webview_guard, window_size as win_size
 smtc.set_log_dir(server.DATA_DIR)
 
 try:
@@ -245,13 +245,9 @@ def _sync_form_min_size(min_w, min_h):
         form.MinimumSize = Size(int(min_w), int(min_h))
 
     try:
-        from System import Action
-        form.Invoke(Action(_apply))
+        _ui_call(_apply, timeout=2.0)
     except Exception:
-        try:
-            _apply()
-        except Exception:
-            pass
+        pass
 
 
 class _MONITORINFO(ctypes.Structure):
@@ -348,16 +344,13 @@ def _find_main_form():
 
 
 def _ui_begin_invoke(fn):
-    """在 WinForms UI 线程异步执行 Win32 窗口操作; 失败时回退当前线程."""
-    form = _find_main_form()
-    if form is not None:
-        try:
-            from System import Action
-            form.BeginInvoke(Action(fn))
-            return
-        except Exception:
-            pass
-    fn()
+    """在 WinForms UI 线程异步执行 Win32 窗口操作(绝不阻塞调用线程)."""
+    return webview_guard.ui_begin_invoke(_find_main_form(), fn)
+
+
+def _ui_call(fn, timeout=2.0):
+    """在 WinForms UI 线程带超时执行 fn(底层 BeginInvoke + Event)."""
+    return webview_guard.ui_call(_find_main_form(), fn, timeout=timeout)
 
 
 # ---------------- 任务托盘 ----------------
@@ -611,26 +604,36 @@ def _tray_restore_watch():
 
 
 def _tray_show():
-    # 优先用 pywebview 自己的 restore/show, 避免 frameless 窗口在 Win32 下恢复失败
-    w = _main_window.get("win")
-    if w is not None:
-        try:
-            w.restore()
-            w.show()
-        except Exception as e:
-            _log("托盘恢复(pywebview)失败: %s" % e)
-    h = _find_hwnd()
-    if not h:
-        _log("托盘恢复失败: 未找到主窗口")
-        return
-    _log("托盘恢复: hwnd=%s iconic=%s visible=%s" % (
-        h, bool(_user32.IsIconic(h)), bool(_user32.IsWindowVisible(h))))
-    _user32.ShowWindow(h, SW_RESTORE)
-    _user32.ShowWindow(h, SW_SHOW)
-    _taskbar_tab(h, True)  # 恢复任务栏按钮
-    _enable_taskbar_minimize(h)
-    _user32.SetForegroundWindow(h)
-    _user32.BringWindowToTop(h)
+    # 所有 WinForms/Win32 恢复操作异步投递到 UI 线程, 避免托盘线程被同步 Invoke 卡死
+    def _do():
+        w = _main_window.get("win")
+        if w is not None:
+            try:
+                form = _find_main_form()
+                if form is not None:
+                    import System.Windows.Forms as WinForms
+                    form.WindowState = WinForms.FormWindowState.Normal
+                    form.Show()
+                    form.Activate()
+                else:
+                    w.restore()
+                    w.show()
+            except Exception as e:
+                _log("托盘恢复(pywebview)失败: %s" % e)
+        h = _find_hwnd()
+        if not h:
+            _log("托盘恢复失败: 未找到主窗口")
+            return
+        _log("托盘恢复: hwnd=%s iconic=%s visible=%s" % (
+            h, bool(_user32.IsIconic(h)), bool(_user32.IsWindowVisible(h))))
+        _user32.ShowWindow(h, SW_RESTORE)
+        _user32.ShowWindow(h, SW_SHOW)
+        _taskbar_tab(h, True)  # 恢复任务栏按钮
+        _enable_taskbar_minimize(h)
+        _user32.SetForegroundWindow(h)
+        _user32.BringWindowToTop(h)
+
+    _ui_begin_invoke(_do)
 
 
 def _tray_menu():
@@ -1245,9 +1248,10 @@ def _webview_cookies_for(win, urls):
             cookies = list(task.Result)
         except Exception:
             cookies = []
-        # CoreWebView2Cookie 的属性只能在 UI 线程读取
+        # CoreWebView2Cookie 的属性只能在 UI 线程读取(异步投递, 避免同步 Invoke 死锁)
         try:
-            wv.Invoke(Action(lambda: _collect(cookies)))
+            if not webview_guard.ui_begin_invoke(wv, lambda: _collect(cookies)):
+                _finish()
         except Exception:
             _finish()
 
@@ -1261,7 +1265,8 @@ def _webview_cookies_for(win, urls):
             done.Set()
 
     try:
-        wv.Invoke(Action(_start))
+        if not webview_guard.ui_begin_invoke(wv, _start):
+            return {}
     except Exception:
         return {}
     done.WaitOne(3000)
@@ -1377,7 +1382,8 @@ def _cdp_call(win, method, params=None, timeout=15):
             done.Set()
 
     try:
-        wv.Invoke(Action(_start))
+        if not webview_guard.ui_begin_invoke(wv, _start):
+            return None
     except Exception:
         return None
     done.WaitOne(int(timeout * 1000))
@@ -1457,37 +1463,43 @@ def _start_douyu_page_async(rid):
     threading.Thread(target=_run, name="douyu-page-boot", daemon=True).start()
 
 
+def _destroy_window_async(win):
+    if win is None:
+        return
+    threading.Thread(target=lambda: _safe_destroy_win(win), daemon=True).start()
+
+
+def _safe_destroy_win(win):
+    try:
+        win.destroy()
+    except Exception:
+        pass
+
+
 def _douyu_page_keep(rid):
-    """只有打开直播间(弹幕轮询)时保活页面; 换房间则重建, 离开后超时自动销毁."""
+    """仅在已创建斗鱼弹幕回退页面时刷新存活时间(不在每次轮询时主动拉起隐藏 WebView2)."""
     try:
         rid = int(rid or 0)
     except Exception:
         rid = 0
     if rid <= 0:
         return False
-    _douyu_page["at"] = time.time()
     win = _douyu_page.get("win")
-    if win is not None and _douyu_page.get("room") == rid:
+    if win is None:
+        return False
+    if _douyu_page.get("room") == rid:
+        _douyu_page["at"] = time.time()
         return True
-    if win is not None:
-        try:
-            win.destroy()
-        except Exception:
-            pass
-        _douyu_page.update({"win": None, "room": 0})
-    _start_douyu_page_async(rid)
+    _douyu_page.update({"win": None, "room": 0, "at": 0.0})
+    _destroy_window_async(win)
     return False
 
 
 def _douyu_page_release(rid=0):
-    """关闭直播间时释放页面窗口."""
+    """关闭直播间时异步释放回退页面窗口(不阻塞 HTTP 线程)."""
     win = _douyu_page.get("win")
     _douyu_page.update({"win": None, "room": 0, "at": 0.0})
-    if win is not None:
-        try:
-            win.destroy()
-        except Exception:
-            pass
+    _destroy_window_async(win)
     return True
 
 
@@ -2032,7 +2044,7 @@ class Api:
         """正常最小化到任务栏."""
         h = _find_hwnd()
         if h:
-            _user32.ShowWindow(h, SW_MINIMIZE)
+            _ui_begin_invoke(lambda _h=h: _user32.ShowWindow(_h, SW_MINIMIZE))
 
     def set_window_glass(self, enabled, dark=True):
         try:
@@ -2052,9 +2064,9 @@ class Api:
         if not h:
             return
         if _tray["ready"]:
-            _tray_hide_window(h)
+            _ui_begin_invoke(lambda _h=h: _tray_hide_window(_h))
         else:
-            _user32.ShowWindow(h, SW_MINIMIZE)
+            _ui_begin_invoke(lambda _h=h: _user32.ShowWindow(_h, SW_MINIMIZE))
 
     def start_drag(self):
         """触发 Windows 原生标题栏拖拽循环(UI 线程接管, 零延迟跟手, 支持从最大化拖出还原)."""
@@ -2106,18 +2118,26 @@ class Api:
             if _user32.GetWindowRect(h, ctypes.byref(r)):
                 _WIN_STATE["restore_rect"] = (r.left, r.top, r.right - r.left, r.bottom - r.top)
             wx, wy, ww, wh = _window_work_area(h)
-            _user32.SetWindowPos(h, 0, wx, wy, ww, wh, 0x0004)  # NOZORDER
-            _apply_window_corner(h, False)
             _WIN_STATE["maximized"] = True
+
+            def _max():
+                _user32.SetWindowPos(h, 0, wx, wy, ww, wh, 0x0004)  # NOZORDER
+                _apply_window_corner(h, False)
+
+            _ui_begin_invoke(_max)
         else:
             saved = _WIN_STATE.get("restore_rect")
             if saved and len(saved) == 4:
                 nx, ny, nw, nh = saved
             else:
                 nx, ny, nw, nh = _default_window_rect(h)
-            _user32.SetWindowPos(h, 0, nx, ny, nw, nh, 0x0004)  # NOZORDER
-            _apply_window_corner(h, True)
             _WIN_STATE["maximized"] = False
+
+            def _res():
+                _user32.SetWindowPos(h, 0, nx, ny, nw, nh, 0x0004)  # NOZORDER
+                _apply_window_corner(h, True)
+
+            _ui_begin_invoke(_res)
         return {"maximized": bool(_WIN_STATE["maximized"])}
 
     def apply_window_size(self, cfg=None):
@@ -2125,21 +2145,35 @@ class Api:
         h = _find_hwnd()
         if not h:
             return {"ok": False}
-        if _user32.IsZoomed(h):
-            _user32.ShowWindow(h, SW_RESTORE)
         scale = _window_dpi_scale(h)
         _, _, ww, wh = _window_work_area(h)
         min_w, min_h = win_size.window_min_physical(ww, wh, scale)
         x, y, w, hh = _calc_window_rect(h, cfg)
-        _sync_form_min_size(min_w, min_h)
-        _user32.SetWindowPos(h, 0, x, y, w, hh, 0x0004)  # NOZORDER
-        _apply_window_corner(h, True)
-        actual_w, actual_h = w, hh
-        r = wt.RECT()
-        if _user32.GetWindowRect(h, ctypes.byref(r)):
-            rw, rh = r.right - r.left, r.bottom - r.top
-            if rw > 0 and rh > 0:
-                actual_w, actual_h = rw, rh
+
+        def _apply_on_ui():
+            if _user32.IsZoomed(h):
+                _user32.ShowWindow(h, SW_RESTORE)
+            form = _find_main_form()
+            if form is not None:
+                try:
+                    from System.Drawing import Size
+                    form.MinimumSize = Size(int(min_w), int(min_h))
+                except Exception:
+                    pass
+            _user32.SetWindowPos(h, 0, x, y, w, hh, 0x0004)  # NOZORDER
+            _apply_window_corner(h, True)
+            aw, ah = w, hh
+            r = wt.RECT()
+            if _user32.GetWindowRect(h, ctypes.byref(r)):
+                rw, rh = r.right - r.left, r.bottom - r.top
+                if rw > 0 and rh > 0:
+                    aw, ah = rw, rh
+            return aw, ah
+
+        try:
+            actual_w, actual_h = _ui_call(_apply_on_ui, timeout=2.0)
+        except TimeoutError as e:
+            return {"ok": False, "error": str(e)}
         _WIN_STATE["maximized"] = False
         _WIN_STATE["restore_rect"] = (x, y, actual_w, actual_h)
         return {
@@ -2326,7 +2360,7 @@ class Api:
         _user32.GetWindowRect(h, ctypes.byref(r))
         nx = int(r.left + dx * scale)
         ny = int(r.top + dy * scale)
-        _user32.SetWindowPos(h, 0, nx, ny, 0, 0, 0x0001 | 0x0004)  # NOSIZE|NOZORDER
+        _ui_begin_invoke(lambda _h=h, _x=nx, _y=ny: _user32.SetWindowPos(_h, 0, _x, _y, 0, 0, 0x0001 | 0x0004))
 
     # ---------- 桌面歌词(可选的原生置顶窗口) ----------
 
@@ -2976,7 +3010,7 @@ class Api:
                 except Exception as e:
                     _log("%s: 安装页面钩子失败: %s" % (tag, e))
 
-            form.Invoke(Func[Type](_prep))
+            webview_guard.ui_call(form, _prep, timeout=3.0)
             time.sleep(0.3)
             return True
         except Exception as e:
@@ -3341,7 +3375,7 @@ def _log(message):
 
 
 # ---------------- 主动内存回收 ----------------
-_MEM = {"private_mb": 0.0, "last_reclaim": 0.0, "count": 0, "video_active": False}
+_MEM = {"private_mb": 0.0, "last_reclaim": 0.0, "last_empty_ws": 0.0, "count": 0, "video_active": False}
 
 
 class _PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
@@ -3460,57 +3494,46 @@ def _pid_memory_mb(pid):
         return 0.0, 0.0
 
 
-def _pid_private_ws_mb(pid):
-    """返回进程私有工作集(MB): 排除与其他进程共享的 DLL/共享内存页.
+class _PROCESS_MEMORY_COUNTERS_EX2(ctypes.Structure):
+    _fields_ = [
+        ("cb", wt.DWORD),
+        ("PageFaultCount", wt.DWORD),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+        ("PrivateUsage", ctypes.c_size_t),
+        ("PrivateWorkingSetSize", ctypes.c_size_t),
+        ("SharedCommitUsage", ctypes.c_uint64),
+    ]
 
-    任务管理器「内存」列就是这个口径(active private working set)。直接用
-    WorkingSetSize 会把各进程共享的页重复累加, 合计明显偏高。
-    做法: QueryWorkingSet 取工作集页地址 -> QueryWorkingSetEx 逐页看 Shared 位。
-    """
+
+def _pid_private_ws_mb(pid):
+    """返回进程私有工作集(MB): 优先单次调用 PROCESS_MEMORY_COUNTERS_EX2(微秒级, 不争抢 GIL)."""
     try:
         kernel32 = ctypes.windll.kernel32
         psapi = ctypes.windll.psapi
         kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
         kernel32.OpenProcess.restype = wt.HANDLE
-        psapi.GetProcessMemoryInfo.argtypes = [
-            wt.HANDLE, ctypes.POINTER(_PROCESS_MEMORY_COUNTERS_EX), wt.DWORD]
+        psapi.GetProcessMemoryInfo.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.DWORD]
         psapi.GetProcessMemoryInfo.restype = wt.BOOL
-        psapi.QueryWorkingSet.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.DWORD]
-        psapi.QueryWorkingSet.restype = wt.BOOL
-        psapi.QueryWorkingSetEx.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.DWORD]
-        psapi.QueryWorkingSetEx.restype = wt.BOOL
         h = kernel32.OpenProcess(0x0400 | 0x0010, False, pid)
         if not h:
             return 0.0
         try:
-            c = _PROCESS_MEMORY_COUNTERS_EX()
-            c.cb = ctypes.sizeof(c)
-            if not psapi.GetProcessMemoryInfo(h, ctypes.byref(c), c.cb):
-                return 0.0
-            pages = int(c.WorkingSetSize // 4096) + 1024
-            if pages <= 0 or pages > 4 * 1024 * 1024:  # 上限 16GB 工作集
-                return 0.0
-            size = pages * ctypes.sizeof(ctypes.c_size_t)
-            buf = ctypes.create_string_buffer(size)
-            if not psapi.QueryWorkingSet(h, buf, size):
-                return 0.0
-            addrs = (ctypes.c_size_t * pages).from_buffer(buf)
-            info = (_WORKING_SET_EX_INFO * pages)()
-            for i in range(pages):
-                a = addrs[i]
-                info[i].VirtualAddress = a & ~0xFFF if a else 0
-            if not psapi.QueryWorkingSetEx(h, ctypes.byref(info),
-                                           ctypes.sizeof(info)):
-                return 0.0
-            private_pages = 0
-            for i in range(pages):
-                if not info[i].VirtualAddress:
-                    continue
-                v = info[i].Attributes
-                # bit0=Valid, bit15=Shared
-                if (v & 1) and not ((v >> 15) & 1):
-                    private_pages += 1
-            return private_pages * 4096 / 1048576.0
+            c2 = _PROCESS_MEMORY_COUNTERS_EX2()
+            c2.cb = ctypes.sizeof(c2)
+            if psapi.GetProcessMemoryInfo(h, ctypes.byref(c2), c2.cb):
+                return c2.PrivateWorkingSetSize / 1048576.0
+            c1 = _PROCESS_MEMORY_COUNTERS_EX()
+            c1.cb = ctypes.sizeof(c1)
+            if psapi.GetProcessMemoryInfo(h, ctypes.byref(c1), c1.cb):
+                return c1.WorkingSetSize / 1048576.0
+            return 0.0
         finally:
             kernel32.CloseHandle(h)
     except Exception:
@@ -3549,14 +3572,21 @@ def _reclaim_memory(force=False, aggressive=False):
         gc.collect()
     except Exception:
         pass
-    if force:
+    now_mono = time.monotonic()
+    can_empty_ws = (
+        bool(force)
+        and (not _is_window_visible())
+        and (now_mono - float(_MEM.get("last_empty_ws") or 0.0) >= 180.0)
+    )
+    if can_empty_ws:
         try:
-            # EmptyWorkingSet 把物理页交还系统, 降低任务管理器可见占用
+            # EmptyWorkingSet 仅在隐藏/最小化且距上次 ≥180s 时执行, 避免前台交互卡顿
             kernel32 = ctypes.windll.kernel32
             psapi = ctypes.windll.psapi
             psapi.EmptyWorkingSet.argtypes = [wt.HANDLE]
             psapi.EmptyWorkingSet.restype = wt.BOOL
             psapi.EmptyWorkingSet(kernel32.GetCurrentProcess())
+            _MEM["last_empty_ws"] = now_mono
         except Exception:
             pass
     after_private, after_ws = _process_memory_mb()
@@ -3602,8 +3632,8 @@ def _should_gentle_reclaim():
                 return True
     except Exception:
         pass
-    if not _is_window_visible():
-        return False
+    if _is_window_visible():
+        return True
     return False
 
 
@@ -3644,12 +3674,13 @@ def _reclaim_webview_memory(gentle=False, soft_trim=False):
         _MEM["wv2_last"] = "no-webview"
         return False
 
-    # 回收前通知一起看同步层续一段宽限期, 吸收 GC / Low 切换微抖动
+    # 回收前非阻塞通知一起看同步层续一段宽限期, 吸收 GC / Low 切换微抖动
     try:
         grace_ms = 6000 if soft_trim else 4000
-        wins[0].evaluate_js(
+        webview_guard.fire_and_forget_js(
+            wins[0],
             "window.WatchRoom && window.WatchRoom.grantBufferGrace && window.WatchRoom.grantBufferGrace(%d)"
-            % grace_ms
+            % grace_ms,
         )
     except Exception:
         pass
@@ -3699,12 +3730,13 @@ def _reclaim_webview_memory(gentle=False, soft_trim=False):
             pass
 
     try:
-        from System import Action
-        # CoreWebView2 必须在其 UI 线程访问, 通过 WinForms 控件 Invoke 切过去
-        ctrl.Invoke(Action(_low))
+        # 全部异步投递到 UI 线程, 绝不因内存回收反向阻塞/死锁 UI
+        if not webview_guard.ui_begin_invoke(ctrl, _low):
+            _MEM["wv2_last"] = "ui-unavailable"
+            return False
         if use_low:
             time.sleep(1.5 if soft_trim else 3.0)
-            ctrl.Invoke(Action(_normal))
+            webview_guard.ui_begin_invoke(ctrl, _normal)
         return True
     except Exception as e:
         _MEM["wv2_last"] = "invoke-fail:%s" % e
@@ -3864,18 +3896,13 @@ def _activate_existing_instance():
 
 
 def _dispatch_open_files_to_ui():
-    """通知前端立即消费待播放的外部音视频文件列表."""
+    """通知前端立即消费待播放的外部音视频文件列表(非阻塞)."""
     win = _main_window.get("win")
     if win is None:
         return
-
-    def _run():
-        try:
-            win.evaluate_js("window.MusicHubOpenFiles && window.MusicHubOpenFiles.consume();")
-        except Exception:
-            pass
-
-    threading.Thread(target=_run, daemon=True).start()
+    webview_guard.fire_and_forget_js(
+        win, "window.MusicHubOpenFiles && window.MusicHubOpenFiles.consume();"
+    )
 
 
 def _handoff_open_files(argv):
@@ -3987,6 +4014,7 @@ def main():
     try:
         _boot_proxy = (server._load_settings() or {}).get("proxy")
         _log("WebView2 启动参数: " + smtc.configure_browser_flags(_boot_proxy))
+        webview_guard.install_edgechromium_guards(_log)
         ix, iy, iw, ih = _default_window_rect()
         lx, ly, lw, lh = win_size.physical_to_logical_rect(
             (ix, iy, iw, ih), _window_dpi_scale(None))
