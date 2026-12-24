@@ -1180,6 +1180,7 @@
     $("watch-room-open-karaoke")?.classList.toggle("hidden", !room);
     $("watch-room-open-live")?.classList.toggle("hidden", !room);
     $("watch-room-open-live-fs")?.classList.toggle("hidden", !room);
+    $("blive-close")?.classList.toggle("hidden", !!room);
     $("videopage")?.classList.toggle("has-room-chat", !!room);
     renderMembers();
     renderChat();

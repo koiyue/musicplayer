@@ -2030,6 +2030,7 @@
     const inWatch = !!(window.WatchRoom && window.WatchRoom.active);
     q("watch-room-open-live")?.classList.toggle("hidden", !inWatch);
     q("watch-room-open-live-fs")?.classList.toggle("hidden", !inWatch);
+    q("blive-close")?.classList.toggle("hidden", inWatch);
     closePopMenus();
     cancelLiveInfo();
     if (engine) { engine.destroy(); engine = null; }
@@ -2261,6 +2262,7 @@
     const inWatch = !!(window.WatchRoom && window.WatchRoom.active);
     q("watch-room-open-live")?.classList.toggle("hidden", !inWatch);
     q("watch-room-open-live-fs")?.classList.toggle("hidden", !inWatch);
+    q("blive-close")?.classList.toggle("hidden", inWatch);
     document.body.classList.add("lo-open");
     overlayEl.classList.remove("hidden");
     showControls(true);
