@@ -106,7 +106,7 @@
 
 [data-appearance^="capsule"] :is(.modal-box, .cfm-box, .sheet) { border-radius: 22px; }
 [data-appearance^="capsule"] .sheet { border-radius: 22px 22px 0 0; }
-[data-appearance^="capsule"] :is(.quick-card, .card, .bili-card, .blive-card, .vg-card, .up-card, .set-preview, .skin-preview) {
+[data-appearance^="capsule"] :is(.quick-card, .card, .bili-card, .blive-card, .vg-card, .home-card, .up-card, .set-preview, .skin-preview) {
   background: var(--field-bg);
   border-color: var(--field-border);
   box-shadow: var(--field-inset);
@@ -929,14 +929,14 @@ textarea { width: 100%; }
   -webkit-backdrop-filter: blur(14px) saturate(150%);
   backdrop-filter: blur(14px) saturate(150%);
 }
-[data-appearance="capsule-light"] :is(.quick-card, .card, .bili-card, .blive-card, .vg-card, .up-card, .set-preview, .skin-preview) {
+[data-appearance="capsule-light"] :is(.quick-card, .card, .bili-card, .blive-card, .vg-card, .home-card, .up-card, .set-preview, .skin-preview) {
   background: rgba(255, 255, 255, .20);
   border-color: rgba(55, 69, 106, .16);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .58);
   -webkit-backdrop-filter: blur(12px) saturate(145%);
   backdrop-filter: blur(12px) saturate(145%);
 }
-:root .vg-card:hover {
+:root :is(.vg-card, .home-card, .quick-card, .up-card, .bangumi-card):hover {
   border-color: var(--accent, var(--acc, #fb7299));
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.14);
 }
