@@ -501,7 +501,8 @@ textarea { width: 100%; }
   font: inherit; overflow-wrap: anywhere; cursor: pointer;
 }
 .bangumi-button:is(:focus-visible, :hover) { border-color: var(--field-accent); }
-.bangumi-card { display: grid; align-content: start; gap: 7px; text-align: left; }
+.bangumi-card { display: grid; align-content: start; gap: 7px; text-align: left; transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease; }
+.bangumi-card:hover { transform: translateY(-2px); box-shadow: 0 8px 22px rgba(0, 0, 0, 0.14); }
 .bangumi-card img { width: 100%; aspect-ratio: 3 / 4; object-fit: cover; border-radius: 6px; }
 .bangumi-progress { color: var(--field-muted); }
 .set-select-option {
@@ -934,6 +935,10 @@ textarea { width: 100%; }
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .58);
   -webkit-backdrop-filter: blur(12px) saturate(145%);
   backdrop-filter: blur(12px) saturate(145%);
+}
+:root .vg-card:hover {
+  border-color: var(--accent, var(--acc, #fb7299));
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.14);
 }
 [data-appearance="capsule-light"] :is(.watch-relay-card, .watch-relay-row, .mh-upd-notes) {
   background: rgba(255, 255, 255, .20);
