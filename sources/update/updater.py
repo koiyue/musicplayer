@@ -24,6 +24,7 @@ import urllib.request
 import zipfile
 
 from sources import watch_relay
+from sources.core import common
 from sources.core.common import UA
 
 DEFAULT_GITHUB_REPO = "koiyue/musicplayer"
@@ -853,6 +854,34 @@ def _download_worker(job):
         return
 
 
+def _build_zip_update_script(pid, src_root, app_dir, stage_dir, zip_path, relaunch):
+    """生成脱离控制台环境下安全执行的便携包覆盖更新批处理脚本."""
+    return (
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        "set tries=0\r\n"
+        ":wait\r\n"
+        "tasklist /FI \"PID eq %d\" 2>nul | find \"%d\" >nul\r\n"
+        "if errorlevel 1 goto copy\r\n"
+        "set /a tries+=1\r\n"
+        "if %%tries%% GEQ 60 goto copy\r\n"
+        "ping -n 2 127.0.0.1 >nul\r\n"
+        "goto wait\r\n"
+        ":copy\r\n"
+        "ping -n 2 127.0.0.1 >nul\r\n"
+        "robocopy \"%s\" \"%s\" /E /XD data /R:5 /W:2 >nul\r\n"
+        "if errorlevel 8 goto fail\r\n"
+        "rmdir /S /Q \"%s\" >nul 2>&1\r\n"
+        "del /F /Q \"%s\" >nul 2>&1\r\n"
+        "%s\r\n"
+        "del \"%%~f0\" >nul 2>&1\r\n"
+        "exit /b 0\r\n"
+        ":fail\r\n"
+        "%s\r\n"
+        "exit /b 1\r\n"
+    ) % (pid, pid, src_root, app_dir, stage_dir, zip_path, relaunch, relaunch)
+
+
 def install_desktop_update(file_path, data_dir):
     """桌面端(Windows)安装已下载的更新包(.exe/.msi 直接启动, .zip 自动覆盖重启)."""
     updates_dir = os.path.abspath(os.path.join(data_dir, "updates"))
@@ -872,6 +901,11 @@ def install_desktop_update(file_path, data_dir):
             return {"ok": False, "error": "无法启动安装程序: %s" % e}
 
     if low.endswith(".zip"):
+        app_dir = (os.path.dirname(os.path.abspath(sys.executable))
+                   if getattr(sys, "frozen", False)
+                   else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+        if not common._is_dir_writable(app_dir):
+            return {"ok": False, "error": "程序所在目录无写入权限，请以管理员身份运行或手动解压更新包"}
         stage_dir = os.path.join(updates_dir, "stage")
         try:
             if os.path.isdir(stage_dir):
@@ -888,28 +922,11 @@ def install_desktop_update(file_path, data_dir):
             src_root = stage_dir
             if len(entries) == 1 and os.path.isdir(os.path.join(stage_dir, entries[0])):
                 src_root = os.path.join(stage_dir, entries[0])
-            app_dir = (os.path.dirname(os.path.abspath(sys.executable))
-                       if getattr(sys, "frozen", False)
-                       else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
             exe_path = os.path.join(app_dir, "Galaxveil.exe")
             bat_path = os.path.join(updates_dir, "apply_update.bat")
             pid = os.getpid()
             relaunch = ('start "" "%s"' % exe_path) if os.path.isfile(exe_path) else ""
-            script = (
-                "@echo off\r\n"
-                "chcp 65001 >nul\r\n"
-                ":wait\r\n"
-                "tasklist /FI \"PID eq %d\" 2>nul | find \"%d\" >nul\r\n"
-                "if not errorlevel 1 (\r\n"
-                "  timeout /t 1 /nobreak >nul\r\n"
-                "  goto wait\r\n"
-                ")\r\n"
-                "robocopy \"%s\" \"%s\" /E /XD data /R:3 /W:1 >nul\r\n"
-                "rmdir /S /Q \"%s\" >nul 2>&1\r\n"
-                "del /F /Q \"%s\" >nul 2>&1\r\n"
-                "%s\r\n"
-                "del \"%%~f0\" >nul 2>&1\r\n"
-            ) % (pid, pid, src_root, app_dir, stage_dir, fp, relaunch)
+            script = _build_zip_update_script(pid, src_root, app_dir, stage_dir, fp, relaunch)
             with open(bat_path, "w", encoding="utf-8") as f:
                 f.write(script)
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)

@@ -524,6 +524,7 @@ class LibraryRoutes:
                     pass
                 return self._send(400, {"error": "皮肤文件上传不完整"})
             os.replace(tmp, fp)
+            S._track_uploaded_skin(fname)
         except OSError as e:
             try:
                 os.remove(tmp)

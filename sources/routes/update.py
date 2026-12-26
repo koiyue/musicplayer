@@ -42,5 +42,9 @@ class UpdateRoutes:
             return self._send(200, {"ok": True, "nativeInstall": True, "filePath": ap})
         out = updater.install_desktop_update(fp, S.DATA_DIR)
         if out.get("ok") and out.get("shouldExit"):
-            threading.Timer(1.2, os._exit, args=(0,)).start()
+            hook = getattr(S, "desktop_exit_hook", None)
+            if callable(hook):
+                threading.Timer(0.4, hook).start()
+            else:
+                threading.Timer(1.2, os._exit, args=(0,)).start()
         return self._send(200 if out.get("ok") else 400, out)

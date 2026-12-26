@@ -182,10 +182,12 @@ def _auto_exit():
     user32.PostQuitMessage(0)
 
 
-def main():
-    if len(sys.argv) < 2:
-        sys.exit(1)
-    clsid = sys.argv[1]
+def run(clsid=None):
+    if clsid is None:
+        clsid = sys.argv[1] if len(sys.argv) >= 2 else ""
+    clsid = str(clsid or "").strip()
+    if not clsid:
+        return 1
     # 激活器被拉起的第一职责就是唤醒主窗口, 立即执行
     _wake_once()
     ole32.CoInitializeEx(None, 2)  # COINIT_MULTITHREADED
@@ -199,12 +201,17 @@ def main():
         ctypes.cast(ctypes.pointer(_cf_obj), ctypes.c_void_p),
         CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE, ctypes.byref(reg))
     if hr < 0:
-        sys.exit(1)
+        return 1
     threading.Thread(target=_auto_exit, daemon=True).start()
     msg = wt.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
         user32.TranslateMessage(ctypes.byref(msg))
         user32.DispatchMessageW(ctypes.byref(msg))
+    return 0
+
+
+def main():
+    sys.exit(run())
 
 
 if __name__ == "__main__":

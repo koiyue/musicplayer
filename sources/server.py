@@ -15,6 +15,7 @@ import secrets
 import socket
 import sqlite3
 import ssl
+import sys
 import threading
 import time
 import urllib.error
@@ -37,15 +38,18 @@ from .routes import AccountRoutes, BilibiliRoutes, DouyinRoutes, DouyuRoutes, Li
 # 一起看中继/持久房客户端连接统一接入应用内代理设置
 watch_relay.CONNECTION_FACTORY = common.open_http_connection
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = common.app_base_dir()
 WEB_DIR = os.path.join(BASE_DIR, "web")
+if getattr(sys, "frozen", False) and not os.path.isdir(WEB_DIR):
+    _meipass = getattr(sys, "_MEIPASS", "")
+    if _meipass and os.path.isdir(os.path.join(_meipass, "web")):
+        WEB_DIR = os.path.join(_meipass, "web")
 # Android 独立前端; MUSICHUB_CLIENT=android 时根路径返回该界面
 WEB_ANDROID_DIR = os.path.join(BASE_DIR, "web-android")
 MOBILE_UI = os.environ.get("MUSICHUB_CLIENT") == "android"
-# Android 等场景下代码目录只读, 通过环境变量指定可写的数据目录
-DATA_DIR = (os.path.abspath(os.path.expanduser(os.environ["MUSICHUB_DATA_DIR"]))
-            if os.environ.get("MUSICHUB_DATA_DIR")
-            else os.path.join(BASE_DIR, "data"))
+# Android/只读安装目录(如 Program Files)自动回退到可写的数据目录
+DATA_DIR = common.data_dir()
+desktop_exit_hook = None
 SKIN_DIR = os.path.join(DATA_DIR, "skins")
 QUEUE_FILE = os.path.join(DATA_DIR, "queue.json")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -222,6 +226,8 @@ STATIC_TYPES = {
 
 # ---------- 统一歌曲身份 ----------
 from sources.storage.stores import (
+    _cleanup_unused_skins,
+    _extract_skin_filename,
     _load_pls,
     _load_queue,
     _load_settings,
@@ -229,6 +235,7 @@ from sources.storage.stores import (
     _save_queue,
     _save_settings,
     _song_identity,
+    _track_uploaded_skin,
     _watch_client_nickname,
 )
 
@@ -831,7 +838,12 @@ class Handler(AccountRoutes, BilibiliRoutes, DouyinRoutes, DouyuRoutes, LibraryR
             return self._send(404, "not found", "text/plain")
         ext = os.path.splitext(fp)[1].lower()
         with open(fp, "rb") as f:
-            return self._send(200, f.read(), STATIC_TYPES.get(ext, "application/octet-stream"))
+            return self._send(
+                200,
+                f.read(),
+                STATIC_TYPES.get(ext, "application/octet-stream"),
+                extra={"Cache-Control": "no-cache"},
+            )
 
     def _static(self, rel):
         return self._static_from(WEB_DIR, rel)
@@ -919,6 +931,10 @@ def serve_auto(preferred=8787):
     updater.configure_github_accel(_boot_st.get("githubAccel"))
     _set_audio_quality(_boot_st.get("audioQuality"))
     try:
+        _cleanup_unused_skins(_boot_st.get("skin"))
+    except Exception:
+        pass
+    try:
         from sources.core.version import VERSION as _BOOT_VERSION
         updater.cleanup_installed_updates(DATA_DIR, _BOOT_VERSION)
     except Exception:
@@ -952,6 +968,10 @@ def serve(port):
     common.configure_proxy(_boot_st.get("proxy"))
     updater.configure_github_accel(_boot_st.get("githubAccel"))
     _set_audio_quality(_boot_st.get("audioQuality"))
+    try:
+        _cleanup_unused_skins(_boot_st.get("skin"))
+    except Exception:
+        pass
     try:
         from sources.core.version import VERSION as _BOOT_VERSION
         updater.cleanup_installed_updates(DATA_DIR, _BOOT_VERSION)

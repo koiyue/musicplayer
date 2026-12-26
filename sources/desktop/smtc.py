@@ -272,11 +272,10 @@ def _set_window_app_id(hwnd):
                            _PROPERTYKEY, _PROPVARIANT))
     commit = ctypes.cast(ptr.contents.v.contents.Commit,
                          ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p))
-    base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    main_py = os.path.join(base, "main.py")
-    ico = os.path.join(base, "assets", "app.ico")
+    exe_path, args_str, cmd_str = _relaunch_target()
+    ico = _app_icon_path()
     vals = {
-        2: '"%s" "%s"' % (sys.executable.replace("python.exe", "pythonw.exe"), main_py),
+        2: cmd_str,
         3: (ico + ",0") if os.path.exists(ico) else "",
         4: "Galaxveil",
         5: AUMID,
@@ -497,12 +496,11 @@ def _write_shortcut(lnk, use_load):
     set_workdir = _vfn(link, 9, _HRESULT, wt.LPCWSTR)
     set_desc = _vfn(link, 7, _HRESULT, wt.LPCWSTR)
     set_icon = _vfn(link, 17, _HRESULT, wt.LPCWSTR, ctypes.c_int)
-    base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    main_py = os.path.join(base, "main.py")
-    ico = os.path.join(base, "assets", "app.ico")
-    pythonw = sys.executable.replace("python.exe", "pythonw.exe")
-    set_path(link, pythonw)
-    set_args(link, '"%s"' % main_py)
+    base = _app_base_dir()
+    ico = _app_icon_path()
+    exe_path, args_str, cmd_str = _relaunch_target()
+    set_path(link, exe_path)
+    set_args(link, args_str)
     set_workdir(link, base)
     set_desc(link, "Galaxveil")
     if os.path.exists(ico):
@@ -515,7 +513,7 @@ def _write_shortcut(lnk, use_load):
     commit = _vfn(store, 7, _HRESULT)
     fmt = _uuid.UUID("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3").bytes_le
     vals = {
-        2: '"%s" "%s"' % (pythonw, main_py),
+        2: cmd_str,
         3: (ico + ",0") if os.path.exists(ico) else "",
         4: "Galaxveil",
         5: AUMID,
@@ -589,18 +587,60 @@ def _log_smtc(msg):
 
 
 
+def _is_frozen(frozen=None):
+    return bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
+
+
+def _app_base_dir(frozen=None, executable=None):
+    if _is_frozen(frozen):
+        return os.path.dirname(os.path.abspath(executable or sys.executable))
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _app_icon_path(frozen=None, executable=None):
+    base = _app_base_dir(frozen=frozen, executable=executable)
+    candidates = [os.path.join(base, "assets", "app.ico")]
+    if _is_frozen(frozen):
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            candidates.append(os.path.join(meipass, "assets", "app.ico"))
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return os.path.abspath(executable or sys.executable) if _is_frozen(frozen) else candidates[0]
+
+
+def _relaunch_target(frozen=None, executable=None):
+    exe = os.path.abspath(executable or sys.executable)
+    if _is_frozen(frozen):
+        return exe, "", '"%s"' % exe
+    base = _app_base_dir(frozen=False)
+    main_py = os.path.join(base, "main.py")
+    pythonw = exe.replace("python.exe", "pythonw.exe")
+    return pythonw, '"%s"' % main_py, '"%s" "%s"' % (pythonw, main_py)
+
+
+def _com_activator_command(frozen=None, executable=None):
+    exe = os.path.abspath(executable or sys.executable)
+    if _is_frozen(frozen):
+        return '"%s" --com-activator %s' % (exe, ACTIVATOR_CLSID)
+    base = _app_base_dir(frozen=False)
+    activator = os.path.join(base, "sources", "desktop", "com_activator.py")
+    pythonw = exe.replace("python.exe", "pythonw.exe")
+    return '"%s" "%s" %s' % (pythonw, activator, ACTIVATOR_CLSID)
+
+
 def _register_activator(winreg):
     """注册 CustomActivator COM 类(LocalServer32), 供 AUMID 激活唤起 MusicHub.
 
     媒体卡片点击时, Shell 读取 AppUserModelId\\{AUMID}\\CustomActivator 得到 CLSID,
-    再按 CLSID\\InprocServer32/LocalServer32 拉起 COM 服务器完成激活。
-    激活器进程(sources/desktop/com_activator.py)被拉起后唤醒主窗口并自行退出。
+    再按 CLSID\\LocalServer32 拉起 COM 服务器完成激活。
     """
-    base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    is_frozen = _is_frozen()
+    base = _app_base_dir(frozen=is_frozen)
     activator = os.path.join(base, "sources", "desktop", "com_activator.py")
-    pythonw = sys.executable.replace("python.exe", "pythonw.exe")
-    local_server = '"%s" "%s" %s' % (pythonw, activator, ACTIVATOR_CLSID)
-    clsid = ACTIVATOR_CLSID.strip("{}")
+    local_server = _com_activator_command(frozen=is_frozen)
+    clsid = ACTIVATOR_CLSID  # Windows COM 规范要求 CLSID / AppID 键名保留花括号
 
     def setv(path, name, value, typ=winreg.REG_SZ):
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, path, 0,
@@ -618,15 +658,16 @@ def _register_activator(winreg):
     # 3) AppID DllSurrogate 为空(允许非 DLL 本地服务器) — 对 LocalServer32 非必需, 但兼容激活查询
     setv(r"Software\Classes\AppID\%s" % clsid, "DllSurrogate", "")
 
-    # 4) 同时按 exe 绝对路径注册 AUMID 入口(IAAM 对自定义字符串不识别,
+    # 4) 同时按可执行路径注册 AUMID 入口(IAAM 对自定义字符串不识别,
     #    只认 AppsFolder 里以可执行文件路径为 AppID 的桌面应用)
-    if os.path.exists(activator):
-        setv(r"Software\Classes\AppUserModelId\%s" % activator,
+    aumid_target = os.path.abspath(sys.executable) if is_frozen else activator
+    if os.path.exists(aumid_target):
+        setv(r"Software\Classes\AppUserModelId\%s" % aumid_target,
              "DisplayName", "Galaxveil", winreg.REG_EXPAND_SZ)
-        setv(r"Software\Classes\AppUserModelId\%s" % activator,
-             "IconUri", os.path.join(base, "assets", "app.ico") + ",0",
+        setv(r"Software\Classes\AppUserModelId\%s" % aumid_target,
+             "IconUri", _app_icon_path(frozen=is_frozen) + ",0",
              winreg.REG_EXPAND_SZ)
-        setv(r"Software\Classes\AppUserModelId\%s" % activator,
+        setv(r"Software\Classes\AppUserModelId\%s" % aumid_target,
              "CustomActivator", ACTIVATOR_CLSID)
 
 
@@ -636,21 +677,23 @@ def register_app_identity():
         return False
     try:
         import winreg
-        base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        ico = os.path.join(base, "assets", "app.ico")
+        base = _app_base_dir()
+        ico = _app_icon_path()
         icon_dir = os.path.join(os.environ.get("LOCALAPPDATA", base), "Galaxveil")
         os.makedirs(icon_dir, exist_ok=True)
         png = os.path.join(icon_dir, "app.png")
-        if os.path.exists(ico) and (not os.path.exists(png) or
-                                    os.path.getmtime(ico) > os.path.getmtime(png)):
-            from PIL import Image
-            with Image.open(ico) as im:
-                im.save(png)
+        icon_uri = (ico + ",0") if ico else ""
+        if ico.lower().endswith(".ico") and os.path.exists(ico):
+            if not os.path.exists(png) or os.path.getmtime(ico) > os.path.getmtime(png):
+                from PIL import Image
+                with Image.open(ico) as im:
+                    im.save(png)
+            icon_uri = png
         key_path = r"Software\Classes\AppUserModelId\%s" % AUMID
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_path, 0,
                                 winreg.KEY_SET_VALUE) as key:
             winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_EXPAND_SZ, "Galaxveil")
-            winreg.SetValueEx(key, "IconUri", 0, winreg.REG_EXPAND_SZ, png)
+            winreg.SetValueEx(key, "IconUri", 0, winreg.REG_EXPAND_SZ, icon_uri)
             winreg.SetValueEx(key, "IconBackgroundColor", 0, winreg.REG_SZ, "#12121A")
         _register_activator(winreg)
         _register_shortcut_aumid()

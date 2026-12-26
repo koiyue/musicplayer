@@ -166,13 +166,20 @@ jobs:
       - name: Install desktop packaging dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pywebview pyinstaller pystray pillow
+          python -m pip install pywebview pyinstaller pillow numpy
 
       - name: Build Windows portable package
         shell: pwsh
         run: |
-          pyinstaller --clean -y Galaxveil.spec
           $ver = "${{ needs.release-init.outputs.version }}"
+          $pyVer = python -c "from sources.core.version import VERSION; print(VERSION)"
+          if ($pyVer.Trim() -ne $ver.Trim()) {
+            throw "Version mismatch: tag=$ver, sources/core/version.py=$pyVer"
+          }
+          pyinstaller --clean -y Galaxveil.spec
+          if (-not (Test-Path "dist\Galaxveil\Galaxveil.exe.config")) {
+            throw "Missing dist\Galaxveil\Galaxveil.exe.config"
+          }
           $zipName = "Galaxveil-$ver-win.zip"
           Compress-Archive -Path "dist\Galaxveil" -DestinationPath $zipName -Force
           $hash = (Get-FileHash $zipName -Algorithm SHA256).Hash.ToLower()

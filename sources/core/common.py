@@ -13,6 +13,8 @@ import os
 import random
 import socket
 import ssl
+import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -22,13 +24,64 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
 
+_DATA_DIR_CACHE = {}
+
+
+def app_base_dir(frozen=None, executable=None):
+    """应用根目录: frozen EXE 返回可执行文件所在目录, 源码返回仓库根目录."""
+    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
+    if is_frozen:
+        return os.path.dirname(os.path.abspath(executable or sys.executable))
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _is_dir_writable(path):
+    """探测目录是否可创建且可写入文件."""
+    probe = None
+    try:
+        os.makedirs(path, exist_ok=True)
+        fd, probe = tempfile.mkstemp(prefix=".write-test-", dir=path)
+        os.close(fd)
+        os.remove(probe)
+        return True
+    except OSError:
+        if probe:
+            try:
+                os.remove(probe)
+            except OSError:
+                pass
+        return False
+
+
 def data_dir():
-    """可写数据目录: Android 用 MUSICHUB_DATA_DIR 指向应用沙箱, 桌面回退仓库 data/."""
+    """可写数据目录: Android/测试优先 MUSICHUB_DATA_DIR; 桌面优先便携 data/, 只读则回退用户目录."""
     env = os.environ.get("MUSICHUB_DATA_DIR")
     if env:
         return os.path.abspath(os.path.expanduser(env))
-    base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    return os.path.join(base, "data")
+    is_frozen = bool(getattr(sys, "frozen", False))
+    base = app_base_dir(frozen=is_frozen)
+    local_app_data = os.environ.get("LOCALAPPDATA", "")
+    cache_key = (is_frozen, base, local_app_data, os.name)
+    cached = _DATA_DIR_CACHE.get(cache_key)
+    if cached:
+        return cached
+    portable = os.path.join(base, "data")
+    if _is_dir_writable(portable):
+        resolved = portable
+    elif os.name == "nt":
+        resolved = os.path.join(local_app_data or os.path.expanduser("~"), "Galaxveil", "data")
+        try:
+            os.makedirs(resolved, exist_ok=True)
+        except OSError:
+            pass
+    else:
+        resolved = os.path.join(os.path.expanduser("~"), ".local", "share", "Galaxveil")
+        try:
+            os.makedirs(resolved, exist_ok=True)
+        except OSError:
+            pass
+    _DATA_DIR_CACHE[cache_key] = resolved
+    return resolved
 
 # 仅这些 HTTP 状态码触发重试; 其余 4xx / 3xx / 解析失败一律不重试.
 _RETRY_STATUS = frozenset({429, 500, 502, 503, 504})

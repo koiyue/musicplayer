@@ -16,6 +16,11 @@ if __name__ == "__main__" and any(
 ):
     from sources.desktop import file_assoc as _fa_cli
     sys.exit(_fa_cli.run_elevated_cli(sys.argv[1:]))
+if __name__ == "__main__" and "--com-activator" in sys.argv[1:]:
+    from sources.desktop import com_activator as _com_act
+    _idx = sys.argv.index("--com-activator")
+    _clsid = sys.argv[_idx + 1] if _idx + 1 < len(sys.argv) else ""
+    sys.exit(_com_act.run(_clsid))
 import tempfile
 import threading
 import time
@@ -604,6 +609,12 @@ def _tray_restore_watch():
 
 
 def _tray_show():
+    if _main_window.get("browser_fallback"):
+        try:
+            webbrowser.open(URL)
+        except Exception as e:
+            _log("浏览器回退打开失败: %s" % e)
+        return
     # 所有 WinForms/Win32 恢复操作异步投递到 UI 线程, 避免托盘线程被同步 Invoke 卡死
     def _do():
         w = _main_window.get("win")
@@ -764,6 +775,16 @@ def _tray_thread_main():
     if not hwnd:
         _log("托盘窗口创建失败(0x%X)" % ctypes.get_last_error())
         return
+    # 管理员身份运行时放行低完整性进程发来的单实例唤醒/打开文件消息(UIPI)
+    try:
+        _user32.ChangeWindowMessageFilterEx.argtypes = [
+            wt.HWND, wt.UINT, wt.DWORD, ctypes.c_void_p,
+        ]
+        _user32.ChangeWindowMessageFilterEx.restype = wt.BOOL
+        _user32.ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, 1, None)  # MSGFLT_ALLOW
+        _user32.ChangeWindowMessageFilterEx(hwnd, WM_SHOW_APP, 1, None)  # MSGFLT_ALLOW
+    except Exception:
+        pass
     _tray["hwnd"] = hwnd
     # 0 尺寸但必须保持「可见」: 不可见窗口无法成为前台窗口, 托盘菜单就会出现
     # "能弹出来、但点菜单项没反应"(点击被当成取消)
@@ -3971,6 +3992,7 @@ def main():
     server.douyu_page_release = _douyu_page_release
     threading.Thread(target=_douyu_page_idle_loop, name="douyu-page-idle",
                      daemon=True).start()
+    server.desktop_exit_hook = _tray_quit
     server.serve(PORT)
     _log("MusicHub server on " + URL_SAFE_LOG)
     _start_memory_reclaimer()
@@ -4095,6 +4117,8 @@ def main():
         finally:
             _shutdown_desktop_lyrics()
     except Exception as e:
+        page_loaded.set()
+        _main_window["browser_fallback"] = True
         _log("桌面窗口启动失败(%s)，回退到浏览器模式" % e)
         _shutdown_desktop_lyrics()
         try:
